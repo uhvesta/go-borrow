@@ -218,3 +218,78 @@ func TestSharedConcurrentReads(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestWith(t *testing.T) {
+	o := own.New(sampleStruct{
+		Name:  "scoped-read",
+		Count: 5,
+		Tags:  []string{"a", "b", "c"},
+	})
+	r := o.Borrow()
+
+	tagCount := own.With(r, func(s *sampleStruct) int {
+		return len(s.Tags)
+	})
+	if tagCount != 3 {
+		t.Fatalf("With(len(Tags)) = %d, want 3", tagCount)
+	}
+
+	summary := own.With(r, func(s *sampleStruct) string {
+		return s.Name + ":" + s.Tags[1]
+	})
+	if summary != "scoped-read:b" {
+		t.Fatalf("With(summary) = %q, want %q", summary, "scoped-read:b")
+	}
+
+	// Map inspection without shallow-copying the map header out.
+	m := own.New(map[string]int{"x": 10, "y": 20})
+	sum := own.With(m.Borrow(), func(mp *map[string]int) int {
+		total := 0
+		for _, v := range *mp {
+			total += v
+		}
+		return total
+	})
+	if sum != 30 {
+		t.Fatalf("With(map sum) = %d, want 30", sum)
+	}
+}
+
+func TestWithMut(t *testing.T) {
+	o := own.New(sampleStruct{
+		Name:  "mutable",
+		Count: 1,
+		Tags:  []string{"init"},
+	})
+	m := o.BorrowMut()
+
+	newLen := own.WithMut(m, func(s *sampleStruct) int {
+		s.Count += 9
+		s.Tags = append(s.Tags, "added")
+		return len(s.Tags)
+	})
+	if newLen != 2 {
+		t.Fatalf("WithMut returned %d, want 2", newLen)
+	}
+
+	got := o.Get()
+	if got.Count != 10 || !slices.Equal(got.Tags, []string{"init", "added"}) {
+		t.Fatalf("after WithMut, owner = %+v, want Count=10 Tags=[init added]", got)
+	}
+}
+
+func TestWithMutDo(t *testing.T) {
+	o := own.New(map[string]int{"a": 1})
+	m := o.BorrowMut()
+
+	own.WithMutDo(m, func(mp *map[string]int) {
+		(*mp)["b"] = 2
+		(*mp)["a"] = 42
+	})
+
+	valA := own.With(o.Borrow(), func(mp *map[string]int) int { return (*mp)["a"] })
+	valB := own.With(o.Borrow(), func(mp *map[string]int) int { return (*mp)["b"] })
+	if valA != 42 || valB != 2 {
+		t.Fatalf("after WithMutDo, map values = (a:%d, b:%d), want (42, 2)", valA, valB)
+	}
+}

@@ -137,24 +137,43 @@ func TestDefaultRegistryLoadsAndValidates(t *testing.T) {
 	}
 
 	expectedPkgs := []string{
+		"archive/tar",
+		"archive/zip",
 		"bufio",
 		"bytes",
+		"compress/gzip",
 		"context",
+		"crypto/tls",
 		"database/sql",
+		"encoding/csv",
 		"encoding/json",
+		"encoding/xml",
 		"fmt",
+		"hash",
 		"io",
+		"log/slog",
 		"maps",
+		"net",
 		"net/http",
+		"net/url",
 		"os",
+		"os/exec",
+		"path/filepath",
+		"regexp",
 		"slices",
+		"sort",
+		"strconv",
 		"strings",
 		"sync",
+		"sync/atomic",
 		"time",
 	}
 	gotPkgs := reg.Packages()
 	if !reflect.DeepEqual(gotPkgs, expectedPkgs) {
 		t.Errorf("Packages() = %v, want %v", gotPkgs, expectedPkgs)
+	}
+	if len(gotPkgs) < 30 {
+		t.Errorf("expected at least 30 stdlib packages, got %d", len(gotPkgs))
 	}
 }
 
@@ -1032,3 +1051,426 @@ mode = "shared"
 }
 
 
+
+func TestExpandedStdlibSpecs(t *testing.T) {
+	reg, err := DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry() failed: %v", err)
+	}
+
+	// io interface types and methods
+	for _, typeName := range []string{"Closer", "ReadCloser", "WriteCloser", "ReadWriteCloser"} {
+		ts, ok := reg.LookupType("io", typeName)
+		if !ok || ts.Mode != ModeOwned || !ts.MustDrop || !reflect.DeepEqual(ts.DropMethods, []string{"Close"}) {
+			t.Errorf("unexpected io.%s spec: %+v (ok=%v)", typeName, ts, ok)
+		}
+		ms, ok := reg.LookupMethod("io", typeName, false, "Close")
+		if !ok || ms.Receiver != ModeMove {
+			t.Errorf("unexpected (io.%s).Close spec: %+v (ok=%v)", typeName, ms, ok)
+		}
+	}
+	if ms, ok := reg.LookupMethod("io", "Reader", false, "Read"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("unexpected (io.Reader).Read spec: %+v (ok=%v)", ms, ok)
+	}
+	if ms, ok := reg.LookupMethod("io", "Writer", false, "Write"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("unexpected (io.Writer).Write spec: %+v (ok=%v)", ms, ok)
+	}
+
+	// net/http expansions
+	if ts, ok := reg.LookupType("net/http", "Server"); !ok || ts.Mode != ModeShared {
+		t.Errorf("unexpected net/http.Server: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("net/http", "ServeMux"); !ok || ts.Mode != ModeShared {
+		t.Errorf("unexpected net/http.ServeMux: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("net/http", "Header"); !ok || ts.Mode != ModeOwned {
+		t.Errorf("unexpected net/http.Header: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("net/http", "Request", true, "Clone"); !ok || ms.Receiver != ModeRef || len(ms.Params) != 1 || ms.Params[0].Mode != ModeShared {
+		t.Errorf("unexpected (*http.Request).Clone: %+v (ok=%v)", ms, ok)
+	}
+	if ms, ok := reg.LookupMethod("net/http", "Response", true, "Write"); !ok || ms.Receiver != ModeRef || len(ms.Params) != 1 || ms.Params[0].Mode != ModeMut {
+		t.Errorf("unexpected (*http.Response).Write: %+v (ok=%v)", ms, ok)
+	}
+
+	// net
+	if ts, ok := reg.LookupType("net", "Conn"); !ok || ts.Mode != ModeOwned || !ts.MustDrop || !reflect.DeepEqual(ts.DropMethods, []string{"Close"}) {
+		t.Errorf("unexpected net.Conn: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("net", "Listener"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected net.Listener: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("net", "PacketConn"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected net.PacketConn: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("net", "Dialer"); !ok || ts.Mode != ModeShared {
+		t.Errorf("unexpected net.Dialer: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("net", "Conn", false, "Close"); !ok || ms.Receiver != ModeMove {
+		t.Errorf("unexpected (net.Conn).Close: %+v (ok=%v)", ms, ok)
+	}
+	if fs, ok := reg.LookupFunc("net", "Dial"); !ok || len(fs.Returns) != 2 || fs.Returns[0].Mode != ModeOwned {
+		t.Errorf("unexpected net.Dial: %+v (ok=%v)", fs, ok)
+	}
+
+	// os/exec
+	if ts, ok := reg.LookupType("os/exec", "Cmd"); !ok || ts.Mode != ModeOwned {
+		t.Errorf("unexpected os/exec.Cmd: %+v (ok=%v)", ts, ok)
+	}
+	if fs, ok := reg.LookupFunc("os/exec", "CommandContext"); !ok || len(fs.Params) != 3 || fs.Params[0].Mode != ModeShared || !fs.Params[2].Variadic {
+		t.Errorf("unexpected os/exec.CommandContext: %+v (ok=%v)", fs, ok)
+	}
+	if ms, ok := reg.LookupMethod("os/exec", "Cmd", true, "CombinedOutput"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("unexpected (*exec.Cmd).CombinedOutput: %+v (ok=%v)", ms, ok)
+	}
+
+	// regexp
+	if ts, ok := reg.LookupType("regexp", "Regexp"); !ok || ts.Mode != ModeShared {
+		t.Errorf("unexpected regexp.Regexp: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("regexp", "Regexp", true, "Find"); !ok || len(ms.Returns) != 1 || ms.Returns[0].Mode != ModeRef || ms.Returns[0].BorrowsFrom != "param:0" {
+		t.Errorf("unexpected (*regexp.Regexp).Find: %+v (ok=%v)", ms, ok)
+	}
+	if ms, ok := reg.LookupMethod("regexp", "Regexp", true, "ReplaceAll"); !ok || len(ms.Returns) != 1 || ms.Returns[0].Mode != ModeOwned {
+		t.Errorf("unexpected (*regexp.Regexp).ReplaceAll: %+v (ok=%v)", ms, ok)
+	}
+
+	// archive/zip, archive/tar, compress/gzip, crypto/tls
+	if ts, ok := reg.LookupType("archive/zip", "Writer"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected archive/zip.Writer: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("archive/tar", "Writer"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected archive/tar.Writer: %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("compress/gzip", "Writer"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected compress/gzip.Writer: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("compress/gzip", "Writer", true, "Close"); !ok || ms.Receiver != ModeMove {
+		t.Errorf("unexpected (*gzip.Writer).Close: %+v (ok=%v)", ms, ok)
+	}
+	if ts, ok := reg.LookupType("crypto/tls", "Conn"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected crypto/tls.Conn: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("crypto/tls", "Conn", true, "Handshake"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("unexpected (*tls.Conn).Handshake: %+v (ok=%v)", ms, ok)
+	}
+
+	// encoding/csv, encoding/xml, hash
+	if ms, ok := reg.LookupMethod("encoding/csv", "Writer", true, "Flush"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("unexpected (*csv.Writer).Flush: %+v (ok=%v)", ms, ok)
+	}
+	if fs, ok := reg.LookupFunc("encoding/xml", "Unmarshal"); !ok || len(fs.Params) != 2 || fs.Params[0].Mode != ModeRef || fs.Params[1].Mode != ModeMut {
+		t.Errorf("unexpected encoding/xml.Unmarshal: %+v (ok=%v)", fs, ok)
+	}
+	if ms, ok := reg.LookupMethod("hash", "Hash", false, "Sum"); !ok || ms.Receiver != ModeRef {
+		t.Errorf("unexpected (hash.Hash).Sum: %+v (ok=%v)", ms, ok)
+	}
+
+	// log/slog
+	if ts, ok := reg.LookupType("log/slog", "Logger"); !ok || ts.Mode != ModeShared {
+		t.Errorf("unexpected log/slog.Logger: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("log/slog", "Logger", true, "With"); !ok || ms.Receiver != ModeRef || len(ms.Returns) != 1 || ms.Returns[0].Mode != ModeShared {
+		t.Errorf("unexpected (*slog.Logger).With: %+v (ok=%v)", ms, ok)
+	}
+
+	// sync/atomic
+	for _, typeName := range []string{"Bool", "Int32", "Int64", "Uint32", "Uint64", "Value", "Pointer"} {
+		if ts, ok := reg.LookupType("sync/atomic", typeName); !ok || ts.Mode != ModeShared {
+			t.Errorf("expected sync/atomic.%s to be shared, got %+v (ok=%v)", typeName, ts, ok)
+		}
+	}
+
+	// net/url, path/filepath, sort, strconv
+	if fs, ok := reg.LookupFunc("net/url", "Parse"); !ok || len(fs.Returns) != 2 || fs.Returns[0].Mode != ModeOwned {
+		t.Errorf("unexpected net/url.Parse: %+v (ok=%v)", fs, ok)
+	}
+	if fs, ok := reg.LookupFunc("path/filepath", "Join"); !ok || len(fs.Params) != 1 || !fs.Params[0].Variadic {
+		t.Errorf("unexpected path/filepath.Join: %+v (ok=%v)", fs, ok)
+	}
+	if fs, ok := reg.LookupFunc("sort", "Slice"); !ok || len(fs.Params) != 2 || fs.Params[0].Mode != ModeMut || fs.Params[1].Mode != ModeRef {
+		t.Errorf("unexpected sort.Slice: %+v (ok=%v)", fs, ok)
+	}
+	if fs, ok := reg.LookupFunc("strconv", "AppendInt"); !ok || len(fs.Params) != 3 || fs.Params[0].Mode != ModeMut {
+		t.Errorf("unexpected strconv.AppendInt: %+v (ok=%v)", fs, ok)
+	}
+}
+
+func TestParseTOMLMultiLineStrings(t *testing.T) {
+	input := `
+basic = """
+Line one
+Line "two" and ""three""
+Tab:\tEnd"""
+
+trimmed = """
+The quick brown \
+  fox jumps over \
+    the lazy dog."""
+
+quoted_end = """Here are two quotes: """""
+
+literal = '''
+C:\raw\path\nno escapes
+'single' and ''double'' quotes'''
+
+lit_quoted_end = '''Ends with quote ''''
+`
+	doc, err := parseTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("parseTOML multi-line strings failed: %v", err)
+	}
+
+	wantBasic := "Line one\nLine \"two\" and \"\"three\"\"\nTab:\tEnd"
+	if got := doc["basic"]; got != wantBasic {
+		t.Errorf("basic = %q, want %q", got, wantBasic)
+	}
+
+	wantTrimmed := "The quick brown fox jumps over the lazy dog."
+	if got := doc["trimmed"]; got != wantTrimmed {
+		t.Errorf("trimmed = %q, want %q", got, wantTrimmed)
+	}
+
+	wantQuotedEnd := `Here are two quotes: ""`
+	if got := doc["quoted_end"]; got != wantQuotedEnd {
+		t.Errorf("quoted_end = %q, want %q", got, wantQuotedEnd)
+	}
+
+	wantLiteral := "C:\\raw\\path\\nno escapes\n'single' and ''double'' quotes"
+	if got := doc["literal"]; got != wantLiteral {
+		t.Errorf("literal = %q, want %q", got, wantLiteral)
+	}
+
+	wantLitEnd := "Ends with quote '"
+	if got := doc["lit_quoted_end"]; got != wantLitEnd {
+		t.Errorf("lit_quoted_end = %q, want %q", got, wantLitEnd)
+	}
+
+	// Verify multi-line doc strings work inside a real schema document.
+	reg := NewRegistry()
+	err = reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[packages."example.com/ml".types.Handle]
+mode = "owned"
+doc = """
+Multi-line documentation
+for Handle."""
+`))
+	if err != nil {
+		t.Fatalf("LoadTOMLBytes with multi-line doc failed: %v", err)
+	}
+	if ts, ok := reg.LookupType("example.com/ml", "Handle"); !ok || ts.Doc != "Multi-line documentation\nfor Handle." {
+		t.Errorf("unexpected Handle doc: %+v (ok=%v)", ts, ok)
+	}
+}
+
+func TestParseTOMLArrayOfTables(t *testing.T) {
+	input := `
+[[items]]
+name = "first"
+count = 1
+[items.meta]
+tag = "a"
+
+[[items]]
+name = "second"
+count = 2
+[items.meta]
+tag = "b"
+
+[[items.sub]]
+k = "x"
+
+[[items.sub]]
+k = "y"
+`
+	doc, err := parseTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("parseTOML [[array_of_tables]] failed: %v", err)
+	}
+
+	items, ok := doc["items"].([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("expected 2 items, got %#v", doc["items"])
+	}
+
+	first := items[0].(map[string]any)
+	if first["name"] != "first" || first["count"] != int64(1) {
+		t.Errorf("unexpected first item: %#v", first)
+	}
+	if first["meta"].(map[string]any)["tag"] != "a" {
+		t.Errorf("unexpected first.meta: %#v", first["meta"])
+	}
+
+	second := items[1].(map[string]any)
+	if second["name"] != "second" || second["meta"].(map[string]any)["tag"] != "b" {
+		t.Errorf("unexpected second item: %#v", second)
+	}
+	subs := second["sub"].([]any)
+	if len(subs) != 2 || subs[0].(map[string]any)["k"] != "x" || subs[1].(map[string]any)["k"] != "y" {
+		t.Errorf("unexpected second.sub: %#v", subs)
+	}
+
+	// Conflicting [table] and [[array_of_tables]] should fail.
+	badCases := []string{
+		"[a]\nx = 1\n[[a]]\ny = 2\n",
+		"[[a]]\nx = 1\n[a]\ny = 2\n",
+		"[[a]\nx = 1\n",
+		"a = [1, 2]\n[[a]]\nx = 1\n",
+	}
+	for _, bad := range badCases {
+		if _, err := parseTOML([]byte(bad)); err == nil {
+			t.Errorf("expected error for %q, got nil", bad)
+		}
+	}
+}
+
+func TestParseYAMLBlockScalars(t *testing.T) {
+	input := `
+literal_clip: |
+  Line 1 with # hash
+  Don't break on apostrophe
+
+  Line 3
+literal_strip: |-
+  Hello
+  World
+literal_keep: |+
+  Keep me
+
+
+folded_clip: >
+  Folded line one
+  continues on two
+
+  New paragraph
+  also folded.
+folded_strip: >-
+  Single
+  paragraph
+seq_scalars:
+  - |-
+    item one
+    line two
+  - >-
+    item two
+    folded
+`
+	doc, err := parseYAML([]byte(input))
+	if err != nil {
+		t.Fatalf("parseYAML block scalars failed: %v", err)
+	}
+
+	wantLitClip := "Line 1 with # hash\nDon't break on apostrophe\n\nLine 3\n"
+	if got := doc["literal_clip"]; got != wantLitClip {
+		t.Errorf("literal_clip = %q, want %q", got, wantLitClip)
+	}
+	wantLitStrip := "Hello\nWorld"
+	if got := doc["literal_strip"]; got != wantLitStrip {
+		t.Errorf("literal_strip = %q, want %q", got, wantLitStrip)
+	}
+	wantLitKeep := "Keep me\n\n\n"
+	if got := doc["literal_keep"]; got != wantLitKeep {
+		t.Errorf("literal_keep = %q, want %q", got, wantLitKeep)
+	}
+	wantFoldClip := "Folded line one continues on two\nNew paragraph also folded.\n"
+	if got := doc["folded_clip"]; got != wantFoldClip {
+		t.Errorf("folded_clip = %q, want %q", got, wantFoldClip)
+	}
+	wantFoldStrip := "Single paragraph"
+	if got := doc["folded_strip"]; got != wantFoldStrip {
+		t.Errorf("folded_strip = %q, want %q", got, wantFoldStrip)
+	}
+	seq := doc["seq_scalars"].([]any)
+	if len(seq) != 2 || seq[0] != "item one\nline two" || seq[1] != "item two folded" {
+		t.Errorf("seq_scalars = %#v", seq)
+	}
+}
+
+func TestParseYAMLAnchorsAndAliases(t *testing.T) {
+	yamlSchema := `
+version: "1"
+packages:
+  "example.com/stream":
+    types:
+      Reader:
+        mode: owned
+        must_drop: true
+        drop_methods: [Close]
+        doc: &reader_doc |-
+          Stream reader handle.
+          Must be closed.
+      AltReader:
+        mode: owned
+        must_drop: true
+        drop_methods: [Close]
+        doc: *reader_doc
+    methods:
+      "(*Reader).Read": &read_method
+        receiver: mut
+        params: &mut_buf [mut]
+        returns: &count_err [copy, copy]
+      "(*AltReader).Read": *read_method
+      "(*Reader).Peek":
+        receiver: ref
+        params:
+          - &ref_key
+            mode: ref
+            lifetime: a
+        returns:
+          - &borrow_recv
+            mode: ref
+            borrows_from: receiver
+          - copy
+      "(*AltReader).Peek":
+        receiver: ref
+        params: [*ref_key]
+        returns: [*borrow_recv, copy]
+      "(*Reader).Close": &close_method
+        receiver: move
+        returns: [copy]
+      "(*AltReader).Close":
+        <<: *close_method
+        doc: "Alt close."
+`
+	reg := NewRegistry()
+	if err := reg.LoadYAMLBytes([]byte(yamlSchema)); err != nil {
+		t.Fatalf("LoadYAMLBytes with anchors/aliases failed: %v", err)
+	}
+
+	rType, ok := reg.LookupType("example.com/stream", "Reader")
+	if !ok || rType.Doc != "Stream reader handle.\nMust be closed." {
+		t.Errorf("unexpected Reader type: %+v (ok=%v)", rType, ok)
+	}
+	altType, ok := reg.LookupType("example.com/stream", "AltReader")
+	if !ok || altType.Doc != rType.Doc {
+		t.Errorf("expected AltReader.Doc == Reader.Doc, got %+v", altType)
+	}
+
+	altRead, ok := reg.LookupMethod("example.com/stream", "AltReader", true, "Read")
+	if !ok || altRead.Receiver != ModeMut || len(altRead.Params) != 1 || altRead.Params[0].Mode != ModeMut || len(altRead.Returns) != 2 {
+		t.Errorf("unexpected (*AltReader).Read: %+v (ok=%v)", altRead, ok)
+	}
+
+	altPeek, ok := reg.LookupMethod("example.com/stream", "AltReader", true, "Peek")
+	if !ok || len(altPeek.Params) != 1 || altPeek.Params[0].Mode != ModeRef || altPeek.Params[0].Lifetime != "a" {
+		t.Errorf("unexpected (*AltReader).Peek params: %+v (ok=%v)", altPeek, ok)
+	}
+	if len(altPeek.Returns) != 2 || altPeek.Returns[0].BorrowsFrom != "receiver" || altPeek.Returns[1].Mode != ModeCopy {
+		t.Errorf("unexpected (*AltReader).Peek returns: %+v", altPeek.Returns)
+	}
+
+	altClose, ok := reg.LookupMethod("example.com/stream", "AltReader", true, "Close")
+	if !ok || altClose.Receiver != ModeMove || altClose.Doc != "Alt close." {
+		t.Errorf("unexpected (*AltReader).Close: %+v (ok=%v)", altClose, ok)
+	}
+
+	// Undefined alias must return an error.
+	if _, err := parseYAML([]byte("a: *missing\n")); err == nil || !strings.Contains(err.Error(), "undefined alias") {
+		t.Errorf("expected undefined alias error, got %v", err)
+	}
+	if _, err := parseYAML([]byte("a: [*missing]\n")); err == nil || !strings.Contains(err.Error(), "undefined alias") {
+		t.Errorf("expected undefined alias error in flow seq, got %v", err)
+	}
+}

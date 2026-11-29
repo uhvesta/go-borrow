@@ -4,6 +4,7 @@ go_library(
     name = "ir",
     srcs = [
         "builder.go",
+        "directives.go",
         "ir.go",
         "print.go",
     ],
@@ -14,7 +15,10 @@ go_library(
 
 go_test(
     name = "ir_test",
-    srcs = ["builder_test.go"],
+    srcs = [
+        "builder_test.go",
+        "directives_test.go",
+    ],
     data = [
         "//:workspace_srcs",
         "@rules_go//go",

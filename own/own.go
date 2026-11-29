@@ -118,6 +118,14 @@ func BorrowSlice[T any](r Ref[[]T], low, high int) Ref[[]T] {
 	return Ref[[]T]{ptr: &sub}
 }
 
+// With invokes fn with a read-only pointer to the borrowed value and returns
+// its result. This allows inspecting non-copyable inner values (such as slices,
+// maps, or structs with pointer fields) without shallow-copying the value or
+// escaping a raw *T beyond the callback scope.
+func With[T any, R any](r Ref[T], fn func(*T) R) R {
+	return fn(r.ptr)
+}
+
 // Mut represents an exclusive mutable borrow of a value of type T.
 // Only one Mut[T] borrow of a given value should be active at any time.
 type Mut[T any] struct {
@@ -155,6 +163,19 @@ func (m Mut[T]) ReborrowMut() Mut[T] {
 // exclusive mutable borrow of one of its fields using proj.
 func BorrowFieldMut[T any, F any](m Mut[T], proj func(*T) *F) Mut[F] {
 	return Mut[F]{ptr: proj(m.ptr)}
+}
+
+// WithMut invokes fn with exclusive mutable access to the borrowed value and
+// returns its result. This allows mutating non-copyable inner values in place
+// without escaping a raw *T beyond the callback scope.
+func WithMut[T any, R any](m Mut[T], fn func(*T) R) R {
+	return fn(m.ptr)
+}
+
+// WithMutDo invokes fn with exclusive mutable access to the borrowed value for
+// in-place mutation without returning a value.
+func WithMutDo[T any](m Mut[T], fn func(*T)) {
+	fn(m.ptr)
 }
 
 // Shared represents a thread-safe, immutable shared handle to a value of type T.

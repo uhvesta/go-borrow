@@ -89,6 +89,38 @@ doc = "Consumes and closes the file descriptor."
 # io
 # ==============================================================================
 
+[packages.io.types.Reader]
+mode = "owned"
+doc = "Interface wrapping the basic Read method."
+
+[packages.io.types.Writer]
+mode = "owned"
+doc = "Interface wrapping the basic Write method."
+
+[packages.io.types.Closer]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Interface wrapping the basic Close method; must be closed before leaving scope."
+
+[packages.io.types.ReadCloser]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Interface grouping Read and Close; must be closed before leaving scope."
+
+[packages.io.types.WriteCloser]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Interface grouping Write and Close; must be closed before leaving scope."
+
+[packages.io.types.ReadWriteCloser]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Interface grouping Read, Write, and Close; must be closed before leaving scope."
+
 [packages.io.functions.Copy]
 params = ["mut", "mut"]
 returns = ["copy", "copy"]
@@ -106,6 +138,53 @@ returns = ["copy", "copy"]
 params = ["mut", "copy"]
 returns = [{ mode = "ref", borrows_from = "param:0" }]
 doc = "Returns a Reader borrowing from the underlying reader."
+
+[packages.io.methods."(Reader).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(Writer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(Closer).Close"]
+receiver = "move"
+returns = ["copy"]
+doc = "Consumes and closes the underlying resource."
+
+[packages.io.methods."(ReadCloser).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(ReadCloser).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages.io.methods."(WriteCloser).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(WriteCloser).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages.io.methods."(ReadWriteCloser).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(ReadWriteCloser).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.io.methods."(ReadWriteCloser).Close"]
+receiver = "move"
+returns = ["copy"]
 
 # ==============================================================================
 # bytes
@@ -370,6 +449,18 @@ doc = "Safe for concurrent use by multiple goroutines."
 [packages."net/http".types.Request]
 mode = "owned"
 
+[packages."net/http".types.Server]
+mode = "shared"
+doc = "HTTP server handle; safe to reference across goroutines."
+
+[packages."net/http".types.ServeMux]
+mode = "shared"
+doc = "HTTP request multiplexer; safe for concurrent use."
+
+[packages."net/http".types.Header]
+mode = "owned"
+doc = "Key-value map representing HTTP headers."
+
 [packages."net/http".functions.Get]
 params = ["copy"]
 returns = ["owned", "copy"]
@@ -386,6 +477,16 @@ returns = ["owned", "copy"]
 receiver = "ref"
 params = ["ref"]
 returns = ["owned", "copy"]
+
+[packages."net/http".methods."(*Request).Clone"]
+receiver = "ref"
+params = ["shared"]
+returns = ["owned"]
+
+[packages."net/http".methods."(*Response).Write"]
+receiver = "ref"
+params = ["mut"]
+returns = ["copy"]
 
 # ==============================================================================
 # sync
@@ -599,3 +700,623 @@ returns = ["copy"]
 [packages.time.methods."(*Ticker).Stop"]
 receiver = "move"
 returns = ["copy"]
+
+# ==============================================================================
+# net
+# ==============================================================================
+
+[packages.net.types.Conn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Generic stream-oriented network connection; must be closed before leaving scope."
+
+[packages.net.types.Listener]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Generic network listener for stream-oriented protocols; must be closed."
+
+[packages.net.types.PacketConn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Generic packet-oriented network connection; must be closed."
+
+[packages.net.types.Dialer]
+mode = "shared"
+doc = "Dialer configuration; safe for concurrent use."
+
+[packages.net.functions.Dial]
+params = ["copy", "copy"]
+returns = ["owned", "copy"]
+
+[packages.net.functions.DialTimeout]
+params = ["copy", "copy", "copy"]
+returns = ["owned", "copy"]
+
+[packages.net.functions.Listen]
+params = ["copy", "copy"]
+returns = ["owned", "copy"]
+
+[packages.net.methods."(Conn).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.net.methods."(Conn).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.net.methods."(Conn).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages.net.methods."(Listener).Accept"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages.net.methods."(Listener).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages.net.methods."(PacketConn).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# os/exec
+# ==============================================================================
+
+[packages."os/exec".types.Cmd]
+mode = "owned"
+doc = "External command being prepared or run; not safe to copy or reuse."
+
+[packages."os/exec".functions.Command]
+params = ["copy", { mode = "copy", variadic = true }]
+returns = ["owned"]
+
+[packages."os/exec".functions.CommandContext]
+params = ["shared", "copy", { mode = "copy", variadic = true }]
+returns = ["owned"]
+
+[packages."os/exec".methods."(*Cmd).Run"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."os/exec".methods."(*Cmd).Start"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."os/exec".methods."(*Cmd).Wait"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."os/exec".methods."(*Cmd).Output"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."os/exec".methods."(*Cmd).CombinedOutput"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."os/exec".methods."(*Cmd).StdoutPipe"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."os/exec".methods."(*Cmd).StderrPipe"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."os/exec".methods."(*Cmd).StdinPipe"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+# ==============================================================================
+# regexp
+# ==============================================================================
+
+[packages.regexp.types.Regexp]
+mode = "shared"
+doc = "Compiled regular expression; safe for concurrent use by multiple goroutines."
+
+[packages.regexp.functions.Compile]
+params = ["copy"]
+returns = ["shared", "copy"]
+
+[packages.regexp.functions.MustCompile]
+params = ["copy"]
+returns = ["shared"]
+
+[packages.regexp.functions.CompilePOSIX]
+params = ["copy"]
+returns = ["shared", "copy"]
+
+[packages.regexp.methods."(*Regexp).Match"]
+receiver = "ref"
+params = ["ref"]
+returns = ["copy"]
+
+[packages.regexp.methods."(*Regexp).MatchString"]
+receiver = "ref"
+params = ["copy"]
+returns = ["copy"]
+
+# (*Regexp).Find returns a subslice of param 0 aliasing its backing array.
+[packages.regexp.methods."(*Regexp).Find"]
+receiver = "ref"
+params = ["ref"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
+doc = "Returns a subslice holding the leftmost match, borrowing from the input slice."
+
+[packages.regexp.methods."(*Regexp).FindString"]
+receiver = "ref"
+params = ["copy"]
+returns = ["copy"]
+
+[packages.regexp.methods."(*Regexp).FindAll"]
+receiver = "ref"
+params = ["ref", "copy"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
+
+[packages.regexp.methods."(*Regexp).ReplaceAll"]
+receiver = "ref"
+params = ["ref", "ref"]
+returns = ["owned"]
+
+# ==============================================================================
+# archive/zip
+# ==============================================================================
+
+[packages."archive/zip".types.ReadCloser]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Zip archive reader holding an open file; must be closed."
+
+[packages."archive/zip".types.Writer]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Zip archive writer; must be closed to flush the central directory."
+
+[packages."archive/zip".functions.OpenReader]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."archive/zip".functions.NewWriter]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."archive/zip".methods."(*ReadCloser).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages."archive/zip".methods."(*Writer).Create"]
+receiver = "mut"
+params = ["copy"]
+returns = [{ mode = "mut", borrows_from = "receiver" }, "copy"]
+
+[packages."archive/zip".methods."(*Writer).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# archive/tar
+# ==============================================================================
+
+[packages."archive/tar".types.Reader]
+mode = "owned"
+doc = "Sequential reader for a tar archive."
+
+[packages."archive/tar".types.Writer]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Sequential writer for a tar archive; must be closed to write trailer."
+
+[packages."archive/tar".functions.NewReader]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."archive/tar".functions.NewWriter]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."archive/tar".methods."(*Reader).Next"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."archive/tar".methods."(*Reader).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages."archive/tar".methods."(*Writer).WriteHeader"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy"]
+
+[packages."archive/tar".methods."(*Writer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages."archive/tar".methods."(*Writer).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# compress/gzip
+# ==============================================================================
+
+[packages."compress/gzip".types.Reader]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Gzip stream reader; must be closed after reading."
+
+[packages."compress/gzip".types.Writer]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Gzip stream writer; must be closed to flush compressed footer."
+
+[packages."compress/gzip".functions.NewReader]
+params = ["mut"]
+returns = ["owned", "copy"]
+
+[packages."compress/gzip".functions.NewWriter]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."compress/gzip".methods."(*Reader).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages."compress/gzip".methods."(*Reader).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages."compress/gzip".methods."(*Writer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages."compress/gzip".methods."(*Writer).Flush"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."compress/gzip".methods."(*Writer).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# crypto/tls
+# ==============================================================================
+
+[packages."crypto/tls".types.Conn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "TLS network connection; must be closed before leaving scope."
+
+[packages."crypto/tls".types.Config]
+mode = "owned"
+doc = "TLS configuration; must not be modified after being passed to a connection."
+
+[packages."crypto/tls".functions.Dial]
+params = ["copy", "copy", "ref"]
+returns = ["owned", "copy"]
+
+[packages."crypto/tls".functions.Listen]
+params = ["copy", "copy", "ref"]
+returns = ["owned", "copy"]
+
+[packages."crypto/tls".methods."(*Conn).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages."crypto/tls".methods."(*Conn).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages."crypto/tls".methods."(*Conn).Handshake"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."crypto/tls".methods."(*Conn).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# encoding/csv
+# ==============================================================================
+
+[packages."encoding/csv".types.Reader]
+mode = "owned"
+doc = "CSV record reader."
+
+[packages."encoding/csv".types.Writer]
+mode = "owned"
+doc = "Buffered CSV record writer."
+
+[packages."encoding/csv".functions.NewReader]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/csv".functions.NewWriter]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/csv".methods."(*Reader).Read"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."encoding/csv".methods."(*Reader).ReadAll"]
+receiver = "mut"
+returns = ["owned", "copy"]
+
+[packages."encoding/csv".methods."(*Writer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy"]
+
+[packages."encoding/csv".methods."(*Writer).WriteAll"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy"]
+
+[packages."encoding/csv".methods."(*Writer).Flush"]
+receiver = "mut"
+
+# ==============================================================================
+# encoding/xml
+# ==============================================================================
+
+[packages."encoding/xml".types.Encoder]
+mode = "owned"
+
+[packages."encoding/xml".types.Decoder]
+mode = "owned"
+
+[packages."encoding/xml".functions.Marshal]
+params = ["ref"]
+returns = ["owned", "copy"]
+
+[packages."encoding/xml".functions.Unmarshal]
+params = ["ref", "mut"]
+returns = ["copy"]
+
+[packages."encoding/xml".functions.NewEncoder]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/xml".functions.NewDecoder]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/xml".methods."(*Encoder).Encode"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy"]
+
+[packages."encoding/xml".methods."(*Decoder).Decode"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy"]
+
+# ==============================================================================
+# hash
+# ==============================================================================
+
+[packages.hash.types.Hash]
+mode = "owned"
+doc = "Common interface implemented by all hash functions."
+
+[packages.hash.methods."(Hash).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.hash.methods."(Hash).Sum"]
+receiver = "ref"
+params = ["mut"]
+returns = ["owned"]
+
+[packages.hash.methods."(Hash).Reset"]
+receiver = "mut"
+
+# ==============================================================================
+# log/slog
+# ==============================================================================
+
+[packages."log/slog".types.Logger]
+mode = "shared"
+doc = "Structured logger; safe for concurrent use by multiple goroutines."
+
+[packages."log/slog".functions.Default]
+returns = ["shared"]
+
+[packages."log/slog".functions.New]
+params = ["ref"]
+returns = ["shared"]
+
+[packages."log/slog".functions.Info]
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".functions.Warn]
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".functions.Error]
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".functions.Debug]
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".methods."(*Logger).Info"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".methods."(*Logger).Warn"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".methods."(*Logger).Error"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".methods."(*Logger).Debug"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+
+[packages."log/slog".methods."(*Logger).With"]
+receiver = "ref"
+params = [{ mode = "ref", variadic = true }]
+returns = ["shared"]
+
+# ==============================================================================
+# sync/atomic
+# ==============================================================================
+
+[packages."sync/atomic".types.Bool]
+mode = "shared"
+doc = "Atomic boolean value; safe for concurrent use."
+
+[packages."sync/atomic".types.Int32]
+mode = "shared"
+doc = "Atomic int32 value; safe for concurrent use."
+
+[packages."sync/atomic".types.Int64]
+mode = "shared"
+doc = "Atomic int64 value; safe for concurrent use."
+
+[packages."sync/atomic".types.Uint32]
+mode = "shared"
+doc = "Atomic uint32 value; safe for concurrent use."
+
+[packages."sync/atomic".types.Uint64]
+mode = "shared"
+doc = "Atomic uint64 value; safe for concurrent use."
+
+[packages."sync/atomic".types.Value]
+mode = "shared"
+doc = "Atomic consistently typed value; safe for concurrent use."
+
+[packages."sync/atomic".types.Pointer]
+mode = "shared"
+doc = "Atomic pointer value; safe for concurrent use."
+
+# ==============================================================================
+# net/url
+# ==============================================================================
+
+[packages."net/url".types.URL]
+mode = "owned"
+doc = "Parsed URL struct."
+
+[packages."net/url".types.Values]
+mode = "owned"
+doc = "Map of query parameter keys to value slices."
+
+[packages."net/url".functions.Parse]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."net/url".functions.ParseRequestURI]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."net/url".methods."(*URL).String"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages."net/url".methods."(*URL).Query"]
+receiver = "ref"
+returns = ["owned"]
+
+# ==============================================================================
+# path/filepath
+# ==============================================================================
+
+[packages."path/filepath".functions.Walk]
+params = ["copy", "ref"]
+returns = ["copy"]
+
+[packages."path/filepath".functions.WalkDir]
+params = ["copy", "ref"]
+returns = ["copy"]
+
+[packages."path/filepath".functions.Glob]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."path/filepath".functions.Abs]
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages."path/filepath".functions.Clean]
+params = ["copy"]
+returns = ["copy"]
+
+[packages."path/filepath".functions.Join]
+params = [{ mode = "copy", variadic = true }]
+returns = ["copy"]
+
+[packages."path/filepath".functions.Rel]
+params = ["copy", "copy"]
+returns = ["copy", "copy"]
+
+# ==============================================================================
+# sort
+# ==============================================================================
+
+[packages.sort.functions.Ints]
+params = ["mut"]
+
+[packages.sort.functions.Strings]
+params = ["mut"]
+
+[packages.sort.functions.Float64s]
+params = ["mut"]
+
+[packages.sort.functions.Slice]
+params = ["mut", "ref"]
+
+[packages.sort.functions.SliceStable]
+params = ["mut", "ref"]
+
+[packages.sort.functions.Sort]
+params = ["mut"]
+
+# ==============================================================================
+# strconv
+# ==============================================================================
+
+[packages.strconv.functions.Atoi]
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.strconv.functions.Itoa]
+params = ["copy"]
+returns = ["copy"]
+
+[packages.strconv.functions.FormatInt]
+params = ["copy", "copy"]
+returns = ["copy"]
+
+[packages.strconv.functions.ParseInt]
+params = ["copy", "copy", "copy"]
+returns = ["copy", "copy"]
+
+[packages.strconv.functions.AppendInt]
+params = ["mut", "copy", "copy"]
+returns = ["owned"]
+
+[packages.strconv.functions.AppendQuote]
+params = ["mut", "copy"]
+returns = ["owned"]

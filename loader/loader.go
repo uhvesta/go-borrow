@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -39,12 +40,60 @@ type goListPackage struct {
 	ImportPath string   `json:"ImportPath"`
 	Name       string   `json:"Name"`
 	Standard   bool     `json:"Standard"`
+	DepOnly    bool     `json:"DepOnly"`
 	Export     string   `json:"Export"`
 	GoFiles    []string `json:"GoFiles"`
 	Imports    []string `json:"Imports"`
-	Error      *struct {
+	Module     *struct {
+		Main bool `json:"Main"`
+	} `json:"Module"`
+	Error *struct {
 		Err string `json:"Err"`
 	} `json:"Error"`
+}
+
+// stdlibCacheKey uniquely identifies a cached standard library package export
+// path for a given Go toolchain binary.
+type stdlibCacheKey struct {
+	goBin      string
+	importPath string
+}
+
+var (
+	stdlibCacheMu    sync.RWMutex
+	stdlibExportPath = make(map[stdlibCacheKey]string)
+	stdlibDepsCached = make(map[stdlibCacheKey]bool)
+)
+
+func cachedStdlibExport(goBin, importPath string) (string, bool) {
+	stdlibCacheMu.RLock()
+	p, ok := stdlibExportPath[stdlibCacheKey{goBin: goBin, importPath: importPath}]
+	stdlibCacheMu.RUnlock()
+	return p, ok
+}
+
+func isStdlibDepsCached(goBin, importPath string) bool {
+	stdlibCacheMu.RLock()
+	ok := stdlibDepsCached[stdlibCacheKey{goBin: goBin, importPath: importPath}]
+	stdlibCacheMu.RUnlock()
+	return ok
+}
+
+func cacheStdlibPackages(goBin string, pkgs []*goListPackage, fromDeps bool) {
+	stdlibCacheMu.Lock()
+	defer stdlibCacheMu.Unlock()
+	for _, p := range pkgs {
+		if p == nil || !p.Standard || p.Error != nil || p.ImportPath == "" {
+			continue
+		}
+		key := stdlibCacheKey{goBin: goBin, importPath: p.ImportPath}
+		if p.Export != "" {
+			stdlibExportPath[key] = p.Export
+		}
+		if fromDeps && (p.Export != "" || p.ImportPath == "unsafe") {
+			stdlibDepsCached[key] = true
+		}
+	}
 }
 
 // newTypesInfo initializes a types.Info with all required maps allocated.
@@ -76,17 +125,34 @@ func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
 		patterns = []string{"."}
 	}
 
-	targetMeta, err := runGoList(absDir, false, patterns)
+	allMeta, err := runGoListDeps(absDir, true, patterns)
 	if err != nil {
-		return nil, err
+		// Fall back to metadata-only listing in case -export failed due to a
+		// build error in a target package that conf.Check should report.
+		allMeta, err = runGoListDeps(absDir, false, patterns)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	fset := token.NewFileSet()
-	imp := newWorkspaceImporter(fset, absDir)
+	imp := newWorkspaceImporter(fset, absDir, false)
 
-	// Register target packages in the importer metadata map so sibling
-	// packages within the requested set resolve without extra `go list` calls.
-	imp.registerMetadata(targetMeta)
+	// Separate target packages from dependency-only packages, register
+	// workspace package metadata, and populate pre-compiled export paths from
+	// the single `go list -deps -json -export` invocation.
+	var targetMeta []*goListPackage
+	var workspaceMeta []*goListPackage
+	for _, meta := range allMeta {
+		if !meta.DepOnly {
+			targetMeta = append(targetMeta, meta)
+		}
+		if !meta.DepOnly || (meta.Module != nil && meta.Module.Main) || (meta.Module == nil && !meta.Standard) {
+			workspaceMeta = append(workspaceMeta, meta)
+		}
+	}
+	imp.registerMetadata(workspaceMeta)
+	imp.registerExports(allMeta, true)
 
 	loaded := make([]*LoadedPackage, 0, len(targetMeta))
 	for _, meta := range targetMeta {
@@ -133,7 +199,12 @@ func LoadSource(fset *token.FileSet, pkgName, filename, src string, workspaceDir
 		pkgName = file.Name.Name
 	}
 
-	imp := newWorkspaceImporter(fset, absDir)
+	directImports := collectFileImports(file)
+	imp := newWorkspaceImporter(fset, absDir, false)
+	if len(directImports) > 0 {
+		imp.preloadExportsForImports(absDir, directImports)
+	}
+
 	info := newTypesInfo()
 	conf := types.Config{
 		Importer: imp,
@@ -154,6 +225,29 @@ func LoadSource(fset *token.FileSet, pkgName, filename, src string, workspaceDir
 		Pkg:        pkg,
 		Info:       info,
 	}, nil
+}
+
+func collectFileImports(file *ast.File) []string {
+	if file == nil || len(file.Imports) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(file.Imports))
+	imports := make([]string, 0, len(file.Imports))
+	for _, spec := range file.Imports {
+		if spec.Path == nil {
+			continue
+		}
+		p, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || p == "" || p == "unsafe" || p == "C" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		imports = append(imports, p)
+	}
+	return imports
 }
 
 func (w *workspaceImporter) importedDirs(excludeDir string) []string {
@@ -185,6 +279,7 @@ func (w *workspaceImporter) importedDirs(excludeDir string) []string {
 type workspaceImporter struct {
 	fset         *token.FileSet
 	workspaceDir string
+	goBin        string
 	gcImp        types.Importer
 
 	mu         sync.Mutex
@@ -195,10 +290,11 @@ type workspaceImporter struct {
 	exportPath map[string]string
 }
 
-func newWorkspaceImporter(fset *token.FileSet, workspaceDir string) *workspaceImporter {
+func newWorkspaceImporter(fset *token.FileSet, workspaceDir string, preloadWorkspace bool) *workspaceImporter {
 	imp := &workspaceImporter{
 		fset:         fset,
 		workspaceDir: workspaceDir,
+		goBin:        goBinary(),
 		metaByPath:   make(map[string]*goListPackage),
 		loaded:       make(map[string]*LoadedPackage),
 		pkgs:         make(map[string]*types.Package),
@@ -209,14 +305,81 @@ func newWorkspaceImporter(fset *token.FileSet, workspaceDir string) *workspaceIm
 
 	// Best-effort preload of workspace packages from the module root so local
 	// imports resolve immediately from source without repeated `go list` calls.
-	rootDir := findModuleRoot(workspaceDir)
-	if rootDir != "" {
-		if pkgs, err := runGoList(rootDir, false, []string{"./..."}); err == nil {
-			imp.registerMetadata(pkgs)
+	if preloadWorkspace {
+		rootDir := findModuleRoot(workspaceDir)
+		if rootDir != "" {
+			if pkgs, err := runGoList(rootDir, false, []string{"./..."}); err == nil {
+				imp.registerMetadata(pkgs)
+			}
 		}
 	}
 
 	return imp
+}
+
+func (w *workspaceImporter) registerExports(pkgs []*goListPackage, fromDeps bool) {
+	w.mu.Lock()
+	for _, p := range pkgs {
+		if p == nil || p.ImportPath == "" || p.Error != nil {
+			continue
+		}
+		if p.Export != "" {
+			w.exportPath[p.ImportPath] = p.Export
+		}
+	}
+	w.mu.Unlock()
+	cacheStdlibPackages(w.goBin, pkgs, fromDeps)
+}
+
+// preloadExportsForImports resolves export paths for all non-workspace imports
+// (including imports of local workspace packages in metaByPath) in a single
+// `go list -deps -json -export` invocation.
+func (w *workspaceImporter) preloadExportsForImports(dir string, importPaths []string) {
+	queue := append([]string(nil), importPaths...)
+	seen := make(map[string]struct{}, len(queue))
+	var toResolve []string
+
+	w.mu.Lock()
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if p == "" || p == "unsafe" || p == "C" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+
+		if meta, isWorkspace := w.metaByPath[p]; isWorkspace {
+			queue = append(queue, meta.Imports...)
+			continue
+		}
+		if isStdlibDepsCached(w.goBin, p) {
+			continue
+		}
+		toResolve = append(toResolve, p)
+	}
+	w.mu.Unlock()
+
+	if len(toResolve) == 0 {
+		return
+	}
+	pkgs, err := runGoListDeps(dir, true, toResolve)
+	if err != nil {
+		pkgs, err = runGoListDeps(dir, false, toResolve)
+		if err != nil {
+			return
+		}
+	}
+	var workspaceMeta []*goListPackage
+	for _, p := range pkgs {
+		if p != nil && ((p.Module != nil && p.Module.Main) || (p.Module == nil && !p.Standard)) {
+			workspaceMeta = append(workspaceMeta, p)
+		}
+	}
+	w.registerMetadata(workspaceMeta)
+	w.registerExports(pkgs, true)
 }
 
 func (w *workspaceImporter) registerMetadata(pkgs []*goListPackage) {
@@ -292,48 +455,67 @@ func (w *workspaceImporter) ImportFrom(path, dir string, mode types.ImportMode) 
 	return pkg, nil
 }
 
-// lookupExport resolves compiled export data for a package path via `go list -export -json`.
+// lookupExport resolves compiled export data for a package path, checking
+// pre-populated and process-cached paths before falling back to `go list -export -json`.
 func (w *workspaceImporter) lookupExport(p string) (io.ReadCloser, error) {
 	w.mu.Lock()
 	expFile := w.exportPath[p]
 	w.mu.Unlock()
 	if expFile == "" {
-		sub, subErr := runGoList(w.workspaceDir, true, []string{p})
-		if subErr != nil || len(sub) == 0 || sub[0].Export == "" {
-			return nil, fmt.Errorf("no export file for %q", p)
+		if cached, ok := cachedStdlibExport(w.goBin, p); ok {
+			expFile = cached
 		}
-		expFile = sub[0].Export
-		w.mu.Lock()
-		w.exportPath[p] = expFile
-		w.mu.Unlock()
 	}
-	return os.Open(expFile)
+	if expFile != "" {
+		if _, err := os.Stat(expFile); err == nil {
+			return os.Open(expFile)
+		}
+	}
+	sub, subErr := runGoList(w.workspaceDir, true, []string{p})
+	if subErr != nil || len(sub) == 0 || sub[0].Export == "" {
+		return nil, fmt.Errorf("no export file for %q", p)
+	}
+	w.registerExports(sub, false)
+	return os.Open(sub[0].Export)
 }
 
-// importFromExport uses `go list -export -json` to obtain compiled export data
-// for path and imports it via the shared go/importer compiler importer.
+// importFromExport obtains compiled export data for path (using cached or
+// pre-populated paths when available, or a single `go list -deps -export -json`
+// invocation on miss) and imports it via the shared go/importer compiler importer.
 func (w *workspaceImporter) importFromExport(path, dir string) (*types.Package, error) {
 	w.mu.Lock()
 	_, cached := w.exportPath[path]
 	w.mu.Unlock()
 	if !cached {
-		pkgs, err := runGoList(dir, true, []string{path})
+		if exp, ok := cachedStdlibExport(w.goBin, path); ok {
+			w.mu.Lock()
+			w.exportPath[path] = exp
+			w.mu.Unlock()
+			cached = true
+		}
+	}
+	if !cached {
+		pkgs, err := runGoListDeps(dir, true, []string{path})
 		if err != nil {
 			return nil, err
 		}
-		if len(pkgs) == 0 {
+		w.registerExports(pkgs, true)
+		var m *goListPackage
+		for _, cand := range pkgs {
+			if cand.ImportPath == path {
+				m = cand
+				break
+			}
+		}
+		if m == nil {
 			return nil, fmt.Errorf("package %q not found", path)
 		}
-		m := pkgs[0]
 		if m.Error != nil && m.Error.Err != "" {
 			return nil, fmt.Errorf("%s", m.Error.Err)
 		}
 		if m.Export == "" {
 			return nil, fmt.Errorf("no export data available for %q", path)
 		}
-		w.mu.Lock()
-		w.exportPath[path] = m.Export
-		w.mu.Unlock()
 	}
 	return w.gcImp.Import(path)
 }
@@ -420,7 +602,21 @@ func goBinary() string {
 // runGoList executes `go list -json` (optionally with `-export`) in dir for
 // the given patterns and decodes the concatenated JSON stream.
 func runGoList(dir string, export bool, patterns []string) ([]*goListPackage, error) {
-	args := []string{"list", "-json"}
+	return runGoListWithFlags(dir, false, export, patterns)
+}
+
+// runGoListDeps executes `go list -deps -json` (optionally with `-export`) in
+// dir for the given patterns and decodes the concatenated JSON stream.
+func runGoListDeps(dir string, export bool, patterns []string) ([]*goListPackage, error) {
+	return runGoListWithFlags(dir, true, export, patterns)
+}
+
+func runGoListWithFlags(dir string, deps, export bool, patterns []string) ([]*goListPackage, error) {
+	args := []string{"list"}
+	if deps {
+		args = append(args, "-deps")
+	}
+	args = append(args, "-json")
 	if export {
 		args = append(args, "-export")
 	}

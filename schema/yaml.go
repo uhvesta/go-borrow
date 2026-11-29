@@ -10,74 +10,102 @@ import (
 // parseYAML parses a subset of YAML 1.2 sufficient for .borrow.yaml/.borrow.yml
 // files into a nested map[string]any structure.
 // Supported value types are map[string]any, []any, string, bool, and int64.
+// Supports block and flow collections, multi-line block scalars (| and > with
+// optional -/+ chomping), anchors (&name), aliases (*name), and merge keys (<<).
 func parseYAML(data []byte) (map[string]any, error) {
 	src := strings.TrimPrefix(string(data), "\uFEFF")
 	src = strings.ReplaceAll(src, "\r\n", "\n")
-	rawLines := strings.Split(src, "\n")
-
-	lines := make([]yamlLine, 0, len(rawLines))
-	for i, raw := range rawLines {
-		cleaned, err := stripYAMLComment(raw, i+1)
-		if err != nil {
-			return nil, err
-		}
-		trimmed := strings.TrimRight(cleaned, " \t")
-		if strings.TrimSpace(trimmed) == "" {
-			continue
-		}
-		if trimmed == "---" || trimmed == "..." {
-			continue
-		}
-		indent := 0
-		for indent < len(trimmed) && trimmed[indent] == ' ' {
-			indent++
-		}
-		if indent < len(trimmed) && trimmed[indent] == '\t' {
-			return nil, fmt.Errorf("yaml line %d: tabs are not allowed for indentation", i+1)
-		}
-		lines = append(lines, yamlLine{
-			num:    i + 1,
-			indent: indent,
-			text:   trimmed[indent:],
-		})
-	}
-
-	if len(lines) == 0 {
+	src = strings.TrimSuffix(src, "\n")
+	if src == "" {
 		return map[string]any{}, nil
 	}
 
-	p := &yamlParser{lines: lines}
-	val, err := p.parseBlock(lines[0].indent)
+	p := &yamlParser{
+		rawLines: strings.Split(src, "\n"),
+		anchors:  make(map[string]any),
+	}
+
+	first, ok, err := p.peekLine()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return map[string]any{}, nil
+	}
+
+	val, err := p.parseBlock(first.indent)
 	if err != nil {
 		return nil, err
 	}
 	root, ok := val.(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("yaml line %d: top-level document must be a mapping", lines[0].num)
+		return nil, fmt.Errorf("yaml line %d: top-level document must be a mapping", first.num)
 	}
-	if p.idx < len(p.lines) {
-		return nil, fmt.Errorf("yaml line %d: unexpected trailing content %q", p.lines[p.idx].num, p.lines[p.idx].text)
+	if rem, hasRem, err := p.peekLine(); err != nil {
+		return nil, err
+	} else if hasRem {
+		return nil, fmt.Errorf("yaml line %d: unexpected trailing content %q", rem.num, rem.text)
 	}
 	return root, nil
 }
 
 type yamlLine struct {
 	num    int
+	rawIdx int
 	indent int
 	text   string
 }
 
 type yamlParser struct {
-	lines []yamlLine
-	idx   int
+	rawLines []string
+	idx      int
+	anchors  map[string]any
 }
 
-func (p *yamlParser) eof() bool {
-	return p.idx >= len(p.lines)
-}
+// peekLine skips blank lines, comment-only lines, and document markers (--- / ...)
+// and returns the next parsed YAML line without consuming it.
+func (p *yamlParser) peekLine() (yamlLine, bool, error) {
+	for p.idx < len(p.rawLines) {
+		raw := p.rawLines[p.idx]
+		lineNum := p.idx + 1
 
-func (p *yamlParser) peek() yamlLine {
-	return p.lines[p.idx]
+		// Check leading indentation for tabs before stripping comments,
+		// skipping blank/whitespace-only lines first.
+		if strings.TrimSpace(raw) == "" {
+			p.idx++
+			continue
+		}
+
+		indent := 0
+		for indent < len(raw) && raw[indent] == ' ' {
+			indent++
+		}
+		if indent < len(raw) && raw[indent] == '\t' {
+			return yamlLine{}, false, fmt.Errorf("yaml line %d: tabs are not allowed for indentation", lineNum)
+		}
+
+		cleaned, err := stripYAMLComment(raw, lineNum)
+		if err != nil {
+			return yamlLine{}, false, err
+		}
+		trimmed := strings.TrimRight(cleaned, " \t")
+		if strings.TrimSpace(trimmed) == "" {
+			p.idx++
+			continue
+		}
+		if trimmed == "---" || trimmed == "..." {
+			p.idx++
+			continue
+		}
+
+		return yamlLine{
+			num:    lineNum,
+			rawIdx: p.idx,
+			indent: indent,
+			text:   trimmed[indent:],
+		}, true, nil
+	}
+	return yamlLine{}, false, nil
 }
 
 func isYAMLSeqLine(text string) bool {
@@ -85,10 +113,14 @@ func isYAMLSeqLine(text string) bool {
 }
 
 func (p *yamlParser) parseBlock(indent int) (any, error) {
-	if p.eof() {
+	ln, ok, err := p.peekLine()
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
 		return map[string]any{}, nil
 	}
-	if isYAMLSeqLine(p.peek().text) {
+	if isYAMLSeqLine(ln.text) {
 		return p.parseBlockSequence(indent)
 	}
 	return p.parseBlockMapping(indent)
@@ -96,8 +128,16 @@ func (p *yamlParser) parseBlock(indent int) (any, error) {
 
 func (p *yamlParser) parseBlockMapping(indent int) (map[string]any, error) {
 	m := make(map[string]any)
-	for !p.eof() {
-		ln := p.peek()
+	explicitKeys := make(map[string]bool)
+
+	for {
+		ln, ok, err := p.peekLine()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
 		if ln.indent < indent {
 			break
 		}
@@ -107,57 +147,98 @@ func (p *yamlParser) parseBlockMapping(indent int) (map[string]any, error) {
 		if isYAMLSeqLine(ln.text) {
 			break
 		}
-		p.idx++
+		p.idx = ln.rawIdx + 1
 
-		key, rest, ok, err := splitYAMLMappingEntry(ln.text, ln.num)
+		key, rest, isMap, err := splitYAMLMappingEntry(ln.text, ln.num)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
+		if !isMap {
 			return nil, fmt.Errorf("yaml line %d: expected mapping entry 'key: value', got %q", ln.num, ln.text)
 		}
-		if _, exists := m[key]; exists {
+
+		val, err := p.parseMappingValue(rest, indent, ln.num)
+		if err != nil {
+			return nil, err
+		}
+
+		if key == "<<" {
+			if mergeMap, ok := val.(map[string]any); ok {
+				for mk, mv := range mergeMap {
+					if !explicitKeys[mk] {
+						if _, exists := m[mk]; !exists {
+							m[mk] = cloneYAMLValue(mv)
+						}
+					}
+				}
+				continue
+			}
+			return nil, fmt.Errorf("yaml line %d: merge key '<<' requires a mapping value", ln.num)
+		}
+
+		if explicitKeys[key] {
 			return nil, fmt.Errorf("yaml line %d: duplicate key %q", ln.num, key)
 		}
-
-		if rest != "" {
-			val, err := parseYAMLInlineValue(rest, ln.num)
-			if err != nil {
-				return nil, err
-			}
-			m[key] = val
-			continue
-		}
-
-		// Value is on subsequent indented lines (or a same-indent sequence).
-		if p.eof() {
-			m[key] = map[string]any{}
-			continue
-		}
-		next := p.peek()
-		if next.indent > indent {
-			val, err := p.parseBlock(next.indent)
-			if err != nil {
-				return nil, err
-			}
-			m[key] = val
-		} else if next.indent == indent && isYAMLSeqLine(next.text) {
-			val, err := p.parseBlockSequence(indent)
-			if err != nil {
-				return nil, err
-			}
-			m[key] = val
-		} else {
-			m[key] = map[string]any{}
-		}
+		explicitKeys[key] = true
+		m[key] = val
 	}
 	return m, nil
 }
 
+func (p *yamlParser) parseMappingValue(rest string, parentIndent int, lineNum int) (any, error) {
+	anchor, rest, err := extractYAMLAnchor(rest, lineNum)
+	if err != nil {
+		return nil, err
+	}
+
+	var val any
+	if rest == "" {
+		next, ok, err := p.peekLine()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			val = map[string]any{}
+		} else if next.indent > parentIndent {
+			val, err = p.parseBlock(next.indent)
+			if err != nil {
+				return nil, err
+			}
+		} else if next.indent == parentIndent && isYAMLSeqLine(next.text) {
+			val, err = p.parseBlockSequence(parentIndent)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			val = map[string]any{}
+		}
+	} else if style, chomp, isScalar, err := parseBlockScalarHeader(rest, lineNum); err != nil {
+		return nil, err
+	} else if isScalar {
+		val = p.parseBlockScalar(parentIndent, style, chomp)
+	} else {
+		val, err = p.parseInlineValue(rest, lineNum)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if anchor != "" {
+		p.anchors[anchor] = cloneYAMLValue(val)
+	}
+	return val, nil
+}
+
 func (p *yamlParser) parseBlockSequence(indent int) ([]any, error) {
 	seq := make([]any, 0)
-	for !p.eof() {
-		ln := p.peek()
+	for {
+		ln, ok, err := p.peekLine()
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			break
+		}
 		if ln.indent < indent {
 			break
 		}
@@ -167,7 +248,7 @@ func (p *yamlParser) parseBlockSequence(indent int) ([]any, error) {
 		if !isYAMLSeqLine(ln.text) {
 			break
 		}
-		p.idx++
+		p.idx = ln.rawIdx + 1
 
 		afterDash := ""
 		itemIndent := indent + 2
@@ -178,14 +259,36 @@ func (p *yamlParser) parseBlockSequence(indent int) ([]any, error) {
 			afterDash = trimmed
 		}
 
-		if afterDash == "" {
-			if p.eof() || p.peek().indent <= indent {
-				seq = append(seq, nil)
-				continue
-			}
-			val, err := p.parseBlock(p.peek().indent)
+		anchor, afterAnchor, err := extractYAMLAnchor(afterDash, ln.num)
+		if err != nil {
+			return nil, err
+		}
+
+		if afterAnchor == "" {
+			next, hasNext, err := p.peekLine()
 			if err != nil {
 				return nil, err
+			}
+			var val any
+			if hasNext && next.indent > indent {
+				val, err = p.parseBlock(next.indent)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if anchor != "" {
+				p.anchors[anchor] = cloneYAMLValue(val)
+			}
+			seq = append(seq, val)
+			continue
+		}
+
+		if style, chomp, isScalar, err := parseBlockScalarHeader(afterAnchor, ln.num); err != nil {
+			return nil, err
+		} else if isScalar {
+			val := p.parseBlockScalar(indent, style, chomp)
+			if anchor != "" {
+				p.anchors[anchor] = cloneYAMLValue(val)
 			}
 			seq = append(seq, val)
 			continue
@@ -194,30 +297,24 @@ func (p *yamlParser) parseBlockSequence(indent int) ([]any, error) {
 		// Check if the sequence item starts an inline block mapping:
 		//   - mode: ref
 		//     borrows_from: receiver
-		if !strings.HasPrefix(afterDash, "{") && !strings.HasPrefix(afterDash, "[") {
-			key, rest, isMap, err := splitYAMLMappingEntry(afterDash, ln.num)
+		if !strings.HasPrefix(afterAnchor, "{") && !strings.HasPrefix(afterAnchor, "[") && !strings.HasPrefix(afterAnchor, "*") {
+			key, rest, isMap, err := splitYAMLMappingEntry(afterAnchor, ln.num)
 			if err != nil {
 				return nil, err
 			}
 			if isMap {
 				entryMap := make(map[string]any)
-				if rest != "" {
-					val, err := parseYAMLInlineValue(rest, ln.num)
-					if err != nil {
-						return nil, err
-					}
-					entryMap[key] = val
-				} else if !p.eof() && p.peek().indent > itemIndent {
-					val, err := p.parseBlock(p.peek().indent)
-					if err != nil {
-						return nil, err
-					}
-					entryMap[key] = val
-				} else {
-					entryMap[key] = map[string]any{}
+				firstVal, err := p.parseMappingValue(rest, itemIndent, ln.num)
+				if err != nil {
+					return nil, err
 				}
+				entryMap[key] = firstVal
 
-				if !p.eof() && p.peek().indent == itemIndent && !isYAMLSeqLine(p.peek().text) {
+				next, hasNext, err := p.peekLine()
+				if err != nil {
+					return nil, err
+				}
+				if hasNext && next.indent == itemIndent && !isYAMLSeqLine(next.text) {
 					more, err := p.parseBlockMapping(itemIndent)
 					if err != nil {
 						return nil, err
@@ -229,18 +326,223 @@ func (p *yamlParser) parseBlockSequence(indent int) ([]any, error) {
 						entryMap[k] = v
 					}
 				}
+				if anchor != "" {
+					p.anchors[anchor] = cloneYAMLValue(entryMap)
+				}
 				seq = append(seq, entryMap)
 				continue
 			}
 		}
 
-		val, err := parseYAMLInlineValue(afterDash, ln.num)
+		val, err := p.parseInlineValue(afterAnchor, ln.num)
 		if err != nil {
 			return nil, err
+		}
+		if anchor != "" {
+			p.anchors[anchor] = cloneYAMLValue(val)
 		}
 		seq = append(seq, val)
 	}
 	return seq, nil
+}
+
+// parseBlockScalarHeader checks whether s is a YAML block scalar indicator
+// ('|' or '>') with optional chomping ('-' or '+').
+func parseBlockScalarHeader(s string, lineNum int) (style byte, chomp byte, ok bool, err error) {
+	if len(s) == 0 || (s[0] != '|' && s[0] != '>') {
+		return 0, 0, false, nil
+	}
+	style = s[0]
+	rest := s[1:]
+	if rest == "" {
+		return style, 0, true, nil
+	}
+	if len(rest) == 1 && (rest[0] == '-' || rest[0] == '+') {
+		return style, rest[0], true, nil
+	}
+	return 0, 0, false, fmt.Errorf("yaml line %d: invalid block scalar header %q", lineNum, s)
+}
+
+func (p *yamlParser) parseBlockScalar(parentIndent int, style byte, chomp byte) string {
+	startIdx := p.idx
+	blockIndent := -1
+
+	// Find the indentation of the first non-empty content line.
+	for j := p.idx; j < len(p.rawLines); j++ {
+		raw := p.rawLines[j]
+		if strings.TrimLeft(raw, " ") == "" {
+			continue
+		}
+		sp := countLeadingSpaces(raw)
+		if sp <= parentIndent {
+			// No content lines belong to this block scalar.
+			emptyCount := j - startIdx
+			p.idx = j
+			if chomp == '+' && emptyCount > 0 {
+				return strings.Repeat("\n", emptyCount)
+			}
+			return ""
+		}
+		blockIndent = sp
+		break
+	}
+
+	if blockIndent == -1 {
+		// Only empty lines until EOF.
+		emptyCount := len(p.rawLines) - startIdx
+		p.idx = len(p.rawLines)
+		if chomp == '+' && emptyCount > 0 {
+			return strings.Repeat("\n", emptyCount)
+		}
+		return ""
+	}
+
+	var lines []string
+	for p.idx < len(p.rawLines) {
+		raw := p.rawLines[p.idx]
+		if strings.TrimLeft(raw, " ") == "" {
+			if len(raw) > blockIndent {
+				lines = append(lines, raw[blockIndent:])
+			} else {
+				lines = append(lines, "")
+			}
+			p.idx++
+			continue
+		}
+		sp := countLeadingSpaces(raw)
+		if sp < blockIndent {
+			break
+		}
+		lines = append(lines, raw[blockIndent:])
+		p.idx++
+	}
+
+	lastContent := len(lines) - 1
+	for lastContent >= 0 && lines[lastContent] == "" {
+		lastContent--
+	}
+	content := lines[:lastContent+1]
+	trailingEmpty := len(lines) - (lastContent + 1)
+
+	if len(content) == 0 {
+		if chomp == '+' && trailingEmpty > 0 {
+			return strings.Repeat("\n", trailingEmpty)
+		}
+		return ""
+	}
+
+	var body string
+	if style == '|' {
+		body = strings.Join(content, "\n")
+	} else {
+		body = foldYAMLBlockLines(content)
+	}
+
+	switch chomp {
+	case '-':
+		return body
+	case '+':
+		return body + "\n" + strings.Repeat("\n", trailingEmpty)
+	default:
+		return body + "\n"
+	}
+}
+
+func countLeadingSpaces(s string) int {
+	n := 0
+	for n < len(s) && s[n] == ' ' {
+		n++
+	}
+	return n
+}
+
+func foldYAMLBlockLines(content []string) string {
+	var b strings.Builder
+	for i, line := range content {
+		if i == 0 {
+			b.WriteString(line)
+			continue
+		}
+		prev := content[i-1]
+		prevMoreIndented := len(prev) > 0 && (prev[0] == ' ' || prev[0] == '\t')
+		curMoreIndented := len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+
+		if line == "" {
+			if prevMoreIndented {
+				b.WriteString("\n\n")
+			} else {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		if prev == "" {
+			b.WriteString(line)
+			continue
+		}
+		if prevMoreIndented || curMoreIndented {
+			b.WriteByte('\n')
+			b.WriteString(line)
+			continue
+		}
+		b.WriteByte(' ')
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+func isYAMLAnchorChar(c byte) bool {
+	switch c {
+	case ' ', '\t', '\r', '\n', ',', '[', ']', '{', '}':
+		return false
+	default:
+		return true
+	}
+}
+
+func extractYAMLAnchor(s string, lineNum int) (anchor string, rest string, err error) {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || s[0] != '&' {
+		return "", s, nil
+	}
+	end := 1
+	for end < len(s) && isYAMLAnchorChar(s[end]) {
+		end++
+	}
+	name := s[1:end]
+	if name == "" {
+		return "", "", fmt.Errorf("yaml line %d: empty anchor name", lineNum)
+	}
+	if end < len(s) && s[end] != ' ' && s[end] != '\t' {
+		return "", "", fmt.Errorf("yaml line %d: invalid character %q in anchor name", lineNum, s[end])
+	}
+	return name, strings.TrimSpace(s[end:]), nil
+}
+
+func (p *yamlParser) resolveAlias(name string, lineNum int) (any, error) {
+	val, ok := p.anchors[name]
+	if !ok {
+		return nil, fmt.Errorf("yaml line %d: undefined alias *%s", lineNum, name)
+	}
+	return cloneYAMLValue(val), nil
+}
+
+func cloneYAMLValue(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		cp := make(map[string]any, len(tv))
+		for k, val := range tv {
+			cp[k] = cloneYAMLValue(val)
+		}
+		return cp
+	case []any:
+		cp := make([]any, len(tv))
+		for i, val := range tv {
+			cp[i] = cloneYAMLValue(val)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 // stripYAMLComment removes comments starting with '#' when not inside quotes
@@ -347,14 +649,41 @@ func splitYAMLMappingEntry(s string, lineNum int) (string, string, bool, error) 
 	}
 }
 
-func parseYAMLInlineValue(s string, lineNum int) (any, error) {
+func (p *yamlParser) parseInlineValue(s string, lineNum int) (any, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return "", nil
 	}
+	if s[0] == '&' {
+		anchor, rest, err := extractYAMLAnchor(s, lineNum)
+		if err != nil {
+			return nil, err
+		}
+		val, err := p.parseInlineValue(rest, lineNum)
+		if err != nil {
+			return nil, err
+		}
+		p.anchors[anchor] = cloneYAMLValue(val)
+		return val, nil
+	}
+	if s[0] == '*' {
+		end := 1
+		for end < len(s) && isYAMLAnchorChar(s[end]) {
+			end++
+		}
+		name := s[1:end]
+		if name == "" {
+			return nil, fmt.Errorf("yaml line %d: empty alias name", lineNum)
+		}
+		if strings.TrimSpace(s[end:]) != "" {
+			return nil, fmt.Errorf("yaml line %d: unexpected trailing text %q after alias *%s", lineNum, strings.TrimSpace(s[end:]), name)
+		}
+		return p.resolveAlias(name, lineNum)
+	}
+
 	switch s[0] {
 	case '[':
-		fp := &yamlFlowParser{src: s, line: lineNum}
+		fp := &yamlFlowParser{src: s, line: lineNum, anchors: p.anchors}
 		val, err := fp.parseFlowSeq()
 		if err != nil {
 			return nil, err
@@ -365,7 +694,7 @@ func parseYAMLInlineValue(s string, lineNum int) (any, error) {
 		}
 		return val, nil
 	case '{':
-		fp := &yamlFlowParser{src: s, line: lineNum}
+		fp := &yamlFlowParser{src: s, line: lineNum, anchors: p.anchors}
 		val, err := fp.parseFlowMap()
 		if err != nil {
 			return nil, err
@@ -483,9 +812,10 @@ func parseYAMLSingleQuoted(s string, lineNum int) (string, int, error) {
 }
 
 type yamlFlowParser struct {
-	src  string
-	pos  int
-	line int
+	src     string
+	pos     int
+	line    int
+	anchors map[string]any
 }
 
 func (fp *yamlFlowParser) eof() bool {
@@ -638,25 +968,62 @@ func (fp *yamlFlowParser) parseFlowValue(stopChars string) (any, error) {
 	if fp.eof() {
 		return nil, fmt.Errorf("yaml line %d: unexpected EOF while parsing flow value", fp.line)
 	}
+
+	var anchor string
+	if fp.src[fp.pos] == '&' {
+		fp.pos++
+		start := fp.pos
+		for !fp.eof() && isYAMLAnchorChar(fp.src[fp.pos]) {
+			fp.pos++
+		}
+		anchor = fp.src[start:fp.pos]
+		if anchor == "" {
+			return nil, fmt.Errorf("yaml line %d: empty anchor name in flow collection", fp.line)
+		}
+		fp.skipWS()
+		if fp.eof() {
+			return nil, fmt.Errorf("yaml line %d: expected value after anchor &%s", fp.line, anchor)
+		}
+	}
+
+	var val any
+	var err error
 	switch fp.src[fp.pos] {
+	case '*':
+		fp.pos++
+		start := fp.pos
+		for !fp.eof() && isYAMLAnchorChar(fp.src[fp.pos]) {
+			fp.pos++
+		}
+		alias := fp.src[start:fp.pos]
+		if alias == "" {
+			return nil, fmt.Errorf("yaml line %d: empty alias name in flow collection", fp.line)
+		}
+		v, ok := fp.anchors[alias]
+		if !ok {
+			return nil, fmt.Errorf("yaml line %d: undefined alias *%s", fp.line, alias)
+		}
+		val = cloneYAMLValue(v)
 	case '[':
-		return fp.parseFlowSeq()
+		val, err = fp.parseFlowSeq()
 	case '{':
-		return fp.parseFlowMap()
+		val, err = fp.parseFlowMap()
 	case '"':
-		s, n, err := parseYAMLDoubleQuoted(fp.src[fp.pos:], fp.line)
-		if err != nil {
-			return nil, err
+		var s string
+		var n int
+		s, n, err = parseYAMLDoubleQuoted(fp.src[fp.pos:], fp.line)
+		if err == nil {
+			fp.pos += n
+			val = s
 		}
-		fp.pos += n
-		return s, nil
 	case '\'':
-		s, n, err := parseYAMLSingleQuoted(fp.src[fp.pos:], fp.line)
-		if err != nil {
-			return nil, err
+		var s string
+		var n int
+		s, n, err = parseYAMLSingleQuoted(fp.src[fp.pos:], fp.line)
+		if err == nil {
+			fp.pos += n
+			val = s
 		}
-		fp.pos += n
-		return s, nil
 	default:
 		start := fp.pos
 		for !fp.eof() && !strings.ContainsRune(stopChars, rune(fp.src[fp.pos])) {
@@ -666,6 +1033,13 @@ func (fp *yamlFlowParser) parseFlowValue(stopChars string) (any, error) {
 		if raw == "" {
 			return nil, fmt.Errorf("yaml line %d: empty value in flow collection", fp.line)
 		}
-		return parseYAMLUnquotedScalar(raw), nil
+		val = parseYAMLUnquotedScalar(raw)
 	}
+	if err != nil {
+		return nil, err
+	}
+	if anchor != "" && fp.anchors != nil {
+		fp.anchors[anchor] = cloneYAMLValue(val)
+	}
+	return val, nil
 }
