@@ -11,9 +11,10 @@ import (
 // GenericFuncReqs summarizes the ownership requirements inferred for each type
 // parameter of a generic Go function by analyzing its CFG IR body.
 type GenericFuncReqs struct {
-	TypeParamNames []string
-	RequiresCopy   []bool // true if the body duplicates/copies values of type param i
-	DiscardsParam  []bool // true if a direct parameter of type param i is dropped without returning/moving
+	TypeParamNames    []string
+	RequiresCopy      []bool // true if the body duplicates/copies values of type param i
+	RequiresValueCopy []bool // true if the body shallow-copies type param i via Own.Get / Ref.Deref / Mut.Deref / Shared.Deref
+	DiscardsParam     []bool // true if a direct parameter of type param i is dropped without returning/moving
 }
 
 // analyzePackageGenericReqs inspects every generic function declaration in files
@@ -61,9 +62,10 @@ func analyzePackageGenericReqs(fset *token.FileSet, files []*ast.File, info *typ
 			names[i] = gd.sig.TypeParams().At(i).Obj().Name()
 		}
 		reqsMap[gd.fnObj] = &GenericFuncReqs{
-			TypeParamNames: names,
-			RequiresCopy:   make([]bool, n),
-			DiscardsParam:  make([]bool, n),
+			TypeParamNames:    names,
+			RequiresCopy:      make([]bool, n),
+			RequiresValueCopy: make([]bool, n),
+			DiscardsParam:     make([]bool, n),
 		}
 	}
 
@@ -106,9 +108,10 @@ func analyzeSignatureGenericReqs(fnObj *types.Func) *GenericFuncReqs {
 	}
 	n := sig.TypeParams().Len()
 	req := &GenericFuncReqs{
-		TypeParamNames: make([]string, n),
-		RequiresCopy:   make([]bool, n),
-		DiscardsParam:  make([]bool, n),
+		TypeParamNames:    make([]string, n),
+		RequiresCopy:      make([]bool, n),
+		RequiresValueCopy: make([]bool, n),
+		DiscardsParam:     make([]bool, n),
 	}
 	for i := 0; i < n; i++ {
 		tp := sig.TypeParams().At(i)
@@ -255,6 +258,12 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 			changed = true
 		}
 	}
+	markValueCopy := func(idx int) {
+		if idx >= 0 && idx < len(req.RequiresValueCopy) && !req.RequiresValueCopy[idx] {
+			req.RequiresValueCopy[idx] = true
+			changed = true
+		}
+	}
 	markDiscard := func(idx int) {
 		if idx >= 0 && idx < len(req.DiscardsParam) && !req.DiscardsParam[idx] {
 			req.DiscardsParam[idx] = true
@@ -344,6 +353,8 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 					switch s.Kind {
 					case GenericCopyRequired:
 						markCopy(idx)
+					case GenericValueCopyRequired:
+						markValueCopy(idx)
 					case GenericMustDropLeak:
 						markDiscard(idx)
 					}

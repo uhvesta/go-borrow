@@ -373,8 +373,9 @@ func (s *StmtRawPtrEscape) Position() token.Pos { return s.Pos }
 type GenericBoundKind uint8
 
 const (
-	GenericCopyRequired GenericBoundKind = iota // Generic body duplicates/copies type parameter
-	GenericMustDropLeak                         // Generic body drops/ignores must-drop type parameter
+	GenericCopyRequired      GenericBoundKind = iota // Generic body duplicates/copies type parameter
+	GenericMustDropLeak                              // Generic body drops/ignores must-drop type parameter
+	GenericValueCopyRequired                         // Generic body shallow-copies type parameter out of Own/Ref/Mut/Shared via Deref/Get
 )
 
 // StmtGenericBoundError records a generic instantiation whose concrete type argument

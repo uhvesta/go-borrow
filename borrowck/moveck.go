@@ -800,6 +800,14 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 						FuncName: fn.Name,
 						Message:  fmt.Sprintf("cannot instantiate generic function %q with non-copyable type %q: type parameter %q is duplicated", st.FuncName, st.TypeArg, st.TypeParam),
 					})
+				case ir.GenericValueCopyRequired:
+					emit(Diagnostic{
+						Code:     ErrShallowCopyAlias,
+						Severity: "error",
+						Pos:      st.Pos,
+						FuncName: fn.Name,
+						Message:  fmt.Sprintf("cannot instantiate generic function %q with non-copyable type %q: type parameter %q is shallow-copied via Deref/Get", st.FuncName, st.TypeArg, st.TypeParam),
+					})
 				case ir.GenericMustDropLeak:
 					if opts.StrictDrops {
 						emit(Diagnostic{

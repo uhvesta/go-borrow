@@ -3240,3 +3240,519 @@ func badMutexReentrantDeadlock() {
 	})
 }
 
+func TestRustParityCatalogue(t *testing.T) {
+	t.Run("P01_NestedCallbackGuardEscape", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func NestedGuard(m own.Mutex[int]) {
+	var escaped own.Mut[int]
+	m.WithLock(func(g own.Mut[int]) {
+		func() { escaped = g }()
+	})
+	escaped.Set(2)
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrRawPointerEscape)
+
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func NestedScalarRead(m own.Mutex[int]) int {
+	var out int
+	m.WithLock(func(g own.Mut[int]) {
+		func() { out = g.Deref() }()
+	})
+	return out
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P02_DiscardedAppendGuardEscape", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func AppendGuard(m own.Mutex[int], dst []own.Mut[int]) {
+	m.WithLock(func(g own.Mut[int]) { _ = append(dst[:0], g) })
+	dst[0].Set(2)
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrRawPointerEscape)
+	})
+
+	t.Run("P03_PanicPayloadGuardEscape", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func PanicGuard(m own.Mutex[int]) {
+	m.WithLock(func(g own.Mut[int]) { panic(g) })
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrRawPointerEscape)
+
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func PanicIndependent(m own.Mutex[int]) {
+	m.WithLock(func(g own.Mut[int]) {
+		if g.Deref() < 0 {
+			panic("negative value")
+		}
+	})
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P04_ErrorResultConcealsScopedPointer", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+type taggedError struct{ p *int }
+
+func (e taggedError) Error() string { return "guard" }
+
+func ErrorGuard(m own.Mutex[int]) error {
+	return own.WithLock(m, func(g own.Mut[int]) error {
+		return own.WithMut(g, func(p *int) error {
+			var e error = taggedError{p}
+			return e
+		})
+	})
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrRawPointerEscape)
+
+		good := `package probe
+
+import (
+	"errors"
+	"fmt"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+func IndependentError(m own.Mutex[int]) error {
+	return own.WithLock(m, func(g own.Mut[int]) error {
+		return own.WithMut(g, func(p *int) error {
+			if *p < 0 {
+				return fmt.Errorf("negative: %d", *p)
+			}
+			return errors.New("independent")
+		})
+	})
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P05_SharedPreservesBorrowOrigin", func(t *testing.T) {
+		badReturn := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func SharedWrap() own.Shared[own.Mut[int]] {
+	x := own.New(0)
+	return own.NewShared(x.BorrowMut())
+}
+`
+		assertHasCode(t, checkSource(t, badReturn, borrowck.Options{StrictDrops: true}), borrowck.ErrDanglingBorrow)
+
+		badOverlap := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func BoxedUse() {
+	x := own.New(1)
+	v := own.NewShared(x.BorrowMut())
+	r := x.Borrow()
+	v.Deref().Set(42)
+	_ = r.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, badOverlap, borrowck.Options{StrictDrops: true}), borrowck.ErrBorrowConflict)
+	})
+
+	t.Run("P06_BoxedBorrowIntoMutex", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func LockBox() own.Mutex[any] {
+	x := own.New(0)
+	var v any = x.BorrowMut()
+	return own.NewMutex(v)
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrGoroutineBorrowEscape)
+
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func LockOwnedAny() own.Mutex[any] {
+	var v any = 42
+	return own.NewMutex(v)
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P07_SetAndReplaceSliceAliases", func(t *testing.T) {
+		badSet := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func SetSource() int {
+	x := own.New([]int{})
+	s := []int{1}
+	x.Set(s)
+	s[0] = 2
+	return x.Get()[0]
+}
+`
+		assertHasCode(t, checkSource(t, badSet, borrowck.Options{StrictDrops: true}), borrowck.ErrUseAfterMove)
+
+		badReplace := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ReplaceSource() int {
+	x := own.New([]int{})
+	s := []int{1}
+	_ = x.Replace(s)
+	s[0] = 2
+	return x.Get()[0]
+}
+`
+		assertHasCode(t, checkSource(t, badReplace, borrowck.Options{StrictDrops: true}), borrowck.ErrUseAfterMove)
+
+		badGuardSet := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func GuardSet(m own.Mutex[[]int]) {
+	s := []int{1}
+	m.WithLock(func(g own.Mut[[]int]) { g.Set(s) })
+	s[0] = 2
+}
+`
+		assertHasCode(t, checkSource(t, badGuardSet, borrowck.Options{StrictDrops: true}), borrowck.ErrUseAfterMove)
+
+		badFromBorrow := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func FromBorrow(m own.Mutex[[]int]) int {
+	x := own.New([]int{1})
+	m.WithLock(func(g own.Mut[[]int]) { g.Set(x.Borrow().Deref()) })
+	own.WithMutDo(x.BorrowMut(), func(p *[]int) { (*p)[0] = 3 })
+	return own.WithLock(m, func(g own.Mut[[]int]) int { return g.Deref()[0] })
+}
+`
+		assertHasCode(t, checkSource(t, badFromBorrow, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+
+		goodFresh := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func SetFresh(m own.Mutex[[]int]) {
+	x := own.New([]int{})
+	x.Set([]int{1, 2})
+	_ = x.Replace([]int{3})
+	m.WithLock(func(g own.Mut[[]int]) { g.Set([]int{4}) })
+}
+`
+		assertNoDiags(t, checkSource(t, goodFresh, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P08_ReadOnlyWithSliceAlias", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ReadAlias(x own.Ref[[]int]) {
+	own.With(x, func(p *[]int) int {
+		a := *p
+		a[0] = 2
+		return a[0]
+	})
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrMutateWhileBorrowed)
+
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ReadAliasOK(x own.Ref[[]int]) int {
+	return own.With(x, func(p *[]int) int {
+		a := *p
+		return a[0]
+	})
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P09_GenericDerefRequiresValueCopy", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func Snapshot[T any](s own.Shared[T]) T { return s.Deref() }
+
+func GenericShared() int {
+	s := own.NewShared([]int{0})
+	a := Snapshot(s)
+	a[0] = 8
+	return s.Deref()[0]
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func Snapshot[T any](s own.Shared[T]) T { return s.Deref() }
+
+func GenericSharedScalar() int {
+	s := own.NewShared(42)
+	return Snapshot(s)
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P10_MoveOnlyOwnerWithScalarPayloadCannotShallowCopy", func(t *testing.T) {
+		badOwner := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func OwnerCopy() {
+	x := own.New(own.New(1))
+	a := x.Get()
+	b := x.Get()
+	a.Drop()
+	b.Drop()
+}
+`
+		assertHasCode(t, checkSource(t, badOwner, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+
+		badGuard := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func GuardOwnerCopy(m own.Mutex[own.Own[int]]) {
+	m.WithLock(func(g own.Mut[own.Own[int]]) {
+		x := g.Deref()
+		x.Drop()
+	})
+}
+`
+		assertHasCode(t, checkSource(t, badGuard, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+
+		goodScalar := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ScalarGet() int {
+	x := own.New(1)
+	return x.Get()
+}
+`
+		assertNoDiags(t, checkSource(t, goodScalar, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P11_RangeCannotConsumeOwnedSliceTwice", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func RangeOwners() {
+	xs := []own.Own[int]{own.New(1)}
+	for _, x := range xs {
+		x.Drop()
+	}
+	for _, x := range xs {
+		x.Drop()
+	}
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrDoubleMove)
+
+		goodIndexBorrow := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func RangeBorrowByIndex() int {
+	xs := []own.Own[int]{own.New(1)}
+	sum := 0
+	for i := range xs {
+		r := xs[i].Borrow()
+		sum += r.Deref()
+	}
+	for i := range xs {
+		sum += xs[i].Get()
+	}
+	return sum
+}
+`
+		assertNoDiags(t, checkSource(t, goodIndexBorrow, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P12_CopyBuiltinRejectsMoveOnlyElements", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func BulkOwners() {
+	src := []own.Own[int]{own.New(1)}
+	dst := make([]own.Own[int], 1)
+	copy(dst, src)
+	src[0].Drop()
+	dst[0].Drop()
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+
+		goodBytes := `package probe
+
+func CopyBytes(dst, src []byte) int {
+	return copy(dst, src)
+}
+`
+		assertNoDiags(t, checkSource(t, goodBytes, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P13_PointerValuedFieldsNotDisjoint", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func BorrowThroughPointerFields() int {
+	type Pair struct{ A, B *int }
+	n := new(int)
+	p := Pair{A: n, B: n}
+	x := own.New(p)
+	a := own.BorrowFieldMut(x.BorrowMut(), func(p *Pair) *int { return p.A })
+	b := own.BorrowFieldMut(x.BorrowMut(), func(p *Pair) *int { return p.B })
+	a.Set(1)
+	b.Set(2)
+	return a.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrBorrowConflict)
+
+		goodValueFields := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func BorrowValueFields() int {
+	type Pair struct{ A, B int }
+	x := own.New(Pair{A: 1, B: 2})
+	a := own.BorrowFieldMut(x.BorrowMut(), func(p *Pair) *int { return &p.A })
+	b := own.BorrowFieldMut(x.BorrowMut(), func(p *Pair) *int { return &p.B })
+	a.Set(10)
+	b.Set(20)
+	return a.Deref() + b.Deref()
+}
+`
+		assertNoDiags(t, checkSource(t, goodValueFields, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P14_ProjectionCannotBorrowExternalVar", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ExternalProjection() int {
+	x := own.New(0)
+	y := 0
+	g := own.BorrowFieldMut(x.BorrowMut(), func(_ *int) *int { return &y })
+	y = 1
+	g.Set(2)
+	return y
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrRawPointerEscape)
+	})
+
+	t.Run("P15_FreshCallbackResultAllowed", func(t *testing.T) {
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func FreshReturn(m own.Mutex[int]) []int {
+	return own.WithLock(m, func(g own.Mut[int]) []int { return []int{42} })
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+
+		badAliased := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func AliasedReturn(m own.Mutex[[]int]) []int {
+	return own.WithLock(m, func(g own.Mut[[]int]) []int { return g.Deref() })
+}
+`
+		assertHasCode(t, checkSource(t, badAliased, borrowck.Options{StrictDrops: true}), borrowck.ErrShallowCopyAlias)
+	})
+
+	t.Run("P16_CloneHeldMutexHandleAllowed", func(t *testing.T) {
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func CloneSharedRead(m own.Mutex[int]) int {
+	return own.WithLock(m, func(g own.Mut[int]) int {
+		h := m.Clone()
+		_ = h
+		return g.Deref()
+	})
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P17_IndependentMutexFieldsAllowed", func(t *testing.T) {
+		good := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func IndependentFields() {
+	p := struct{ A, B own.Mutex[int] }{own.NewMutex(0), own.NewMutex(0)}
+	p.A.WithLock(func(g own.Mut[int]) {
+		p.B.WithLock(func(h own.Mut[int]) { h.Set(1) })
+	})
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("P18_ReentryThroughCloneRejected", func(t *testing.T) {
+		bad := `package probe
+
+import "github.com/uhvesta/go-borrow/own"
+
+func CloneReentry(m own.Mutex[int]) {
+	h := m.Clone()
+	m.WithLock(func(g own.Mut[int]) {
+		h.WithLock(func(hg own.Mut[int]) { hg.Set(0) })
+	})
+}
+`
+		assertHasCode(t, checkSource(t, bad, borrowck.Options{StrictDrops: true}), borrowck.ErrBorrowConflict)
+	})
+}
+
+
