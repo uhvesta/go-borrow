@@ -112,6 +112,33 @@ func TestLoadPackagesIR(t *testing.T) {
 	if len(lp.Info.Types) == 0 || len(lp.Info.Defs) == 0 || len(lp.Info.Uses) == 0 || len(lp.Info.Scopes) == 0 {
 		t.Errorf("expected populated Info maps for ir package")
 	}
+	if lp.ModulePath != "github.com/uhvesta/go-borrow" {
+		t.Errorf("expected ModulePath %q, got %q", "github.com/uhvesta/go-borrow", lp.ModulePath)
+	}
+	if !lp.ModuleMain {
+		t.Errorf("expected ModuleMain=true for workspace package")
+	}
+	var foundSchemaDep, foundStdlibDep bool
+	for _, dep := range lp.Dependencies {
+		if dep.ImportPath == "github.com/uhvesta/go-borrow/schema" {
+			foundSchemaDep = true
+			if dep.ModulePath != "github.com/uhvesta/go-borrow" {
+				t.Errorf("expected schema dep ModulePath %q, got %q", "github.com/uhvesta/go-borrow", dep.ModulePath)
+			}
+			if dep.Dir == "" {
+				t.Errorf("expected non-empty Dir for schema dependency")
+			}
+		}
+		if dep.ImportPath == "fmt" && dep.Standard {
+			foundStdlibDep = true
+		}
+	}
+	if !foundSchemaDep {
+		t.Errorf("expected github.com/uhvesta/go-borrow/schema in Dependencies")
+	}
+	if !foundStdlibDep {
+		t.Errorf("expected standard library dependency fmt with Standard=true in Dependencies")
+	}
 }
 
 func TestLoadPackagesWildcard(t *testing.T) {

@@ -16,38 +16,61 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 )
 
+// DependencyInfo describes an imported dependency package discovered while
+// loading a target package, including its Go module identity, source directory,
+// and parsed AST files (when available for inline //borrow: directive discovery).
+type DependencyInfo struct {
+	ImportPath string
+	Dir        string
+	ModulePath string
+	ModuleDir  string
+	ModuleMain bool
+	Standard   bool
+	Files      []*ast.File
+}
+
 // LoadedPackage holds the parsed ASTs and type-checked information for a single
 // Go package.
 type LoadedPackage struct {
-	ImportPath string
-	Name       string
-	Dir        string
-	ImportDirs []string
-	Fset       *token.FileSet
-	Files      []*ast.File
-	Pkg        *types.Package
-	Info       *types.Info
+	ImportPath   string
+	Name         string
+	Dir          string
+	ModulePath   string
+	ModuleDir    string
+	ModuleMain   bool
+	ImportDirs   []string
+	Dependencies []DependencyInfo
+	Fset         *token.FileSet
+	Files        []*ast.File
+	Pkg          *types.Package
+	Info         *types.Info
+}
+
+type goListModule struct {
+	Path string `json:"Path"`
+	Dir  string `json:"Dir"`
+	Main bool   `json:"Main"`
 }
 
 // goListPackage models the subset of `go list -json` output needed by loader.
 type goListPackage struct {
-	Dir        string   `json:"Dir"`
-	ImportPath string   `json:"ImportPath"`
-	Name       string   `json:"Name"`
-	Standard   bool     `json:"Standard"`
-	DepOnly    bool     `json:"DepOnly"`
-	Export     string   `json:"Export"`
-	GoFiles    []string `json:"GoFiles"`
-	Imports    []string `json:"Imports"`
-	Module     *struct {
-		Main bool `json:"Main"`
-	} `json:"Module"`
-	Error *struct {
+	Dir        string        `json:"Dir"`
+	ImportPath string        `json:"ImportPath"`
+	Name       string        `json:"Name"`
+	Standard   bool          `json:"Standard"`
+	DepOnly    bool          `json:"DepOnly"`
+	Export     string        `json:"Export"`
+	GoFiles    []string      `json:"GoFiles"`
+	Imports    []string      `json:"Imports"`
+	Deps       []string      `json:"Deps"`
+	Module     *goListModule `json:"Module"`
+	Error      *struct {
 		Err string `json:"Err"`
 	} `json:"Error"`
 }
@@ -77,6 +100,15 @@ func isStdlibDepsCached(goBin, importPath string) bool {
 	ok := stdlibDepsCached[stdlibCacheKey{goBin: goBin, importPath: importPath}]
 	stdlibCacheMu.RUnlock()
 	return ok
+}
+
+func isCachedStdlib(goBin, importPath string) bool {
+	stdlibCacheMu.RLock()
+	key := stdlibCacheKey{goBin: goBin, importPath: importPath}
+	_, okExport := stdlibExportPath[key]
+	okDeps := stdlibDepsCached[key]
+	stdlibCacheMu.RUnlock()
+	return okExport || okDeps
 }
 
 func cacheStdlibPackages(goBin string, pkgs []*goListPackage, fromDeps bool) {
@@ -151,6 +183,7 @@ func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
 			workspaceMeta = append(workspaceMeta, meta)
 		}
 	}
+	imp.registerAllMetadata(allMeta)
 	imp.registerMetadata(workspaceMeta)
 	imp.registerExports(allMeta, true)
 
@@ -166,7 +199,7 @@ func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
 		if err != nil {
 			return nil, err
 		}
-		lp.ImportDirs = imp.importedDirs(lp.Dir)
+		lp.Dependencies, lp.ImportDirs = imp.collectDependencies(lp, meta, nil)
 		loaded = append(loaded, lp)
 	}
 	return loaded, nil
@@ -215,16 +248,22 @@ func LoadSource(fset *token.FileSet, pkgName, filename, src string, workspaceDir
 		return nil, fmt.Errorf("loader: type-check %q: %w", pkgName, err)
 	}
 
-	return &LoadedPackage{
+	lp := &LoadedPackage{
 		ImportPath: pkgName,
 		Name:       pkg.Name(),
 		Dir:        absDir,
-		ImportDirs: imp.importedDirs(absDir),
 		Fset:       fset,
 		Files:      []*ast.File{file},
 		Pkg:        pkg,
 		Info:       info,
-	}, nil
+	}
+	if modPath, modDir := findModuleFromGoMod(absDir); modPath != "" && (pkgName == modPath || strings.HasPrefix(pkgName, modPath+"/")) {
+		lp.ModulePath = modPath
+		lp.ModuleDir = modDir
+		lp.ModuleMain = true
+	}
+	lp.Dependencies, lp.ImportDirs = imp.collectDependencies(lp, nil, directImports)
+	return lp, nil
 }
 
 func collectFileImports(file *ast.File) []string {
@@ -250,27 +289,6 @@ func collectFileImports(file *ast.File) []string {
 	return imports
 }
 
-func (w *workspaceImporter) importedDirs(excludeDir string) []string {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	seen := make(map[string]struct{})
-	if excludeDir != "" {
-		seen[excludeDir] = struct{}{}
-	}
-	var dirs []string
-	for _, lp := range w.loaded {
-		if lp.Dir == "" {
-			continue
-		}
-		if _, ok := seen[lp.Dir]; ok {
-			continue
-		}
-		seen[lp.Dir] = struct{}{}
-		dirs = append(dirs, lp.Dir)
-	}
-	return dirs
-}
-
 // workspaceImporter implements types.Importer and types.ImporterFrom.
 // It resolves local workspace packages by parsing and type-checking them from
 // source using a shared token.FileSet, and delegates standard library (and
@@ -282,24 +300,28 @@ type workspaceImporter struct {
 	goBin        string
 	gcImp        types.Importer
 
-	mu         sync.Mutex
-	metaByPath map[string]*goListPackage
-	loaded     map[string]*LoadedPackage
-	pkgs       map[string]*types.Package
-	inProgress map[string]bool
-	exportPath map[string]string
+	mu            sync.Mutex
+	metaByPath    map[string]*goListPackage
+	allMetaByPath map[string]*goListPackage
+	loaded        map[string]*LoadedPackage
+	depFiles      map[string][]*ast.File
+	pkgs          map[string]*types.Package
+	inProgress    map[string]bool
+	exportPath    map[string]string
 }
 
 func newWorkspaceImporter(fset *token.FileSet, workspaceDir string, preloadWorkspace bool) *workspaceImporter {
 	imp := &workspaceImporter{
-		fset:         fset,
-		workspaceDir: workspaceDir,
-		goBin:        goBinary(),
-		metaByPath:   make(map[string]*goListPackage),
-		loaded:       make(map[string]*LoadedPackage),
-		pkgs:         make(map[string]*types.Package),
-		inProgress:   make(map[string]bool),
-		exportPath:   make(map[string]string),
+		fset:          fset,
+		workspaceDir:  workspaceDir,
+		goBin:         goBinary(),
+		metaByPath:    make(map[string]*goListPackage),
+		allMetaByPath: make(map[string]*goListPackage),
+		loaded:        make(map[string]*LoadedPackage),
+		depFiles:      make(map[string][]*ast.File),
+		pkgs:          make(map[string]*types.Package),
+		inProgress:    make(map[string]bool),
+		exportPath:    make(map[string]string),
 	}
 	imp.gcImp = importer.ForCompiler(fset, "gc", imp.lookupExport)
 
@@ -309,12 +331,173 @@ func newWorkspaceImporter(fset *token.FileSet, workspaceDir string, preloadWorks
 		rootDir := findModuleRoot(workspaceDir)
 		if rootDir != "" {
 			if pkgs, err := runGoList(rootDir, false, []string{"./..."}); err == nil {
+				imp.registerAllMetadata(pkgs)
 				imp.registerMetadata(pkgs)
 			}
 		}
 	}
 
 	return imp
+}
+
+func (w *workspaceImporter) collectDependencies(lp *LoadedPackage, meta *goListPackage, directImports []string) ([]DependencyInfo, []string) {
+	queue := make([]string, 0, len(directImports)+8)
+	if meta != nil {
+		queue = append(queue, meta.Imports...)
+		queue = append(queue, meta.Deps...)
+	}
+	queue = append(queue, directImports...)
+	if lp != nil && lp.Pkg != nil {
+		for _, imp := range lp.Pkg.Imports() {
+			if imp != nil {
+				queue = append(queue, imp.Path())
+			}
+		}
+	}
+
+	selfPath := ""
+	selfDir := ""
+	if lp != nil {
+		selfPath = lp.ImportPath
+		selfDir = filepath.Clean(lp.Dir)
+	}
+
+	type depSnapshot struct {
+		path   string
+		meta   *goListPackage
+		loaded *LoadedPackage
+	}
+
+	seen := make(map[string]struct{}, len(queue))
+	var depPaths []string
+
+	w.mu.Lock()
+	for len(queue) > 0 {
+		p := queue[0]
+		queue = queue[1:]
+		if p == "" || p == "unsafe" || p == "C" || p == selfPath {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		depPaths = append(depPaths, p)
+
+		if m := w.allMetaByPath[p]; m != nil {
+			queue = append(queue, m.Imports...)
+			queue = append(queue, m.Deps...)
+		}
+		if depLP := w.loaded[p]; depLP != nil && depLP.Pkg != nil {
+			for _, imp := range depLP.Pkg.Imports() {
+				if imp != nil {
+					queue = append(queue, imp.Path())
+				}
+			}
+		}
+		if tpkg := w.pkgs[p]; tpkg != nil {
+			for _, imp := range tpkg.Imports() {
+				if imp != nil {
+					queue = append(queue, imp.Path())
+				}
+			}
+		}
+	}
+	sort.Strings(depPaths)
+
+	snaps := make([]depSnapshot, 0, len(depPaths))
+	for _, p := range depPaths {
+		snaps = append(snaps, depSnapshot{
+			path:   p,
+			meta:   w.allMetaByPath[p],
+			loaded: w.loaded[p],
+		})
+	}
+	w.mu.Unlock()
+
+	deps := make([]DependencyInfo, 0, len(snaps))
+	seenDirs := make(map[string]struct{})
+	if selfDir != "" && selfDir != "." {
+		seenDirs[selfDir] = struct{}{}
+	} else if lp != nil && lp.Dir != "" {
+		seenDirs[filepath.Clean(lp.Dir)] = struct{}{}
+	}
+	var importDirs []string
+
+	for _, snap := range snaps {
+		di := DependencyInfo{ImportPath: snap.path}
+		if snap.meta != nil {
+			di.Dir = snap.meta.Dir
+			di.Standard = snap.meta.Standard
+			if snap.meta.Module != nil {
+				di.ModulePath = snap.meta.Module.Path
+				di.ModuleDir = snap.meta.Module.Dir
+				di.ModuleMain = snap.meta.Module.Main
+			}
+		}
+		if snap.loaded != nil {
+			if di.Dir == "" {
+				di.Dir = snap.loaded.Dir
+			}
+			if di.ModulePath == "" && snap.loaded.ModulePath != "" {
+				di.ModulePath = snap.loaded.ModulePath
+				di.ModuleDir = snap.loaded.ModuleDir
+				di.ModuleMain = snap.loaded.ModuleMain
+			}
+			di.Files = snap.loaded.Files
+		} else if !di.Standard && snap.meta != nil && snap.meta.Dir != "" && len(snap.meta.GoFiles) > 0 {
+			di.Files = w.parseDirectiveFiles(snap.meta)
+		}
+		if !di.Standard && di.ModulePath == "" && isCachedStdlib(w.goBin, snap.path) {
+			di.Standard = true
+		}
+
+		deps = append(deps, di)
+
+		if !di.Standard && di.Dir != "" {
+			clean := filepath.Clean(di.Dir)
+			if _, ok := seenDirs[clean]; !ok {
+				seenDirs[clean] = struct{}{}
+				importDirs = append(importDirs, di.Dir)
+			}
+		}
+	}
+
+	return deps, importDirs
+}
+
+func (w *workspaceImporter) parseDirectiveFiles(meta *goListPackage) []*ast.File {
+	if meta == nil || meta.Standard || meta.Dir == "" || len(meta.GoFiles) == 0 {
+		return nil
+	}
+	w.mu.Lock()
+	if cached, ok := w.depFiles[meta.ImportPath]; ok {
+		w.mu.Unlock()
+		return cached
+	}
+	w.mu.Unlock()
+
+	var files []*ast.File
+	for _, name := range meta.GoFiles {
+		fullPath := filepath.Join(meta.Dir, name)
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		if !bytes.Contains(data, []byte("borrow:")) {
+			continue
+		}
+		f, err := parser.ParseFile(w.fset, fullPath, data, parser.ParseComments)
+		if err != nil {
+			continue
+		}
+		files = append(files, f)
+	}
+
+	w.mu.Lock()
+	w.depFiles[meta.ImportPath] = files
+	w.mu.Unlock()
+	return files
 }
 
 func (w *workspaceImporter) registerExports(pkgs []*goListPackage, fromDeps bool) {
@@ -378,8 +561,22 @@ func (w *workspaceImporter) preloadExportsForImports(dir string, importPaths []s
 			workspaceMeta = append(workspaceMeta, p)
 		}
 	}
+	w.registerAllMetadata(pkgs)
 	w.registerMetadata(workspaceMeta)
 	w.registerExports(pkgs, true)
+}
+
+func (w *workspaceImporter) registerAllMetadata(pkgs []*goListPackage) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range pkgs {
+		if p == nil || p.ImportPath == "" || p.Error != nil {
+			continue
+		}
+		if existing, exists := w.allMetaByPath[p.ImportPath]; !exists || (existing.Module == nil && p.Module != nil) || (existing.Dir == "" && p.Dir != "") {
+			w.allMetaByPath[p.ImportPath] = p
+		}
+	}
 }
 
 func (w *workspaceImporter) registerMetadata(pkgs []*goListPackage) {
@@ -412,6 +609,7 @@ func (w *workspaceImporter) ImportFrom(path, dir string, mode types.ImportMode) 
 		return pkg, nil
 	}
 	meta, isWorkspace := w.metaByPath[path]
+	depMeta := w.allMetaByPath[path]
 	w.mu.Unlock()
 
 	// Prefer type-checking local workspace packages directly from source so
@@ -424,16 +622,26 @@ func (w *workspaceImporter) ImportFrom(path, dir string, mode types.ImportMode) 
 		return lp.Pkg, nil
 	}
 
+	// If metadata for a non-standard dependency was already collected by
+	// `go list -deps`, try loading it from source without spawning another
+	// `go list` subprocess; fall back to export data on failure (e.g. cgo).
+	if depMeta != nil && depMeta.Error == nil && !depMeta.Standard && len(depMeta.GoFiles) > 0 {
+		if lp, loadErr := w.loadFromMeta(depMeta); loadErr == nil {
+			return lp.Pkg, nil
+		}
+	}
+
 	// Fall back to resolving local non-stdlib packages via `go list -json`.
 	searchDir := dir
 	if searchDir == "" {
 		searchDir = w.workspaceDir
 	}
-	if strings.Contains(path, ".") {
+	if depMeta == nil && strings.Contains(path, ".") {
 		resolved, err := runGoList(searchDir, false, []string{path})
 		if err == nil && len(resolved) > 0 {
 			m := resolved[0]
 			if m.Error == nil && !m.Standard && len(m.GoFiles) > 0 {
+				w.registerAllMetadata(resolved)
 				w.registerMetadata(resolved)
 				lp, loadErr := w.loadFromMeta(m)
 				if loadErr == nil {
@@ -475,6 +683,7 @@ func (w *workspaceImporter) lookupExport(p string) (io.ReadCloser, error) {
 	if subErr != nil || len(sub) == 0 || sub[0].Export == "" {
 		return nil, fmt.Errorf("no export file for %q", p)
 	}
+	w.registerAllMetadata(sub)
 	w.registerExports(sub, false)
 	return os.Open(sub[0].Export)
 }
@@ -499,6 +708,7 @@ func (w *workspaceImporter) importFromExport(path, dir string) (*types.Package, 
 		if err != nil {
 			return nil, err
 		}
+		w.registerAllMetadata(pkgs)
 		w.registerExports(pkgs, true)
 		var m *goListPackage
 		for _, cand := range pkgs {
@@ -561,10 +771,20 @@ func (w *workspaceImporter) loadFromMeta(meta *goListPackage) (*LoadedPackage, e
 		return nil, fmt.Errorf("loader: type-check %q: %w", meta.ImportPath, err)
 	}
 
+	var modPath, modDir string
+	var modMain bool
+	if meta.Module != nil {
+		modPath = meta.Module.Path
+		modDir = meta.Module.Dir
+		modMain = meta.Module.Main
+	}
 	lp := &LoadedPackage{
 		ImportPath: meta.ImportPath,
 		Name:       pkg.Name(),
 		Dir:        meta.Dir,
+		ModulePath: modPath,
+		ModuleDir:  modDir,
+		ModuleMain: modMain,
 		Fset:       w.fset,
 		Files:      files,
 		Pkg:        pkg,
@@ -676,4 +896,41 @@ func findModuleRoot(dir string) string {
 		return strings.TrimSpace(lines[0])
 	}
 	return ""
+}
+
+// findModuleFromGoMod walks upward from dir to find the nearest go.mod file
+// and returns its declared module path and directory without spawning a
+// subprocess.
+func findModuleFromGoMod(dir string) (string, string) {
+	if dir == "" {
+		return "", ""
+	}
+	cur := filepath.Clean(dir)
+	for {
+		modFile := filepath.Join(cur, "go.mod")
+		if data, err := os.ReadFile(modFile); err == nil {
+			for _, rawLine := range strings.Split(string(data), "\n") {
+				line := strings.TrimSpace(rawLine)
+				if idx := strings.Index(line, "//"); idx >= 0 {
+					line = strings.TrimSpace(line[:idx])
+				}
+				if strings.HasPrefix(line, "module ") || strings.HasPrefix(line, "module\t") {
+					rest := strings.TrimSpace(line[len("module"):])
+					if unq, err := strconv.Unquote(rest); err == nil {
+						return unq, cur
+					}
+					fields := strings.Fields(rest)
+					if len(fields) > 0 {
+						return fields[0], cur
+					}
+				}
+			}
+			return "", cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", ""
+		}
+		cur = parent
+	}
 }

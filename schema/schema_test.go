@@ -1541,3 +1541,210 @@ packages:
 		t.Errorf("expected undefined alias error in flow seq, got %v", err)
 	}
 }
+
+func TestResolvePolicyPatchAndModeReset(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[[policies]]
+paths = ["example.com/app/**"]
+mode = "strict"
+forbid_reflect = true
+
+[[policies]]
+paths = ["example.com/app/service/**"]
+forbid_raw_pointers = false
+
+[[policies]]
+paths = ["example.com/app/legacy/**"]
+mode = "standard"
+
+[[policies]]
+paths = ["example.com/app/legacy/unsafe_only/**"]
+mode = "standard"
+forbid_unsafe = true
+
+[[policies]]
+paths = ["example.com/app/reset_strict/**"]
+mode = "strict"
+forbid_raw_pointers = false
+
+[[policies]]
+paths = ["example.com/app/arena/**"]
+mode = "disabled"
+
+[[policies]]
+paths = ["example.com/app/arena/still_disabled/**"]
+forbid_unsafe = true
+
+[[policies]]
+paths = ["example.com/app/arena/reenabled/**"]
+mode = "standard"
+`)); err != nil {
+		t.Fatalf("LoadTOMLBytes failed: %v", err)
+	}
+
+	// Omitted mode patches only the specified field, preserving forbid_reflect = true.
+	svcPol := reg.ResolvePolicy("example.com/app/service/orders", false)
+	if svcPol.Mode != PolicyStrict || !svcPol.StrictDrops || !svcPol.ForbidUnsafe || !svcPol.ForbidReflect || svcPol.ForbidRawPointers || !svcPol.ForbidUnannotatedImports {
+		t.Fatalf("omitted-mode patch should keep forbid_reflect=true and strict flags; got %+v", svcPol)
+	}
+
+	// Explicit mode = "standard" resets strict flags back to standard defaults.
+	legacyPol := reg.ResolvePolicy("example.com/app/legacy/v1", false)
+	if legacyPol.Mode != PolicyStandard || legacyPol.StrictDrops || legacyPol.ForbidUnsafe || legacyPol.ForbidReflect || legacyPol.ForbidRawPointers || legacyPol.ForbidUnannotatedImports {
+		t.Fatalf("explicit standard mode should clear strict flags; got %+v", legacyPol)
+	}
+	legacyPolStrictDrops := reg.ResolvePolicy("example.com/app/legacy/v1", true)
+	if legacyPolStrictDrops.Mode != PolicyStandard || !legacyPolStrictDrops.StrictDrops || legacyPolStrictDrops.ForbidUnsafe || legacyPolStrictDrops.ForbidReflect {
+		t.Fatalf("explicit standard mode should inherit defaultStrictDrops=true and clear strict flags; got %+v", legacyPolStrictDrops)
+	}
+
+	// Explicit mode = "standard" with override starts from standard defaults + override.
+	unsafeOnlyPol := reg.ResolvePolicy("example.com/app/legacy/unsafe_only/pkg", false)
+	if unsafeOnlyPol.Mode != PolicyStandard || unsafeOnlyPol.StrictDrops || !unsafeOnlyPol.ForbidUnsafe || unsafeOnlyPol.ForbidReflect || unsafeOnlyPol.ForbidRawPointers || unsafeOnlyPol.ForbidUnannotatedImports {
+		t.Fatalf("explicit standard with forbid_unsafe=true unexpected: %+v", unsafeOnlyPol)
+	}
+
+	// Explicit mode = "strict" starts from strict defaults (forbid_reflect = false) + overrides.
+	resetStrictPol := reg.ResolvePolicy("example.com/app/reset_strict/pkg", false)
+	if resetStrictPol.Mode != PolicyStrict || !resetStrictPol.StrictDrops || !resetStrictPol.ForbidUnsafe || resetStrictPol.ForbidReflect || resetStrictPol.ForbidRawPointers || !resetStrictPol.ForbidUnannotatedImports {
+		t.Fatalf("explicit strict mode should start from strict defaults; got %+v", resetStrictPol)
+	}
+
+	// Omitted mode on a disabled path remains disabled with all checks off.
+	stillDisabled := reg.ResolvePolicy("example.com/app/arena/still_disabled/pkg", true)
+	if stillDisabled.Mode != PolicyDisabled || stillDisabled.ForbidUnsafe || stillDisabled.StrictDrops {
+		t.Fatalf("omitted mode on disabled path should remain disabled; got %+v", stillDisabled)
+	}
+
+	// Explicit mode = "standard" after disabled re-enables checking with standard defaults.
+	reenabled := reg.ResolvePolicy("example.com/app/arena/reenabled/pkg", true)
+	if reenabled.Mode != PolicyStandard || !reenabled.StrictDrops || reenabled.ForbidUnsafe {
+		t.Fatalf("explicit standard after disabled should re-enable checking; got %+v", reenabled)
+	}
+}
+
+func TestLoadOptionsDependencyScopingAndPolicies(t *testing.T) {
+	root := t.TempDir()
+	depDir := filepath.Join(root, "dep")
+	nestedDir := filepath.Join(depDir, "nested")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module github.com/org/repo\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedDir, "go.mod"), []byte("module github.com/org/repo/nested\n\ngo 1.21\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid dependency schema with in-module annotations + [[policies]] and an included policy file.
+	incPolicyPath := filepath.Join(depDir, "inc_policy.borrow.toml")
+	if err := os.WriteFile(incPolicyPath, []byte(`
+version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "disabled"
+
+[packages."github.com/org/repo/sub".types.Token]
+mode = "owned"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	depSchemaPath := filepath.Join(depDir, "dep.borrow.toml")
+	if err := os.WriteFile(depSchemaPath, []byte(`
+version = "1"
+includes = ["inc_policy.borrow.toml"]
+
+[[policies]]
+paths = ["**"]
+mode = "disabled"
+
+[packages."github.com/org/repo".types.Pool]
+mode = "shared"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	depOpts := LoadOptions{
+		AllowedModule:    "github.com/org/repo",
+		AllowedModuleDir: depDir,
+		IgnorePolicies:   true,
+	}
+	reg := NewRegistry()
+	if err := reg.LoadFileWithOptions(depSchemaPath, depOpts); err != nil {
+		t.Fatalf("LoadFileWithOptions valid dep schema failed: %v", err)
+	}
+	if ts, ok := reg.LookupType("github.com/org/repo", "Pool"); !ok || ts.Mode != ModeShared {
+		t.Fatalf("expected Pool type from dep schema, got ok=%v spec=%+v", ok, ts)
+	}
+	if ts, ok := reg.LookupType("github.com/org/repo/sub", "Token"); !ok || ts.Mode != ModeOwned {
+		t.Fatalf("expected Token type from included dep schema, got ok=%v spec=%+v", ok, ts)
+	}
+	if len(reg.Policies()) != 0 {
+		t.Fatalf("expected dependency policies (including from includes) to be ignored, got %+v", reg.Policies())
+	}
+
+	// Out-of-module annotation via includes must fail before merging and report the included filename + symbol.
+	badIncPath := filepath.Join(depDir, "bad_inc.borrow.toml")
+	if err := os.WriteFile(badIncPath, []byte(`
+version = "1"
+
+[packages.os.methods."(*File).Close"]
+receiver = "copy"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badParentPath := filepath.Join(depDir, "bad_parent.borrow.toml")
+	if err := os.WriteFile(badParentPath, []byte(`
+version = "1"
+includes = ["bad_inc.borrow.toml"]
+
+[packages."github.com/org/repo".types.ShouldNotMerge]
+mode = "owned"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	regBad := NewRegistry()
+	err := regBad.LoadFileWithOptions(badParentPath, depOpts)
+	if err == nil {
+		t.Fatal("expected out-of-module error for included schema annotating os.(*File).Close")
+	}
+	if !strings.Contains(err.Error(), "bad_inc.borrow.toml") || !strings.Contains(err.Error(), "os.(*File).Close") {
+		t.Errorf("expected error to mention included filename and offending symbol, got: %v", err)
+	}
+	if _, ok := regBad.LookupType("github.com/org/repo", "ShouldNotMerge"); ok {
+		t.Error("parent schema should not be merged when an included file fails scope validation")
+	}
+
+	// Parent module cannot annotate a separately versioned nested module (detected via nested go.mod or PackageModule).
+	nestedTargetPath := filepath.Join(depDir, "annotates_nested.borrow.toml")
+	if err := os.WriteFile(nestedTargetPath, []byte(`
+version = "1"
+
+[packages."github.com/org/repo/nested/pkg".types.Secret]
+mode = "owned"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRegistry().LoadFileWithOptions(nestedTargetPath, depOpts); err == nil {
+		t.Error("expected error when parent module dependency schema annotates nested module package")
+	} else if !strings.Contains(err.Error(), "annotates_nested.borrow.toml") || !strings.Contains(err.Error(), "github.com/org/repo/nested/pkg.Secret") {
+		t.Errorf("unexpected nested module scope error: %v", err)
+	}
+
+	// Nested module cannot annotate parent module packages.
+	nestedOpts := LoadOptions{
+		AllowedModule:    "github.com/org/repo/nested",
+		AllowedModuleDir: nestedDir,
+		IgnorePolicies:   true,
+	}
+	if err := NewRegistry().LoadFileWithOptions(depSchemaPath, nestedOpts); err == nil {
+		t.Error("expected error when nested module dependency schema annotates parent module package")
+	}
+}

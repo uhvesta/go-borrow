@@ -22,6 +22,16 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 		return nil
 	}
 
+	var depByPath map[string]loader.DependencyInfo
+	if pol.ForbidUnannotatedImports && len(pkg.Dependencies) > 0 {
+		depByPath = make(map[string]loader.DependencyInfo, len(pkg.Dependencies))
+		for _, dep := range pkg.Dependencies {
+			if dep.ImportPath != "" {
+				depByPath[dep.ImportPath] = dep
+			}
+		}
+	}
+
 	var diags []borrowck.Diagnostic
 
 	for _, file := range pkg.Files {
@@ -58,7 +68,7 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 				continue
 			}
 			if pol.ForbidUnannotatedImports {
-				if !isAllowedImport(impPath, pkg.ImportPath, reg) {
+				if !isAllowedImport(impPath, pkg, depByPath, reg) {
 					diags = append(diags, borrowck.Diagnostic{
 						Code:     borrowck.ErrUnannotatedImport,
 						Severity: "error",
@@ -78,28 +88,31 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 	return diags
 }
 
-func isAllowedImport(impPath, curPkgPath string, reg *schema.Registry) bool {
+func isAllowedImport(impPath string, pkg *loader.LoadedPackage, depByPath map[string]loader.DependencyInfo, reg *schema.Registry) bool {
 	if impPath == "unsafe" || impPath == "reflect" || impPath == ownPackagePath {
 		return true
 	}
 	if reg != nil && reg.HasPackage(impPath) {
 		return true
 	}
-	// Allow intra-module packages (same 3-segment module root like "github.com/org/repo").
-	if modRoot := guessModulePrefix(curPkgPath); modRoot != "" {
-		if impPath == modRoot || strings.HasPrefix(impPath, modRoot+"/") {
-			return true
+	if pkg == nil || pkg.ModulePath == "" {
+		return false
+	}
+	// Compare Go module identities reported by `go list` for both packages.
+	// This handles short module paths (e.g. "example.com/team") and separately
+	// versioned nested modules (e.g. "github.com/org/repo/submod") accurately.
+	if dep, ok := depByPath[impPath]; ok {
+		if dep.Standard || dep.ModulePath == "" {
+			return false
 		}
+		return dep.ModulePath == pkg.ModulePath
+	}
+	// Fallback when CheckPolicy is called with a synthetic LoadedPackage that
+	// sets ModulePath without populating Dependencies.
+	if len(depByPath) == 0 {
+		return impPath == pkg.ModulePath || strings.HasPrefix(impPath, pkg.ModulePath+"/")
 	}
 	return false
-}
-
-func guessModulePrefix(pkgPath string) string {
-	parts := strings.Split(pkgPath, "/")
-	if len(parts) >= 3 && strings.Contains(parts[0], ".") {
-		return strings.Join(parts[:3], "/")
-	}
-	return ""
 }
 
 func checkRawPointersInFile(file *ast.File, pkg *loader.LoadedPackage, reg *schema.Registry) []borrowck.Diagnostic {

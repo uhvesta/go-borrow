@@ -73,6 +73,12 @@ func (r *Registry) Policies() []PolicyRule {
 // ResolvePolicy evaluates all registered policy rules in order for pkgPath.
 // Later matching rules override earlier ones, allowing broad strict policies
 // with explicit, auditable carve-outs (e.g., mode = "disabled" for arenas).
+//
+// When a matching rule omits mode (Mode == ""), it patches only the boolean
+// fields explicitly set on that rule, preserving all other settings inherited
+// from earlier rules. When a matching rule specifies mode explicitly, it starts
+// from that mode's defaults and then applies any boolean overrides set on the
+// rule.
 func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) EffectivePolicy {
 	eff := EffectivePolicy{
 		Mode:        PolicyStandard,
@@ -86,11 +92,11 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 		if !ruleMatchesPath(rule.Paths, pkgPath) {
 			continue
 		}
-		mode := rule.Mode
-		if mode == "" {
-			mode = eff.Mode
-		}
-		switch mode {
+		switch rule.Mode {
+		case "":
+			if eff.Mode != PolicyDisabled {
+				applyBoolOverrides(&eff, rule)
+			}
 		case PolicyDisabled:
 			eff = EffectivePolicy{Mode: PolicyDisabled}
 		case PolicyStrict:
@@ -104,7 +110,10 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 			}
 			applyBoolOverrides(&eff, rule)
 		case PolicyStandard:
-			eff.Mode = PolicyStandard
+			eff = EffectivePolicy{
+				Mode:        PolicyStandard,
+				StrictDrops: defaultStrictDrops,
+			}
 			applyBoolOverrides(&eff, rule)
 		}
 	}

@@ -100,6 +100,42 @@ type File struct {
 	Packages map[string]PackageSpec
 }
 
+// LoadOptions controls origin-based restrictions when loading schema documents
+// into a Registry. The zero value imposes no restrictions (appropriate for
+// built-in stdlib schemas, consumer workspace schemas, and explicit -schema
+// files).
+type LoadOptions struct {
+	// AllowedModule, if non-empty, restricts package annotations in the loaded
+	// schema (and any files it includes) to packages belonging to this Go
+	// module.
+	AllowedModule string
+
+	// AllowedModuleDir, if non-empty, is the filesystem root directory of
+	// AllowedModule (from `go list`). When present, it is used to detect nested
+	// Go modules (subdirectories containing their own go.mod) even for packages
+	// not imported in the current build graph.
+	AllowedModuleDir string
+
+	// AllowedPackage, if non-empty and AllowedModule is empty, restricts
+	// package annotations to this exact Go package import path.
+	AllowedPackage string
+
+	// PackageModule, if non-nil, resolves the owning Go module path for a
+	// package import path (typically from `go list` metadata). When it returns
+	// (mod, true), pkgPath belongs to AllowedModule iff mod == AllowedModule.
+	PackageModule func(pkgPath string) (string, bool)
+
+	// OtherModules lists other known Go module paths in the build graph. If a
+	// package import path falls under a more specific module in OtherModules
+	// than AllowedModule, it is rejected as belonging to a separate nested
+	// module.
+	OtherModules []string
+
+	// IgnorePolicies, when true, ignores any [[policies]] rules declared in the
+	// loaded schema and any files it includes.
+	IgnorePolicies bool
+}
+
 // Registry stores merged ownership specifications and path policies across
 // packages. Later loads override earlier ones on a per-symbol / per-path basis.
 type Registry struct {
@@ -128,31 +164,49 @@ func DefaultRegistry() (*Registry, error) {
 // Symbols defined in data override previously registered specs for the same
 // package and symbol name.
 func (r *Registry) LoadTOMLBytes(data []byte) error {
+	return r.LoadTOMLBytesWithOptions(data, LoadOptions{})
+}
+
+// LoadTOMLBytesWithOptions parses, validates, enforces opts, and merges a TOML
+// schema document into r.
+func (r *Registry) LoadTOMLBytesWithOptions(data []byte, opts LoadOptions) error {
 	raw, err := parseTOML(data)
 	if err != nil {
 		return fmt.Errorf("parsing schema TOML: %w", err)
 	}
-	return r.decodeAndMerge(raw, "TOML")
+	return r.decodeAndMerge(raw, "TOML", opts)
 }
 
 // LoadYAMLBytes parses, validates, and merges a YAML schema document into r.
 // Symbols defined in data override previously registered specs for the same
 // package and symbol name.
 func (r *Registry) LoadYAMLBytes(data []byte) error {
+	return r.LoadYAMLBytesWithOptions(data, LoadOptions{})
+}
+
+// LoadYAMLBytesWithOptions parses, validates, enforces opts, and merges a YAML
+// schema document into r.
+func (r *Registry) LoadYAMLBytesWithOptions(data []byte, opts LoadOptions) error {
 	raw, err := parseYAML(data)
 	if err != nil {
 		return fmt.Errorf("parsing schema YAML: %w", err)
 	}
-	return r.decodeAndMerge(raw, "YAML")
+	return r.decodeAndMerge(raw, "YAML", opts)
 }
 
 // LoadBytes parses, validates, and merges a schema document (TOML or YAML)
 // into r, auto-detecting the format from the content and defaulting to TOML.
 func (r *Registry) LoadBytes(data []byte) error {
+	return r.LoadBytesWithOptions(data, LoadOptions{})
+}
+
+// LoadBytesWithOptions parses, validates, enforces opts, and merges a schema
+// document (TOML or YAML) into r.
+func (r *Registry) LoadBytesWithOptions(data []byte, opts LoadOptions) error {
 	if looksLikeYAML(data) {
-		return r.LoadYAMLBytes(data)
+		return r.LoadYAMLBytesWithOptions(data, opts)
 	}
-	return r.LoadTOMLBytes(data)
+	return r.LoadTOMLBytesWithOptions(data, opts)
 }
 
 func looksLikeYAML(data []byte) bool {
@@ -178,7 +232,7 @@ func looksLikeYAML(data []byte) bool {
 	return false
 }
 
-func (r *Registry) decodeAndMerge(raw map[string]any, format string) error {
+func (r *Registry) decodeAndMerge(raw map[string]any, format string, opts LoadOptions) error {
 	f, err := decodeFile(raw)
 	if err != nil {
 		return fmt.Errorf("decoding schema %s: %w", format, err)
@@ -186,7 +240,10 @@ func (r *Registry) decodeAndMerge(raw map[string]any, format string) error {
 	if err := Validate(f); err != nil {
 		return err
 	}
-	r.merge(f)
+	if err := validateScope("", f, opts); err != nil {
+		return err
+	}
+	r.merge(f, opts)
 	return nil
 }
 
@@ -196,10 +253,23 @@ func (r *Registry) decodeAndMerge(raw map[string]any, format string) error {
 // resolved relative to the file's directory) is loaded first in sorted order
 // with cycle protection, and the parent file's entries merge on top.
 func (r *Registry) LoadFile(path string) error {
-	return r.loadFileWithVisited(path, make(map[string]bool))
+	return r.LoadFileWithOptions(path, LoadOptions{})
 }
 
-func (r *Registry) loadFileWithVisited(path string, active map[string]bool) error {
+// LoadFileWithOptions reads, validates, enforces opts (propagated through all
+// transitive `includes`), and merges a schema file from disk into r.
+func (r *Registry) LoadFileWithOptions(path string, opts LoadOptions) error {
+	var files []*File
+	if err := r.collectFilesWithVisited(path, make(map[string]bool), opts, &files); err != nil {
+		return err
+	}
+	for _, f := range files {
+		r.merge(f, opts)
+	}
+	return nil
+}
+
+func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, opts LoadOptions, out *[]*File) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = filepath.Clean(path)
@@ -242,6 +312,9 @@ func (r *Registry) loadFileWithVisited(path string, active map[string]bool) erro
 	if err := Validate(f); err != nil {
 		return fmt.Errorf("loading schema file %q: %w", path, err)
 	}
+	if err := validateScope(path, f, opts); err != nil {
+		return err
+	}
 
 	baseDir := filepath.Dir(path)
 	for _, inc := range f.Includes {
@@ -256,19 +329,129 @@ func (r *Registry) loadFileWithVisited(path string, active map[string]bool) erro
 			}
 			sort.Strings(matches)
 			for _, m := range matches {
-				if err := r.loadFileWithVisited(m, active); err != nil {
+				if err := r.collectFilesWithVisited(m, active, opts, out); err != nil {
 					return err
 				}
 			}
 			continue
 		}
-		if err := r.loadFileWithVisited(pattern, active); err != nil {
+		if err := r.collectFilesWithVisited(pattern, active, opts, out); err != nil {
 			return err
 		}
 	}
 
-	r.merge(f)
+	*out = append(*out, f)
 	return nil
+}
+
+func validateScope(source string, f *File, opts LoadOptions) error {
+	if f == nil || (opts.AllowedModule == "" && opts.AllowedPackage == "") {
+		return nil
+	}
+	pkgPaths := make([]string, 0, len(f.Packages))
+	for pkgPath := range f.Packages {
+		pkgPaths = append(pkgPaths, pkgPath)
+	}
+	sort.Strings(pkgPaths)
+
+	for _, pkgPath := range pkgPaths {
+		if opts.allowsPackage(pkgPath) {
+			continue
+		}
+		sym := firstAnnotatedSymbol(pkgPath, f.Packages[pkgPath])
+		if opts.AllowedModule != "" {
+			if source != "" {
+				return fmt.Errorf("loading schema file %q: dependency schema for module %q cannot annotate %s (outside module %q)", source, opts.AllowedModule, sym, opts.AllowedModule)
+			}
+			return fmt.Errorf("dependency schema for module %q cannot annotate %s (outside module %q)", opts.AllowedModule, sym, opts.AllowedModule)
+		}
+		if source != "" {
+			return fmt.Errorf("loading schema file %q: dependency schema for package %q cannot annotate %s (outside package %q)", source, opts.AllowedPackage, sym, opts.AllowedPackage)
+		}
+		return fmt.Errorf("dependency schema for package %q cannot annotate %s (outside package %q)", opts.AllowedPackage, sym, opts.AllowedPackage)
+	}
+	return nil
+}
+
+func (o LoadOptions) allowsPackage(pkgPath string) bool {
+	if o.AllowedModule == "" && o.AllowedPackage == "" {
+		return true
+	}
+	if o.AllowedModule != "" {
+		if o.PackageModule != nil {
+			if mod, ok := o.PackageModule(pkgPath); ok {
+				return mod == o.AllowedModule
+			}
+		}
+		if !moduleContainsPath(o.AllowedModule, pkgPath) {
+			return false
+		}
+		for _, other := range o.OtherModules {
+			if other == "" || other == o.AllowedModule {
+				continue
+			}
+			if len(other) > len(o.AllowedModule) && moduleContainsPath(other, pkgPath) {
+				return false
+			}
+		}
+		if o.AllowedModuleDir != "" && pkgPath != o.AllowedModule {
+			rel := strings.TrimPrefix(pkgPath, o.AllowedModule+"/")
+			if hasNestedGoMod(o.AllowedModuleDir, rel) {
+				return false
+			}
+		}
+		return true
+	}
+	return pkgPath == o.AllowedPackage
+}
+
+func moduleContainsPath(modPath, pkgPath string) bool {
+	return pkgPath == modPath || strings.HasPrefix(pkgPath, modPath+"/")
+}
+
+func hasNestedGoMod(modDir, relImportPath string) bool {
+	if modDir == "" || relImportPath == "" {
+		return false
+	}
+	cur := modDir
+	for _, seg := range strings.Split(relImportPath, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		cur = filepath.Join(cur, seg)
+		if info, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+func firstAnnotatedSymbol(pkgPath string, spec PackageSpec) string {
+	if len(spec.Types) > 0 {
+		names := make([]string, 0, len(spec.Types))
+		for name := range spec.Types {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return fmt.Sprintf("type %s.%s", pkgPath, names[0])
+	}
+	if len(spec.Functions) > 0 {
+		names := make([]string, 0, len(spec.Functions))
+		for name := range spec.Functions {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return fmt.Sprintf("func %s.%s", pkgPath, names[0])
+	}
+	if len(spec.Methods) > 0 {
+		names := make([]string, 0, len(spec.Methods))
+		for name := range spec.Methods {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return fmt.Sprintf("method %s.%s", pkgPath, names[0])
+	}
+	return fmt.Sprintf("package %q", pkgPath)
 }
 
 func hasGlobMeta(p string) bool {
@@ -289,6 +472,12 @@ func isSchemaFileName(name string) bool {
 // borrow.yml, *.borrow.toml, *.borrow.yaml, *.borrow.yml) directly inside dir
 // in deterministic sorted order, merging each into r.
 func (r *Registry) LoadDir(dir string) error {
+	return r.LoadDirWithOptions(dir, LoadOptions{})
+}
+
+// LoadDirWithOptions loads all matching schema files directly inside dir in
+// deterministic sorted order, applying opts to each file and its includes.
+func (r *Registry) LoadDirWithOptions(dir string, opts LoadOptions) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return fmt.Errorf("reading schema directory %q: %w", dir, err)
@@ -304,7 +493,7 @@ func (r *Registry) LoadDir(dir string) error {
 	}
 	sort.Strings(paths)
 	for _, p := range paths {
-		if err := r.LoadFile(p); err != nil {
+		if err := r.LoadFileWithOptions(p, opts); err != nil {
 			return err
 		}
 	}
@@ -314,6 +503,12 @@ func (r *Registry) LoadDir(dir string) error {
 // LoadDirRecursive walks dir and all nested subdirectories, loading every
 // matching schema file in deterministic sorted path order and merging each into r.
 func (r *Registry) LoadDirRecursive(dir string) error {
+	return r.LoadDirRecursiveWithOptions(dir, LoadOptions{})
+}
+
+// LoadDirRecursiveWithOptions walks dir and all nested subdirectories, loading
+// every matching schema file in deterministic sorted path order with opts.
+func (r *Registry) LoadDirRecursiveWithOptions(dir string, opts LoadOptions) error {
 	var paths []string
 	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
@@ -332,7 +527,7 @@ func (r *Registry) LoadDirRecursive(dir string) error {
 	}
 	sort.Strings(paths)
 	for _, p := range paths {
-		if err := r.LoadFile(p); err != nil {
+		if err := r.LoadFileWithOptions(p, opts); err != nil {
 			return err
 		}
 	}
@@ -342,7 +537,13 @@ func (r *Registry) LoadDirRecursive(dir string) error {
 // DiscoverDir loads any schema files present in dir using the same matching
 // rules as LoadDir, silently returning nil if dir does not exist.
 func (r *Registry) DiscoverDir(dir string) error {
-	err := r.LoadDir(dir)
+	return r.DiscoverDirWithOptions(dir, LoadOptions{})
+}
+
+// DiscoverDirWithOptions loads any schema files present in dir with opts,
+// silently returning nil if dir does not exist.
+func (r *Registry) DiscoverDirWithOptions(dir string, opts LoadOptions) error {
+	err := r.LoadDirWithOptions(dir, opts)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -352,7 +553,13 @@ func (r *Registry) DiscoverDir(dir string) error {
 // DiscoverDirRecursive loads any schema files present anywhere under dir
 // (including subdirectories), silently returning nil if dir does not exist.
 func (r *Registry) DiscoverDirRecursive(dir string) error {
-	err := r.LoadDirRecursive(dir)
+	return r.DiscoverDirRecursiveWithOptions(dir, LoadOptions{})
+}
+
+// DiscoverDirRecursiveWithOptions loads any schema files present anywhere under
+// dir with opts, silently returning nil if dir does not exist.
+func (r *Registry) DiscoverDirRecursiveWithOptions(dir string, opts LoadOptions) error {
+	err := r.LoadDirRecursiveWithOptions(dir, opts)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -633,7 +840,7 @@ func decodeReturnSpec(pkgPath, label string, idx int, v any) (ReturnSpec, error)
 	}
 }
 
-func (r *Registry) merge(f *File) {
+func (r *Registry) merge(f *File, opts LoadOptions) {
 	for pkgPath, pkgSpec := range f.Packages {
 		dst, ok := r.packages[pkgPath]
 		if !ok {
@@ -654,8 +861,10 @@ func (r *Registry) merge(f *File) {
 			dst.Methods[name] = cloneFuncSpec(ms)
 		}
 	}
-	for _, pr := range f.Policies {
-		r.policies = append(r.policies, clonePolicyRule(pr))
+	if !opts.IgnorePolicies {
+		for _, pr := range f.Policies {
+			r.policies = append(r.policies, clonePolicyRule(pr))
+		}
 	}
 }
 
