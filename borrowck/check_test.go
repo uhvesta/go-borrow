@@ -739,3 +739,19 @@ func TestPathSensitiveGetOrInsertConflictE003(t *testing.T) {
 	diags := CheckFunction(fn, Options{})
 	assertDiagCodes(t, diags, fset, ErrBorrowConflict)
 }
+
+func TestGoroutineUnownedMutatedRefE009(t *testing.T) {
+	fset, file, fn := newTestEnv("goroutineMutatedRawPtr")
+
+	c := fn.NewLocal(ir.Local{Name: "c", Kind: ir.KindCopy, HasRef: true, Pos: linePos(file, 1)})
+	entry := fn.Blocks[0]
+	entry.Stmts = []ir.Stmt{
+		&ir.StmtInit{Target: ir.LocalPlace(c), Pos: linePos(file, 1)},
+		&ir.StmtSpawn{Captured: []ir.Place{ir.LocalPlace(c)}, Mutated: []ir.Place{ir.LocalPlace(c)}, Pos: linePos(file, 2)},
+		&ir.StmtWrite{Place: ir.LocalPlace(c).WithField("n"), Pos: linePos(file, 3)},
+	}
+	entry.Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset, ErrGoroutineBorrowEscape)
+}

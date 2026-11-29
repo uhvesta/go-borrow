@@ -8,6 +8,8 @@
 // compile time.
 package own
 
+import "sync"
+
 // Own represents exclusive single ownership of a value of type T.
 //
 // An Own[T] value should have a single owner at any point in time. Ownership
@@ -202,4 +204,102 @@ func (s Shared[T]) Clone() Shared[T] {
 // Deref returns a copy of the shared immutable value.
 func (s Shared[T]) Deref() T {
 	return *s.ptr
+}
+
+type mutexInner[T any] struct {
+	mu  sync.Mutex
+	val T
+}
+
+// Mutex represents a thread-safe, shared handle owning a mutable value of type
+// T protected by a sync.Mutex (analogous to Rust's Arc<Mutex<T>>).
+//
+// Handles can be freely cloned and shared across goroutines; access to the
+// underlying value is only permitted inside WithLock callbacks, where the
+// scoped Mut[T] guard cannot escape past the unlock.
+type Mutex[T any] struct {
+	inner *mutexInner[T]
+}
+
+// NewMutex allocates a new Mutex[T] taking ownership of v.
+func NewMutex[T any](v T) Mutex[T] {
+	return Mutex[T]{inner: &mutexInner[T]{val: v}}
+}
+
+// Clone returns a new Mutex[T] handle sharing the same lock and protected value.
+func (m Mutex[T]) Clone() Mutex[T] {
+	return Mutex[T]{inner: m.inner}
+}
+
+// WithLock acquires the mutex, invokes fn with a scoped exclusive Mut[T] guard
+// to the protected value, and releases the mutex before returning.
+func (m Mutex[T]) WithLock(fn func(Mut[T])) {
+	m.inner.mu.Lock()
+	defer m.inner.mu.Unlock()
+	fn(Mut[T]{ptr: &m.inner.val})
+}
+
+// WithLock acquires the mutex on m, invokes fn with a scoped exclusive Mut[T]
+// guard, releases the mutex, and returns fn's result.
+func WithLock[T any, R any](m Mutex[T], fn func(Mut[T]) R) R {
+	m.inner.mu.Lock()
+	defer m.inner.mu.Unlock()
+	return fn(Mut[T]{ptr: &m.inner.val})
+}
+
+type rwMutexInner[T any] struct {
+	mu  sync.RWMutex
+	val T
+}
+
+// RWMutex represents a thread-safe, shared handle owning a mutable value of
+// type T protected by a sync.RWMutex (analogous to Rust's Arc<RwLock<T>>).
+//
+// Multiple goroutines may concurrently read through WithRLock (receiving a
+// scoped read-only Ref[T] guard), while writers acquire exclusive access
+// through WithLock (receiving a scoped exclusive Mut[T] guard).
+type RWMutex[T any] struct {
+	inner *rwMutexInner[T]
+}
+
+// NewRWMutex allocates a new RWMutex[T] taking ownership of v.
+func NewRWMutex[T any](v T) RWMutex[T] {
+	return RWMutex[T]{inner: &rwMutexInner[T]{val: v}}
+}
+
+// Clone returns a new RWMutex[T] handle sharing the same lock and protected value.
+func (rw RWMutex[T]) Clone() RWMutex[T] {
+	return RWMutex[T]{inner: rw.inner}
+}
+
+// WithRLock acquires a shared read lock, invokes fn with a scoped read-only
+// Ref[T] guard, and releases the read lock before returning.
+func (rw RWMutex[T]) WithRLock(fn func(Ref[T])) {
+	rw.inner.mu.RLock()
+	defer rw.inner.mu.RUnlock()
+	fn(Ref[T]{ptr: &rw.inner.val})
+}
+
+// WithLock acquires an exclusive write lock, invokes fn with a scoped
+// exclusive Mut[T] guard, and releases the write lock before returning.
+func (rw RWMutex[T]) WithLock(fn func(Mut[T])) {
+	rw.inner.mu.Lock()
+	defer rw.inner.mu.Unlock()
+	fn(Mut[T]{ptr: &rw.inner.val})
+}
+
+// WithRLock acquires a shared read lock on rw, invokes fn with a scoped
+// read-only Ref[T] guard, releases the lock, and returns fn's result.
+func WithRLock[T any, R any](rw RWMutex[T], fn func(Ref[T]) R) R {
+	rw.inner.mu.RLock()
+	defer rw.inner.mu.RUnlock()
+	return fn(Ref[T]{ptr: &rw.inner.val})
+}
+
+// WithRWLock acquires an exclusive write lock on rw, invokes fn with a scoped
+// exclusive Mut[T] guard, releases the lock, and returns fn's result.
+func WithRWLock[T any, R any](rw RWMutex[T], fn func(Mut[T]) R) R {
+	rw.inner.mu.Lock()
+	defer rw.inner.mu.Unlock()
+	return fn(Mut[T]{ptr: &rw.inner.val})
 }

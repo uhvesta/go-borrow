@@ -693,7 +693,7 @@ func typeMatchesSafeMode(t types.Type, mode schema.Mode, role safeModeRole) bool
 					// A callee holding *own.Own[T] can call .Drop() / .IntoInner();
 					// never allow downgrading it to ref or mut under pure-lifetime directives.
 					return role == safeModeRecv && mode == schema.ModeMove
-				case "Shared":
+				case "Shared", "Mutex", "RWMutex":
 					return mode == schema.ModeRef || mode == schema.ModeShared
 				}
 			}
@@ -720,7 +720,7 @@ func typeMatchesSafeMode(t types.Type, mode schema.Mode, role safeModeRole) bool
 			return mode == schema.ModeOwned
 		}
 		return mode == schema.ModeMove
-	case "Shared":
+	case "Shared", "Mutex", "RWMutex":
 		return mode == schema.ModeShared || mode == schema.ModeRef
 	default:
 		return false

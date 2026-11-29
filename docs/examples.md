@@ -14,72 +14,123 @@ Each example names its diagnostic code. See
 
 ## Bugs go-borrow prevents
 
-### `bytes.Buffer.Bytes()` slice corruption
+### Reusing `bytes.Buffer` across batch frames (`buf.Bytes()` aliasing)
 
-**Diagnostic:** `E004` (mutate while borrowed)
+**Diagnostics:** `E004` (mutate while borrowed), `E007` (dangling return)
 
-In standard Go, `buf.Bytes()` returns a slice that aliases `buf`'s internal
-backing array. Mutating `buf` while you hold that slice silently overwrites or
-detaches it. This is a classic production bug.
+Reusing one `bytes.Buffer` in a loop to serialize a batch of messages is a
+common optimization—and a classic production bug. `buf.Bytes()` aliases `buf`'s
+backing array, so storing `buf.Bytes()` in `frames` means the next iteration's
+`buf.Reset()` silently overwrites all previously appended frames.
 
 === "Rejected"
 
     ```go
-    var buf bytes.Buffer
-    buf.WriteString("header:")
-    view := buf.Bytes()        // schema: returns ref borrowing from receiver `buf`
-    buf.WriteString("payload") // E004: cannot mutate `buf` while borrowed by `view`
-    fmt.Println(string(view))  // `view` is still live here
+    func encodeBatch(records []Record) [][]byte {
+        var buf bytes.Buffer
+        frames := make([][]byte, 0, len(records))
+        for _, rec := range records {
+            buf.Reset()                          // E004: `frames` holds a live borrow of `buf`
+            _ = json.NewEncoder(&buf).Encode(rec)
+            frames = append(frames, buf.Bytes()) // aliases `buf`'s backing array
+        }
+        return frames // E007: cannot return borrow of local variable `buf`
+    }
     ```
 
-=== "Accepted"
+=== "Revised (keep all frames)"
 
     ```go
-    var buf bytes.Buffer
-    buf.WriteString("header:")
-    view := buf.Bytes()
-    fmt.Println(string(view))  // last use of `view`
-    buf.WriteString("payload") // OK
+    func encodeBatch(records []Record) [][]byte {
+        var buf bytes.Buffer
+        frames := make([][]byte, 0, len(records))
+        for _, rec := range records {
+            buf.Reset()
+            _ = json.NewEncoder(&buf).Encode(rec)
+            // Clone detaches the slice from `buf`, ending the borrow before the next Reset.
+            frames = append(frames, bytes.Clone(buf.Bytes()))
+        }
+        return frames
+    }
+    ```
+
+=== "Revised (stream without cloning)"
+
+    ```go
+    func streamBatch(w io.Writer, records []Record) error {
+        var buf bytes.Buffer
+        for _, rec := range records {
+            buf.Reset() // OK: `frame` from the previous iteration is no longer live
+            _ = json.NewEncoder(&buf).Encode(rec)
+            frame := buf.Bytes()
+            if _, err := w.Write(frame); err != nil {
+                return err
+            }
+            // Last use of `frame` was w.Write above; NLL ends the borrow here.
+        }
+        return nil
+    }
     ```
 
 !!! tip "Non-lexical lifetimes"
     A borrow ends at its **last use**, not at the end of the enclosing block.
-    The accepted version passes because `view` is dead before `buf` is
-    mutated.
+    `streamBatch` needs zero copies because `frame` is dead before the next
+    `buf.Reset()`.
 
-### Use-after-close, double-close, and leaks of stdlib resources
+### File/wrapper lifetime bugs (`os.File`, `bufio.Reader`, early-return leaks)
 
-**Diagnostics:** `E001` (use after move), `E002` (double move), `E008` (must-drop leak)
+**Diagnostics:** `E001` (use after move), `E006` (drop while borrowed), `E008` (must-drop leak)
 
 The bundled stdlib schema (`schema/stdlib.borrow.toml`) enforces resource
-lifecycles on plain `*os.File`, `net.Conn`, `*sql.Rows`, and similar types. No
-wrappers are needed. `(*os.File).Close` consumes its receiver:
+lifecycles on plain `*os.File`, `*bufio.Reader`, `net.Conn`, `*sql.Rows`, and
+similar types without any wrappers.
 
-```go
-f, err := os.Open("data.txt")
-if err != nil {
-    return err
-}
-f.Close()   // schema: (*os.File).Close consumes the receiver
-f.Read(buf) // E001: use of moved value `f`
-f.Close()   // E002: `f` was already closed
-```
+=== "Rejected (leak on error path)"
 
-With `-strict-drops`, go-borrow also reports resources that are never released:
-
-```go
-func leak(path string) error {
-    f, err := os.Open(path)
-    if err != nil {
-        return err // OK: the `err != nil` guard marks `f` unacquired on this path
+    ```go
+    func writeReport(path string, data []byte) error {
+        f, err := os.Create(path)
+        if err != nil {
+            return err
+        }
+        if _, err := f.Write(data); err != nil {
+            return err // E008: leaks `f` when Write fails
+        }
+        return f.Close()
     }
-    // Forgot f.Close() or defer f.Close()
-    return nil // E008: owned resource "f" must be closed, dropped, moved, or returned
-}
-```
+    ```
+
+=== "Rejected (closing file while bufio.Reader still uses it)"
+
+    ```go
+    func readFirstLine(path string) (string, error) {
+        f, err := os.Open(path)
+        if err != nil {
+            return "", err
+        }
+        r := bufio.NewReader(f) // schema: owned reader borrowing from `f`
+        _ = f.Close()           // E006: cannot drop `f` while borrowed by `r`
+        return r.ReadString('\n')
+    }
+    ```
+
+=== "Revised"
+
+    ```go
+    func readFirstLine(path string) (string, error) {
+        f, err := os.Open(path)
+        if err != nil {
+            return "", err
+        }
+        defer f.Close() // runs after ReadString returns, and covers every error path
+
+        r := bufio.NewReader(f)
+        return r.ReadString('\n')
+    }
+    ```
 
 !!! info
-    `E008` is reported only with `-strict-drops` (see [CLI](cli.md)).
+    `E008` is reported with `-strict-drops` (or `mode = "strict"` in `.borrow/`).
     Types opt in with `must_drop = true` in their schema.
 
 ### Use-after-move and moving inside a loop
@@ -161,47 +212,104 @@ func badRef() own.Ref[int] {
 The same check catches a returned struct (`View{Data: local.Borrow()}`) or
 closure (`func() int { return r.Deref() }`) that captures a borrow of a local.
 
-### Borrows escaping into goroutines
+### Concurrent data races and borrows escaping into goroutines
 
 **Diagnostic:** `E009`
 
-```go
-x := own.New(100)
-r := x.Borrow()
-go func() {
-    fmt.Println(r.Deref()) // E009: cannot capture non-Shared borrow `r` in goroutine
-}()
-```
+go-borrow rejects both stack borrows captured in goroutines and unsynchronized
+mutations of raw pointers, slices, or maps shared across goroutines:
 
-See [Convert to `own.Shared[T]` before spawning goroutines](#convert-to-ownsharedt-before-spawning-goroutines)
-for the fix.
+=== "Rejected (data race on raw pointer)"
+
+    ```go
+    type Stats struct{ Hits int }
+
+    stats := &Stats{}
+    var wg sync.WaitGroup
+    for i := 0; i < 4; i++ {
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            stats.Hits++ // E009: unowned pointer `stats` mutated across goroutines
+        }()
+    }
+    wg.Wait()
+    ```
+
+=== "Rejected (stack borrow in goroutine)"
+
+    ```go
+    cfg := own.New(Config{Port: 8080})
+    r := cfg.Borrow()
+    go func() {
+        fmt.Println(r.Deref().Port) // E009: cannot capture non-Shared borrow `r` in goroutine
+    }()
+    ```
+
+=== "Revised (mutable: own.Mutex)"
+
+    ```go
+    stats := own.NewMutex(Stats{})
+    var wg sync.WaitGroup
+    for i := 0; i < 4; i++ {
+        h := stats.Clone()
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            h.WithLock(func(g own.Mut[Stats]) {
+                own.WithMutDo(g, func(s *Stats) { s.Hits++ })
+            })
+        }()
+    }
+    wg.Wait()
+    ```
+
+=== "Revised (read-only: own.Shared)"
+
+    ```go
+    cfg := own.NewShared(Config{Port: 8080})
+    h := cfg.Clone()
+    go func() {
+        fmt.Println(h.Deref().Port)
+    }()
+    ```
 
 ### Shallow-copy aliasing and raw pointer escapes
 
 **Diagnostics:** `E010` (shallow-copy alias), `E011` (raw pointer escape)
 
-Copying a value that contains a slice or map copies only the header, so the
-copy silently shares the backing storage. go-borrow blocks that. It also blocks
-storing the pointer returned by `Mut.Ptr()`:
+Copying a slice or map out of an `own.Ref`/`own.Shared` copies only the header,
+creating an untracked writable alias to the backing array. Storing a raw pointer
+from `Mut.Ptr()` or a `WithLock` guard lets code bypass the borrow or lock scope:
 
-=== "Shallow copy"
+=== "Rejected"
 
     ```go
-    buf := own.New([]byte("hello"))
-    r := buf.Borrow()
-    alias := r.Deref() // E010: []byte contains a reference type; the copy would alias the backing array
-    _ = alias
+    // Storing a slice header out of a read-only Shared handle:
+    sh := own.NewShared([]byte("hello"))
+    alias := sh.Deref() // E010: shallow-copy of []byte aliases backing array
+    alias[0] = 'X'
+
+    // Escaping a Mutex guard past Unlock:
+    var leaked own.Mut[int]
+    mu.WithLock(func(g own.Mut[int]) {
+        leaked = g // E011: guard cannot escape WithLock callback
+    })
+    leaked.Set(99)
     ```
 
-=== "Raw pointer escape"
+=== "Revised"
 
     ```go
-    type Counter struct{ N int }
+    // Read inside a scoped callback (or clone explicitly if you need an owned copy):
+    first := own.With(buf.Borrow(), func(b *[]byte) byte {
+        return (*b)[0]
+    })
 
-    box := own.New(Counter{N: 1})
-    m := box.BorrowMut()
-    raw := m.Ptr() // E011: cannot escape raw *Counter pointer out of `m`
-    raw.N = 2
+    // Perform the mutation inside the lock scope:
+    mu.WithLock(func(g own.Mut[int]) {
+        g.Set(99)
+    })
     ```
 
 ## Patterns and workarounds
@@ -230,28 +338,29 @@ own.WithMutDo(store.BorrowMut(), func(s *Store) {
 
 ### Clone explicitly to break a borrow
 
-Sometimes a slice from `bytes.Buffer` must outlive the next
-`buf.WriteString(...)`. Non-lexical lifetimes can't help, because the backing
-array really would be invalidated. Clone the data before mutating:
+When a slice from `bytes.Buffer` must outlive the next `buf.Reset()` or write
+(for example, collecting serialized frames across a loop), non-lexical lifetimes
+can't help because the backing array really would be overwritten. Clone the
+slice before mutating:
 
 ```go
-snapshot := bytes.Clone(buf.Bytes()) // the `buf.Bytes()` borrow ends here
-buf.WriteString("more data")         // OK
-fmt.Println(string(snapshot))        // independent copy, safe to use
+frames = append(frames, bytes.Clone(buf.Bytes())) // borrow ends here
+buf.Reset()                                       // OK: frames owns its bytes
 ```
 
 For owned values, `own.Clone(r, fn)` creates a new `own.Own[T]` from a borrow.
 If `T` holds reference fields, pass a deep-clone function as `fn`.
 
-### Convert to `own.Shared[T]` before spawning goroutines
+### Share across goroutines with `own.Shared[T]` or `own.Mutex[T]`
 
-You can't send an `own.Ref[T]` or `own.Mut[T]` into a `go func()` (`E009`). You
-also can't share an `own.Own[T]` that the parent goroutine still uses.
+You can't send an `own.Ref[T]` or `own.Mut[T]` into a `go func()` (`E009`), nor
+mutate an unowned pointer/slice/map concurrently across goroutines.
 
-Instead, freeze immutable data into an `own.Shared[T]`, and call `.Clone()` on
-the handle for each goroutine, like Rust's `Arc::clone`. The stdlib schema also
-marks `sync.Mutex`, `sync.RWMutex`, and `sync.WaitGroup` as shared, so you can
-use them.
+- For **read-only** data, freeze it in `own.NewShared(data)` and call `.Clone()`
+  per goroutine (like Rust's `Arc<T>`).
+- For **mutable** data, wrap it in `own.NewMutex(state)` or
+  `own.NewRWMutex(state)` and mutate inside `WithLock` / read inside `WithRLock`
+  (like Rust's `Arc<Mutex<T>>` / `Arc<RwLock<T>>`).
 
 ```go
 snap := own.NewShared(data)

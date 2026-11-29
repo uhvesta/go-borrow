@@ -341,7 +341,7 @@ func classifyNamed(named *types.Named, reg *schema.Registry) (OwnershipKind, boo
 			return KindRef, false, nil, true
 		case "Mut":
 			return KindMut, false, nil, true
-		case "Shared":
+		case "Shared", "Mutex", "RWMutex":
 			return KindShared, false, nil, true
 		}
 	}
@@ -412,9 +412,10 @@ type builder struct {
 	errGuards      map[LocalID][]LocalID // error local -> must-drop resources guarded by err != nil
 	methodVals     map[LocalID]boundMethodVal
 	closureEffects map[LocalID]closureEffectSummary
-	scopedParam    LocalID // >= 0 inside own.With/WithMut/WithMutDo/BorrowField* callbacks
+	scopedParam    LocalID // >= 0 inside own.With/WithMut/WithMutDo/BorrowField*/WithLock* callbacks
 	scopedAliases  map[LocalID]bool
 	inBorrowField  bool
+	lockedMutexes  map[*types.Var]BorrowKind
 	capturedOuter  map[LocalID]bool
 	escapedBorrows []LocalID
 	closures       []*Function
@@ -696,12 +697,23 @@ func (b *builder) buildClosureFunc(fl *ast.FuncLit) {
 }
 
 func (b *builder) buildClosureFuncWithOpts(fl *ast.FuncLit, readOnlyFirstParam, scopedFirstParam, inBorrowField bool) {
+	b.buildClosureFuncWithLock(fl, readOnlyFirstParam, scopedFirstParam, inBorrowField, nil, BorrowShared)
+}
+
+func (b *builder) buildClosureFuncWithLock(fl *ast.FuncLit, readOnlyFirstParam, scopedFirstParam, inBorrowField bool, lockVar *types.Var, lockKind BorrowKind) {
 	if fl == nil || fl.Body == nil {
 		return
 	}
 	b.closureIdx++
 	cname := fmt.Sprintf("%s$closure%d", b.fn.Name, b.closureIdx)
 	cfn := NewFunction(cname, fl.Pos(), b.fset)
+	locked := make(map[*types.Var]BorrowKind, len(b.lockedMutexes)+1)
+	for k, v := range b.lockedMutexes {
+		locked[k] = v
+	}
+	if lockVar != nil {
+		locked[lockVar] = lockKind
+	}
 	cb := &builder{
 		fn:                   cfn,
 		fset:                 b.fset,
@@ -710,14 +722,15 @@ func (b *builder) buildClosureFuncWithOpts(fl *ast.FuncLit, readOnlyFirstParam, 
 		genericReqs:          b.genericReqs,
 		treatTypeParamsOwned: b.treatTypeParamsOwned,
 		cur:                  cfn.Entry,
-		vars:           make(map[*types.Var]LocalID),
-		labels:         make(map[string]BlockID),
-		errGuards:      make(map[LocalID][]LocalID),
-		methodVals:     make(map[LocalID]boundMethodVal),
-		closureEffects: make(map[LocalID]closureEffectSummary),
-		scopedParam:    -1,
-		inBorrowField:  inBorrowField,
-		capturedOuter:  make(map[LocalID]bool),
+		vars:                 make(map[*types.Var]LocalID),
+		labels:               make(map[string]BlockID),
+		errGuards:            make(map[LocalID][]LocalID),
+		methodVals:           make(map[LocalID]boundMethodVal),
+		closureEffects:       make(map[LocalID]closureEffectSummary),
+		scopedParam:          -1,
+		inBorrowField:        inBorrowField,
+		lockedMutexes:        locked,
+		capturedOuter:        make(map[LocalID]bool),
 	}
 
 	var paramIDs []LocalID
@@ -755,6 +768,20 @@ func (b *builder) buildClosureFuncWithOpts(fl *ast.FuncLit, readOnlyFirstParam, 
 		}
 		return true
 	})
+
+	// Hold an active loan on any enclosing locked mutex variable captured by
+	// this callback so re-entrant `m.WithLock(...)` on the same mutex fails with E003.
+	for lv, lk := range cb.lockedMutexes {
+		if lid, ok := cb.vars[lv]; ok {
+			tmpKind := KindRef
+			if lk == BorrowMut {
+				tmpKind = KindMut
+			}
+			tmp := cb.newTemp(cb.fn.Locals[lid].Type, tmpKind, fl.Pos())
+			cb.addBorrow(tmp, LocalPlace(lid), lk, fl.Pos())
+			cb.escapedBorrows = append(cb.escapedBorrows, tmp)
+		}
+	}
 
 	cb.lowerBlockStmt(fl.Body)
 
@@ -1967,17 +1994,74 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 		return true
 	})
 
+	var mutated []Place
+	seenMut := make(map[LocalID]bool)
+	recordMutated := func(id LocalID) {
+		if seenMut[id] || int(id) < 0 || int(id) >= len(b.fn.Locals) {
+			return
+		}
+		loc := b.fn.Locals[id]
+		if loc.Kind == KindCopy && isMutableRefType(loc.Type) {
+			seenMut[id] = true
+			mutated = append(mutated, LocalPlace(id))
+		}
+	}
+
+	if fl, ok := unwrapParens(s.Call.Fun).(*ast.FuncLit); ok {
+		prevClosures := len(b.closures)
+		b.buildClosureFunc(fl)
+		if len(b.closures) > prevClosures {
+			summary := b.summarizeClosure(fl, b.closures[prevClosures])
+			for _, id := range summary.writes {
+				recordMutated(id)
+			}
+		}
+	} else if selExpr, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
+		// Direct `go c.Inc()` on an unannotated pointer-receiver method of a raw pointer.
+		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+			if recvPlace, hasRecv := b.placeOf(selExpr.X); hasRecv {
+				if fnObj, ok := sel.Obj().(*types.Func); ok {
+					if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+						if _, isPtr := types.Unalias(msig.Recv().Type()).(*types.Pointer); isPtr {
+							if _, hasSpec := b.lookupMethodSpec(sel.Recv(), sel, selExpr.Sel.Name); !hasSpec {
+								recordMutated(recvPlace.Base)
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if p, ok := b.placeOf(s.Call.Fun); ok && len(p.Projections) == 0 {
+		if ce, hasCE := b.closureEffects[p.Base]; hasCE {
+			for _, id := range ce.writes {
+				recordMutated(id)
+			}
+		}
+	}
+
 	b.emit(&StmtSpawn{
 		Captured: captured,
+		Mutated:  mutated,
 		Pos:      s.Pos(),
 	})
 	if b.scopedParam >= 0 && b.exprMentionsScopedAlias(s.Call) {
 		b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: s.Pos()})
 	}
+}
 
-	if fl, ok := unwrapParens(s.Call.Fun).(*ast.FuncLit); ok {
-		b.buildClosureFunc(fl)
+// isMutableRefType reports whether t is a raw pointer, slice, or map (excluding
+// channels, functions, and interfaces like error) whose mutation across
+// goroutines without synchronization constitutes a Go data race.
+func isMutableRefType(t types.Type) bool {
+	if t == nil {
+		return false
 	}
+	t = types.Unalias(t)
+	switch t.Underlying().(type) {
+	case *types.Pointer, *types.Slice, *types.Map:
+		return true
+	}
+	return false
 }
 
 func (b *builder) lowerIfStmt(s *ast.IfStmt) {
@@ -3528,9 +3612,97 @@ func (b *builder) lowerOwnMethodWithRecv(call *ast.CallExpr, args []ast.Expr, re
 			}
 			return true
 		}
+
+	case "Mutex":
+		switch methodName {
+		case "Clone":
+			b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
+			if firstTarget != nil {
+				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			}
+			return true
+		case "WithLock":
+			if len(args) >= 1 {
+				b.lowerOwnLockCallback(call, recvPlace, b.varOfLocal(recvPlace.Base), args[0], false, firstTarget)
+				return true
+			}
+		}
+
+	case "RWMutex":
+		switch methodName {
+		case "Clone":
+			b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
+			if firstTarget != nil {
+				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			}
+			return true
+		case "WithRLock":
+			if len(args) >= 1 {
+				b.lowerOwnLockCallback(call, recvPlace, b.varOfLocal(recvPlace.Base), args[0], true, firstTarget)
+				return true
+			}
+		case "WithLock":
+			if len(args) >= 1 {
+				b.lowerOwnLockCallback(call, recvPlace, b.varOfLocal(recvPlace.Base), args[0], false, firstTarget)
+				return true
+			}
+		}
 	}
 
 	return false
+}
+
+func (b *builder) varOfLocal(id LocalID) *types.Var {
+	for v, lid := range b.vars {
+		if lid == id {
+			return v
+		}
+	}
+	return nil
+}
+
+func (b *builder) lowerOwnLockCallback(call *ast.CallExpr, recvPlace Place, lockVar *types.Var, cbExpr ast.Expr, isReadOnly bool, firstTarget *Place) {
+	lockKind := BorrowMut
+	if isReadOnly {
+		lockKind = BorrowShared
+	}
+	// Issue a temporary borrow on recvPlace so calling WithLock/WithRLock on
+	// an already-locked mutex variable in the same scope catches re-entrant deadlock (E003).
+	tmpKind := KindRef
+	if lockKind == BorrowMut {
+		tmpKind = KindMut
+	}
+	lockTmp := b.newTemp(b.fn.Locals[recvPlace.Base].Type, tmpKind, call.Pos())
+	b.addBorrow(lockTmp, recvPlace, lockKind, call.Pos())
+
+	if fl, ok := unwrapParens(cbExpr).(*ast.FuncLit); ok {
+		prevClosures := len(b.closures)
+		b.buildClosureFuncWithLock(fl, false, true, false, lockVar, lockKind)
+		if len(b.closures) > prevClosures {
+			summary := b.summarizeClosure(fl, b.closures[prevClosures])
+			b.applyClosureSummary(summary, call.Pos(), false)
+		}
+	} else {
+		// Allow top-level named functions `func(own.Mut[T])` / `func(own.Ref[T])`
+		// (their bodies are independently checked for E007/E009), but reject local
+		// closure variables that could smuggle the guard into an outer local.
+		isTopLevelFunc := false
+		if fnObj, _ := b.calleeFunc(cbExpr); fnObj != nil {
+			isTopLevelFunc = true
+		}
+		if !isTopLevelFunc {
+			b.emit(&StmtRawPtrEscape{Place: recvPlace, Pos: cbExpr.Pos()})
+		}
+		b.lowerExpr(cbExpr)
+	}
+
+	b.emit(&StmtRead{Place: LocalPlace(lockTmp), Pos: call.Pos()})
+	if !isErrorType(b.info.TypeOf(call)) {
+		b.maybeEmitShallowCopy(call, recvPlace, firstTarget)
+	}
+	if firstTarget != nil {
+		b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+	}
 }
 
 func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*Place) bool {
@@ -3552,6 +3724,37 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 	case "NewShared":
 		for _, arg := range call.Args {
 			b.lowerOwnershipIntakeArg(arg, "own.NewShared()")
+		}
+		if firstTarget != nil {
+			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+		}
+		return true
+
+	case "NewMutex", "NewRWMutex":
+		reason := "own." + funcName + "()"
+		for _, arg := range call.Args {
+			argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
+			if argKind == KindRef || argKind == KindMut {
+				if p, ok := b.resolveOrMaterializePlace(arg); ok {
+					b.emit(&StmtSpawn{Captured: []Place{p}, EscapeCallee: reason, Pos: arg.Pos()})
+					b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+					continue
+				}
+			}
+			b.lowerOwnershipIntakeArg(arg, reason)
+		}
+		if firstTarget != nil {
+			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+		}
+		return true
+
+	case "WithLock", "WithRLock", "WithRWLock":
+		if len(call.Args) >= 2 {
+			recvPlace, hasRecv := b.resolveOrMaterializePlace(call.Args[0])
+			if hasRecv {
+				b.lowerOwnLockCallback(call, recvPlace, b.varOfLocal(recvPlace.Base), call.Args[1], funcName == "WithRLock", firstTarget)
+				return true
+			}
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -4495,9 +4698,6 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 	var borrowCandidates []LocalID
 	var hasBoxedBorrow bool
 	for i, arg := range userArgs {
-		if b.scopedParam >= 0 && builtinName == "" && ContainsRefType(b.info.TypeOf(arg)) && b.exprMentionsScopedAlias(arg) {
-			b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: arg.Pos()})
-		}
 		var paramType types.Type
 		sigIdx := i + argParamOffset
 		if sig != nil && sig.Params().Len() > 0 {
@@ -4507,6 +4707,17 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 				if sl, ok := sig.Params().At(sig.Params().Len() - 1).Type().(*types.Slice); ok {
 					paramType = sl.Elem()
 				}
+			}
+		}
+		if b.scopedParam >= 0 && builtinName == "" && ContainsRefType(b.info.TypeOf(arg)) && b.exprMentionsScopedAlias(arg) {
+			// Passing a tracked `own.Ref[T]`/`own.Mut[T]` lock guard to a helper whose
+			// parameter is also `own.Ref[T]`/`own.Mut[T]` (not a raw `*T` or `any`) is
+			// safe because the callee itself is borrow-checked against escapes (E007/E009).
+			argK, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
+			paramK, _, _ := classifyType(paramType, b.reg)
+			isTrackedGuardPass := (argK == KindRef || argK == KindMut) && (paramK == KindRef || paramK == KindMut)
+			if !isTrackedGuardPass {
+				b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: arg.Pos()})
 			}
 		}
 

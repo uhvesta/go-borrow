@@ -3039,5 +3039,204 @@ func validBufioReaderNLL() {
 `
 		assertNoDiags(t, checkSource(t, srcValid, borrowck.Options{StrictDrops: true}))
 	})
+
+	t.Run("OwnMutexAndRWMutexAndRawPtrGoroutineRaces", func(t *testing.T) {
+		srcValid := `package testpkg
+
+import (
+	"sync"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type Counter struct {
+	n int
+}
+
+func incCounter(g own.Mut[Counter]) {
+	own.WithMutDo(g, func(c *Counter) {
+		c.n++
+	})
+}
+
+func validMutexAcrossGoroutines() int {
+	m := own.NewMutex(Counter{n: 0})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		h := m.Clone()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			h.WithLock(func(g own.Mut[Counter]) {
+				incCounter(g)
+			})
+		}()
+	}
+	wg.Wait()
+	return own.WithLock(m, func(g own.Mut[Counter]) int {
+		return g.Deref().n
+	})
+}
+
+func validRWMutexAcrossGoroutines() int {
+	rw := own.NewRWMutex(map[string]int{"hits": 0})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		w := rw.Clone()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			w.WithLock(func(g own.Mut[map[string]int]) {
+				own.WithMutDo(g, func(mp *map[string]int) {
+					(*mp)["hits"]++
+				})
+			})
+		}()
+		r := rw.Clone()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r.WithRLock(func(g own.Ref[map[string]int]) {
+				_ = own.With(g, func(mp *map[string]int) int {
+					return (*mp)["hits"]
+				})
+			})
+		}()
+	}
+	wg.Wait()
+	return own.WithRLock(rw, func(g own.Ref[map[string]int]) int {
+		return own.With(g, func(mp *map[string]int) int { return (*mp)["hits"] })
+	})
+}
+
+func validTopLevelLockCallback() {
+	m := own.NewMutex(Counter{})
+	m.WithLock(incCounter)
+}
+`
+		assertNoDiags(t, checkSource(t, srcValid, borrowck.Options{StrictDrops: true}))
+
+		srcBad := `package testpkg
+
+import (
+	"sync"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type RawCounter struct {
+	mu sync.Mutex
+	n  int
+}
+
+func badUnlockedGoroutineRace() {
+	c := &RawCounter{}
+	go func() {
+		c.n++
+	}()
+	c.n++
+}
+
+func badLoopGoroutineRace() {
+	c := &RawCounter{}
+	for i := 0; i < 4; i++ {
+		go func() {
+			c.n++
+		}()
+	}
+}
+
+func badMutexGuardEscape() {
+	m := own.NewMutex(1)
+	var leaked own.Mut[int]
+	m.WithLock(func(g own.Mut[int]) {
+		leaked = g
+	})
+	leaked.Set(99)
+}
+
+func badMutexReborrowEscape() {
+	m := own.NewMutex(1)
+	var leaked own.Ref[int]
+	m.WithLock(func(g own.Mut[int]) {
+		leaked = g.AsRef()
+	})
+	_ = leaked.Deref()
+}
+
+func badMutexReturnGuard() own.Mut[int] {
+	m := own.NewMutex(1)
+	return own.WithLock(m, func(g own.Mut[int]) own.Mut[int] {
+		return g
+	})
+}
+
+func badRWMutexWriteInRLock() {
+	rw := own.NewRWMutex([]int{1, 2})
+	rw.WithRLock(func(g own.Ref[[]int]) {
+		g.Deref()[0] = 99
+	})
+}
+
+func badMutexPreExistingAlias() {
+	s := []int{1, 2}
+	old := s
+	m := own.NewMutex(s)
+	s[0] = 9
+	old[1] = 8
+	_ = m
+}
+
+func badMutexWrapBorrow() {
+	x := own.New(42)
+	r := x.Borrow()
+	_ = own.NewMutex(r)
+}
+
+func badMutexReentrantDeadlock() {
+	m := own.NewMutex(1)
+	m.WithLock(func(g own.Mut[int]) {
+		m.WithLock(func(g2 own.Mut[int]) {
+			g2.Set(2)
+		})
+	})
+}
+`
+		res := checkSource(t, srcBad, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badUnlockedGoroutineRace"][borrowck.ErrGoroutineBorrowEscape] == 0 {
+			t.Errorf("expected E009 in badUnlockedGoroutineRace, got:%s", formatDiags(res))
+		}
+		if byFn["badLoopGoroutineRace"][borrowck.ErrGoroutineBorrowEscape] == 0 {
+			t.Errorf("expected E009 in badLoopGoroutineRace, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexGuardEscape$closure1"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 in badMutexGuardEscape$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexReborrowEscape$closure1"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 in badMutexReborrowEscape$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexReturnGuard$closure1"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 in badMutexReturnGuard$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badRWMutexWriteInRLock$closure1"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected E004 in badRWMutexWriteInRLock$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexPreExistingAlias"][borrowck.ErrUseAfterMove] < 2 {
+			t.Errorf("expected >=2 E001 in badMutexPreExistingAlias, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexWrapBorrow"][borrowck.ErrGoroutineBorrowEscape] == 0 {
+			t.Errorf("expected E009 in badMutexWrapBorrow, got:%s", formatDiags(res))
+		}
+		if byFn["badMutexReentrantDeadlock$closure1"][borrowck.ErrBorrowConflict] == 0 {
+			t.Errorf("expected E003 in badMutexReentrantDeadlock$closure1, got:%s", formatDiags(res))
+		}
+	})
 }
 

@@ -322,6 +322,7 @@ func (s *StmtMove) Position() token.Pos { return s.Pos }
 // a schema parameter with escapes=true (EscapeCallee) that escapes places.
 type StmtSpawn struct {
 	Captured     []Place
+	Mutated      []Place // unowned raw pointers/slices/maps mutated inside the spawned goroutine
 	ViaChannel   bool
 	EscapeCallee string
 	Pos          token.Pos

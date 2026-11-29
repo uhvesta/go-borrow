@@ -38,16 +38,36 @@ func main() {
 }
 ```
 
-This program compiles with `go build`. go-borrow rejects it:
+This program compiles with `go build`. go-borrow rejects it with inline diagnostics:
 
 ```console
 $ go-borrow -strict-drops ./...
-main.go:15:7: error[E003]: cannot borrow "cfg" as mutable because it is also borrowed as immutable
-  note: main.go:14:7: immutable borrow created here
-  note: main.go:17:14: borrow later used here
-main.go:20:14: error[E001]: use of moved value "cfg"
-  note: main.go:19:11: value moved here
-main.go:22:2: error[E008]: owned resource "f" must be closed, dropped, moved, or returned on every exit path
+error[E003]: cannot borrow "cfg" as mutable because it is also borrowed as immutable
+  --> main.go:15:7
+   |
+14 |     r := cfg.Borrow()
+   |          ------------ immutable borrow created here
+15 |     m := cfg.BorrowMut()
+   |          ^^^^^^^^^^^^^^^ cannot borrow "cfg" as mutable because it is also borrowed as immutable
+17 |     fmt.Println(r.Deref().Port)
+   |                 --------- borrow later used here
+   |
+
+error[E001]: use of moved value "cfg"
+  --> main.go:20:14
+   |
+19 |     moved := own.Move(cfg)
+   |              ------------- value moved here
+20 |     fmt.Println(cfg.Get().Port, moved.Get().Port)
+   |                 ^^^^^^^^^ use of moved value "cfg"
+   |
+
+error[E008]: owned resource "f" must be closed, dropped, moved, or returned on every exit path
+  --> main.go:22:2
+   |
+22 |     f, err := os.Open("config.json")
+   |     ^ owned resource "f" must be closed, dropped, moved, or returned on every exit path
+   |
 ```
 
 The checker prints absolute file paths. They are shortened here.

@@ -293,3 +293,88 @@ func TestWithMutDo(t *testing.T) {
 		t.Fatalf("after WithMutDo, map values = (a:%d, b:%d), want (42, 2)", valA, valB)
 	}
 }
+
+func TestMutexConcurrentUpdates(t *testing.T) {
+	m := own.NewMutex(sampleStruct{Name: "counter", Count: 0})
+
+	const workers = 16
+	const iterations = 100
+	var wg sync.WaitGroup
+	wg.Add(workers)
+
+	for range workers {
+		h := m.Clone()
+		go func(mu own.Mutex[sampleStruct]) {
+			defer wg.Done()
+			for range iterations {
+				mu.WithLock(func(g own.Mut[sampleStruct]) {
+					own.WithMutDo(g, func(s *sampleStruct) {
+						s.Count++
+					})
+				})
+			}
+		}(h)
+	}
+	wg.Wait()
+
+	got := own.WithLock(m, func(g own.Mut[sampleStruct]) int {
+		return g.Deref().Count
+	})
+	if got != workers*iterations {
+		t.Fatalf("after concurrent Mutex updates, Count = %d, want %d", got, workers*iterations)
+	}
+}
+
+func TestRWMutexConcurrentReadWrite(t *testing.T) {
+	rw := own.NewRWMutex(map[string]int{"k": 0})
+
+	const writers = 8
+	const readers = 8
+	const iterations = 50
+	var wg sync.WaitGroup
+	wg.Add(writers + readers)
+
+	for range writers {
+		h := rw.Clone()
+		go func(mu own.RWMutex[map[string]int]) {
+			defer wg.Done()
+			for range iterations {
+				mu.WithLock(func(g own.Mut[map[string]int]) {
+					own.WithMutDo(g, func(mp *map[string]int) {
+						(*mp)["k"]++
+					})
+				})
+			}
+		}(h)
+	}
+	for range readers {
+		h := rw.Clone()
+		go func(mu own.RWMutex[map[string]int]) {
+			defer wg.Done()
+			for range iterations {
+				mu.WithRLock(func(g own.Ref[map[string]int]) {
+					_ = own.With(g, func(mp *map[string]int) int {
+						return (*mp)["k"]
+					})
+				})
+			}
+		}(h)
+	}
+	wg.Wait()
+
+	got := own.WithRLock(rw, func(g own.Ref[map[string]int]) int {
+		return own.With(g, func(mp *map[string]int) int { return (*mp)["k"] })
+	})
+	if got != writers*iterations {
+		t.Fatalf("after concurrent RWMutex updates, k = %d, want %d", got, writers*iterations)
+	}
+	next := own.WithRWLock(rw, func(g own.Mut[map[string]int]) int {
+		return own.WithMut(g, func(mp *map[string]int) int {
+			(*mp)["k"] += 5
+			return (*mp)["k"]
+		})
+	})
+	if next != writers*iterations+5 {
+		t.Fatalf("after WithRWLock, k = %d, want %d", next, writers*iterations+5)
+	}
+}

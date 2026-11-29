@@ -416,7 +416,7 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 			reason = "moved"
 		}
 		markMoved(s, st.Place, st.Pos, reason)
-		if (st.Reason == "own.NewShared()" || st.Reason == "own.New()") && len(st.Place.Projections) == 0 {
+		if (st.Reason == "own.NewShared()" || st.Reason == "own.New()" || st.Reason == "own.NewMutex()" || st.Reason == "own.NewRWMutex()") && len(st.Place.Projections) == 0 {
 			if peers, ok := s.aliases[st.Place.Base]; ok {
 				peerIDs := make([]ir.LocalID, 0, len(peers))
 				for pid := range peers {

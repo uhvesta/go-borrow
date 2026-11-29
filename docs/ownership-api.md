@@ -1,13 +1,15 @@
 # Ownership API
 
-The `own` package (`github.com/uhvesta/go-borrow/own`) provides four generic handles for ownership and borrowing in ordinary Go code:
+The `own` package (`github.com/uhvesta/go-borrow/own`) provides generic handles for ownership, borrowing, and thread-safe sharing in ordinary Go code:
 
 | Handle | Role | Rust analogy |
 | :--- | :--- | :--- |
 | `own.Own[T]` | The single owner of a value | `T` / `Box<T>` |
 | `own.Ref[T]` | A shared, immutable borrow | `&T` |
 | `own.Mut[T]` | An exclusive, mutable borrow | `&mut T` |
-| `own.Shared[T]` | An immutable handle that is safe to use from many goroutines | `Arc<T>` (immutable) |
+| `own.Shared[T]` | An immutable handle safe to read from many goroutines | `Arc<T>` (immutable) |
+| `own.Mutex[T]` | A data-owning exclusive lock handle safe to mutate across goroutines | `Arc<Mutex<T>>` |
+| `own.RWMutex[T]` | A data-owning reader-writer lock handle safe across goroutines | `Arc<RwLock<T>>` |
 
 The package is plain Go with no dependencies. Each handle is a struct holding one value or one pointer, and each method is a one-line accessor, so the runtime cost is close to zero. **The runtime enforces nothing.** `go-borrow` enforces the rules on this page at compile time. It recognizes each constructor and method call when it lowers your code to its CFG IR (see [Architecture](architecture.md)).
 
@@ -44,9 +46,12 @@ The checker tracks moves across branches and loop back-edges, so a move inside a
 
 A `Mut` is move-only. `m2 := m` moves `m`, so two copies of one exclusive borrow cannot exist.
 
-### Shared handle
+### Shared and synchronized handles
 
-`Shared[T]` holds a frozen value. Nothing mutates through it, so it is the only handle that may cross a goroutine boundary. Capturing a `Ref` or `Mut` in a `go` statement, or sending one over a channel, reports **E009**.
+- `Shared[T]` holds a frozen immutable value that any number of goroutines can read concurrently without locks.
+- `Mutex[T]` and `RWMutex[T]` own mutable state behind a `sync.Mutex` / `sync.RWMutex` and only expose a scoped `Mut[T]` / `Ref[T]` guard inside `WithLock` / `WithRLock` callbacks. Because the guard cannot escape the callback (**E011**), data cannot be accessed without holding the lock.
+
+Capturing a bare `Ref`, `Mut`, reused `Own`, or unowned pointer/slice/map mutated across goroutines reports **E009**.
 
 ### Non-Lexical Lifetimes (NLL)
 
@@ -132,6 +137,26 @@ type Shared[T any] struct{ /* ptr *T */ }
 | `func (s Shared[T]) Clone() Shared[T]` | Returns a handle to the same value. | A read of `s`. Clone one handle per goroutine. |
 | `func (s Shared[T]) Deref() T` | Returns `*s.ptr`. | A read. Stored or returned reference-bearing copies report **E010**. Writing through a `Shared` dereference is rejected. |
 
+### `Mutex[T]` and `RWMutex[T]`
+
+```go
+type Mutex[T any] struct{ /* inner *mutexInner[T] */ }
+type RWMutex[T any] struct{ /* inner *rwMutexInner[T] */ }
+```
+
+| Signature | Runtime behavior | Checker semantics |
+| :--- | :--- | :--- |
+| `func NewMutex[T any](v T) Mutex[T]` | Moves `v` into a heap-allocated `sync.Mutex`-guarded cell. | Takes ownership of `v` (moves owned or reference-bearing sources and invalidates pre-existing aliases, **E001**). Rejects wrapping a stack `Ref`/`Mut` (**E009**). |
+| `func (m Mutex[T]) Clone() Mutex[T]` | Returns a handle to the same mutex and value. | `KindShared`: safe to clone per goroutine without **E009**. |
+| `func (m Mutex[T]) WithLock(fn func(Mut[T]))` | Locks, runs `fn(Mut[T])`, unlocks in `defer`. | Enforces that the `Mut[T]` guard (and any reborrow or pointer derived from it) cannot escape the callback (**E011**), and rejects re-entrant locking of the same mutex variable (**E003**). |
+| `func WithLock[T, R any](m Mutex[T], fn func(Mut[T]) R) R` | Same as `m.WithLock`, returning `R`. | Same guard-escape and deadlock checks; storing a reference-bearing `R` reports **E010**. |
+| `func NewRWMutex[T any](v T) RWMutex[T]` | Moves `v` into a `sync.RWMutex`-guarded cell. | Same intake and borrow-escape checks as `NewMutex`. |
+| `func (rw RWMutex[T]) Clone() RWMutex[T]` | Returns a handle to the same `RWMutex`. | `KindShared`: safe to share across goroutines. |
+| `func (rw RWMutex[T]) WithRLock(fn func(Ref[T]))` | Acquires `RLock`, runs `fn(Ref[T])`, unlocks in `defer`. | Scoped **read-only** guard: mutating through the guard reports **E004**, escaping the guard reports **E011**. |
+| `func (rw RWMutex[T]) WithLock(fn func(Mut[T]))` | Acquires exclusive `Lock`, runs `fn(Mut[T])`, unlocks in `defer`. | Same exclusive guard checks as `Mutex.WithLock`. |
+| `func WithRLock[T, R any](rw RWMutex[T], fn func(Ref[T]) R) R` | Same as `rw.WithRLock`, returning `R`. | Same read-only guard checks; storing a reference-bearing `R` reports **E010**. |
+| `func WithRWLock[T, R any](rw RWMutex[T], fn func(Mut[T]) R) R` | Same as `rw.WithLock`, returning `R`. | Same exclusive guard checks; storing a reference-bearing `R` reports **E010**. |
+
 ---
 
 ## Idioms
@@ -188,15 +213,16 @@ Slice elements are different. Index projections (`s[0]` vs `s[1]`) always confli
 
 ### Cloning to break a borrow
 
-NLL cannot help when a borrow must survive a mutation of its backing storage. Make an independent copy instead:
+NLL cannot help when a slice must survive reusing its backing `bytes.Buffer` (for example, collecting serialized frames in a loop). Make an independent copy instead:
 
 ```go
 var buf bytes.Buffer
-buf.WriteString("header:")
-
-snapshot := bytes.Clone(buf.Bytes()) // the borrow from buf.Bytes() ends here
-buf.WriteString("payload")           // OK
-fmt.Println(string(snapshot))
+var frames [][]byte
+for _, rec := range records {
+	buf.Reset()
+	encodeRecord(&buf, rec)
+	frames = append(frames, bytes.Clone(buf.Bytes())) // borrow ends here; each frame owns its bytes
+}
 ```
 
 For `own` values, `own.Clone` does the same with a deep-copy function:
@@ -232,6 +258,31 @@ wg.Wait()
 ```
 
 `sync.WaitGroup`, `sync.Mutex`, `sync.RWMutex`, and the `sync/atomic` types are `shared` in the built-in stdlib schema, so goroutines can capture them too.
+
+### Sharing mutable state across goroutines with `Mutex` and `RWMutex`
+
+When goroutines must **mutate** shared state (a counter, cache, or connection registry), wrap the data in `own.Mutex[T]` or `own.RWMutex[T]` so the lock owns the value:
+
+```go
+metrics := own.NewMutex(map[string]int{})
+
+var wg sync.WaitGroup
+for i := 0; i < 4; i++ {
+	h := metrics.Clone()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		h.WithLock(func(g own.Mut[map[string]int]) {
+			own.WithMutDo(g, func(m *map[string]int) {
+				(*m)["requests"]++
+			})
+		})
+	}()
+}
+wg.Wait()
+```
+
+Unlike a plain `*struct{ mu sync.Mutex; m map[string]int }`, the checker verifies that no goroutine can mutate the map without holding the lock, and that the `Mut[T]` guard (or any pointer/slice derived from it) cannot escape the `WithLock` callback (**E011** / **E010**).
 
 ### Lending a `Mut` without giving it away
 

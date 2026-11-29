@@ -9,7 +9,7 @@ pass (CLI or Bazel test) and reports violations as diagnostics.
 It checks two kinds of code:
 
 - **Code that opts in** through the small generic [`own`](ownership-api.md) package
-  (`own.Own[T]`, `own.Ref[T]`, `own.Mut[T]`, `own.Shared[T]`).
+  (`own.Own[T]`, `own.Ref[T]`, `own.Mut[T]`, `own.Shared[T]`, `own.Mutex[T]`, `own.RWMutex[T]`).
 - **Unmodified standard library and third-party code**, described by
   [schemas](schemas.md) (`.borrow.toml` / `.borrow.yaml`). `*os.File`,
   `bytes.Buffer`, `*sql.Rows`, `net.Conn`, and friends are covered by default.
@@ -76,39 +76,72 @@ It checks two kinds of code:
 
 ## A quick taste
 
-`bytes.Buffer.Bytes()` returns a slice that aliases the buffer's internal
-storage. Writing to the buffer while that slice is live causes silent
-corruption. The bundled stdlib schema declares that `Bytes()` borrows from its
-receiver, so go-borrow catches the bug in plain Go:
+Reusing a `bytes.Buffer` across a loop to avoid allocations is standard Go—and a
+classic source of silent data corruption. `buf.Bytes()` returns a slice aliasing
+`buf`'s internal array, so appending `buf.Bytes()` into `frames` means every
+subsequent `buf.Reset()` overwrites every earlier frame in `frames`. The bundled
+stdlib schema declares that `Bytes()` borrows from `buf`, so go-borrow catches
+the bug statically:
 
 === "Rejected"
 
     ```go
-    var buf bytes.Buffer
-    buf.WriteString("header:")
-    view := buf.Bytes()        // borrows from `buf`
-    buf.WriteString("payload") // error[E004]: cannot mutate `buf` while borrowed by `view`
-    fmt.Println(string(view))  // `view` is still live here
+    func encodeBatch(records []Record) [][]byte {
+        var buf bytes.Buffer
+        frames := make([][]byte, 0, len(records))
+        for _, rec := range records {
+            buf.Reset()                      // error[E004]: cannot mutate "buf" while it is borrowed
+            _ = json.NewEncoder(&buf).Encode(rec)
+            frames = append(frames, buf.Bytes()) // borrows from `buf`; kept live in `frames`
+        }
+        return frames // error[E007]: cannot return borrow of local variable "buf"
+    }
     ```
 
-=== "Accepted"
+=== "Revised"
 
     ```go
-    var buf bytes.Buffer
-    buf.WriteString("header:")
-    view := buf.Bytes()
-    fmt.Println(string(view))  // last use of `view`: the borrow ends here
-    buf.WriteString("payload") // OK
+    func encodeBatch(records []Record) [][]byte {
+        var buf bytes.Buffer
+        frames := make([][]byte, 0, len(records))
+        for _, rec := range records {
+            buf.Reset()
+            _ = json.NewEncoder(&buf).Encode(rec)
+            // Clone breaks the borrow immediately so each frame owns its bytes
+            // while still reusing `buf` across iterations.
+            frames = append(frames, bytes.Clone(buf.Bytes()))
+        }
+        return frames
+    }
     ```
 
-The same rules apply to values wrapped with the `own` package:
+And for shared mutable state across goroutines, go-borrow rejects unsynchronized
+mutations on raw pointers (`E009`) and guides you to data-owning locks:
 
-```go
-a := own.New(42)
-b := own.Move(a) // ownership moves to `b`
-_ = a.Get()      // error[E001]: use of moved value `a`
-_ = b.Get()
-```
+=== "Rejected"
+
+    ```go
+    c := &Counter{}
+    for i := 0; i < 4; i++ {
+        go func() {
+            c.Hits++ // error[E009]: cannot mutate unowned pointer "c" in goroutine while still used after spawn
+        }()
+    }
+    ```
+
+=== "Revised"
+
+    ```go
+    c := own.NewMutex(Counter{})
+    for i := 0; i < 4; i++ {
+        h := c.Clone()
+        go func() {
+            h.WithLock(func(g own.Mut[Counter]) {
+                own.WithMutDo(g, func(ctr *Counter) { ctr.Hits++ })
+            })
+        }()
+    }
+    ```
 
 ## Where to next
 

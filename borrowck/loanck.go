@@ -768,6 +768,28 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 						}
 					}
 				}
+				for _, mutPlace := range s.Mutated {
+					if int(mutPlace.Base) < 0 || int(mutPlace.Base) >= len(fn.Locals) {
+						continue
+					}
+					if fn.Locals[mutPlace.Base].Kind == ir.KindCopy && live.IsLiveOut(pt, mutPlace.Base) {
+						var notes []Note
+						if usePos := live.NextUsePos(fn, pt, mutPlace.Base); usePos.IsValid() {
+							notes = append(notes, Note{
+								Pos:     usePos,
+								Message: "value later used here",
+							})
+						}
+						emit(Diagnostic{
+							Code:     ErrGoroutineBorrowEscape,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot mutate unowned pointer/slice/map %q in goroutine while still used after spawn; wrap shared mutable state in own.Mutex[T] or own.RWMutex[T]", mutPlace.Format(fn)),
+							Notes:    notes,
+						})
+					}
+				}
 
 			case *ir.StmtShallowCopy:
 				emit(Diagnostic{
