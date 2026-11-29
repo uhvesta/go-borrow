@@ -1050,6 +1050,73 @@ mode = "shared"
 	}
 }
 
+func TestPathPoliciesTOMLAndYAML(t *testing.T) {
+	reg := NewRegistry()
+
+	// TOML [[policies]] with broad strict rule + audited disabled carve-out.
+	if err := reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"
+forbid_reflect = true
+doc = "Enforce strict ownership across the app."
+
+[[policies]]
+paths = ["github.com/acme/app/internal/arena/**"]
+mode = "disabled"
+doc = "Audited low-level arena boundary."
+`)); err != nil {
+		t.Fatalf("LoadTOMLBytes policies failed: %v", err)
+	}
+
+	// YAML override relaxing forbid_raw_pointers on one legacy subpackage.
+	if err := reg.LoadYAMLBytes([]byte(`
+version: "1"
+policies:
+  - paths: ["github.com/acme/app/legacy/*"]
+    mode: strict
+    forbid_raw_pointers: false
+    forbid_unannotated_imports: false
+`)); err != nil {
+		t.Fatalf("LoadYAMLBytes policies failed: %v", err)
+	}
+
+	// Core package: strict defaults + forbid_reflect = true.
+	corePol := reg.ResolvePolicy("github.com/acme/app/core/payments", false)
+	if corePol.Mode != PolicyStrict || !corePol.StrictDrops || !corePol.ForbidUnsafe || !corePol.ForbidReflect || !corePol.ForbidRawPointers || !corePol.ForbidUnannotatedImports {
+		t.Fatalf("unexpected core policy: %+v", corePol)
+	}
+
+	// Audited arena package: disabled.
+	arenaPol := reg.ResolvePolicy("github.com/acme/app/internal/arena", true)
+	if arenaPol.Mode != PolicyDisabled || arenaPol.ForbidUnsafe || arenaPol.StrictDrops {
+		t.Fatalf("expected disabled policy for arena, got %+v", arenaPol)
+	}
+
+	// Legacy subpackage: YAML override disables raw pointer & unannotated import checks while keeping strict drops & forbid_unsafe.
+	legacyPol := reg.ResolvePolicy("github.com/acme/app/legacy/v1", false)
+	if legacyPol.Mode != PolicyStrict || !legacyPol.StrictDrops || !legacyPol.ForbidUnsafe || legacyPol.ForbidRawPointers || legacyPol.ForbidUnannotatedImports {
+		t.Fatalf("unexpected legacy policy: %+v", legacyPol)
+	}
+
+	// Unmatched external package: falls back to standard with defaultStrictDrops.
+	otherPol := reg.ResolvePolicy("example.com/other/pkg", true)
+	if otherPol.Mode != PolicyStandard || !otherPol.StrictDrops || otherPol.ForbidUnsafe {
+		t.Fatalf("unexpected unmatched policy: %+v", otherPol)
+	}
+
+	// Validation errors.
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\nmode = \"strict\"\n")); err == nil {
+		t.Error("expected error for policy with empty paths")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\npaths = [\"**\"]\nmode = \"bogus\"\n")); err == nil {
+		t.Error("expected error for invalid policy mode")
+	}
+}
+
+
 
 
 func TestExpandedStdlibSpecs(t *testing.T) {

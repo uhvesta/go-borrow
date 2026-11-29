@@ -2,7 +2,10 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "analyzer",
-    srcs = ["analyzer.go"],
+    srcs = [
+        "analyzer.go",
+        "policy.go",
+    ],
     importpath = "github.com/uhvesta/go-borrow/analyzer",
     visibility = ["//visibility:public"],
     deps = [

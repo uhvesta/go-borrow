@@ -222,3 +222,126 @@ func Leak() {
 		t.Fatalf("expected E008 diagnostic for unclosed must_drop resource, got %+v", res.Diagnostics)
 	}
 }
+
+func TestPathPolicyEnforcement(t *testing.T) {
+	reg, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	if err := reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"
+forbid_reflect = true
+
+[[policies]]
+paths = ["github.com/acme/app/internal/arena/**"]
+mode = "disabled"
+`)); err != nil {
+		t.Fatalf("LoadTOMLBytes: %v", err)
+	}
+
+	const bypassSrc = `package billing
+
+import (
+	"math/big"
+	"reflect"
+	"unsafe"
+)
+
+func Bypass(x *int) unsafe.Pointer {
+	v := 1
+	p := &v
+	_ = p
+	_ = big.NewInt(1)
+	_ = reflect.TypeOf(v)
+	return unsafe.Pointer(x)
+}
+`
+
+	// 1. In strict path: E012 (unsafe + reflect), E013 (*int + &v), E014 (math/big) must all fire!
+	fset := token.NewFileSet()
+	strictPkg, err := loader.LoadSource(fset, "github.com/acme/app/core/billing", "billing.go", bypassSrc, "..")
+	if err != nil {
+		t.Fatalf("LoadSource strictPkg: %v", err)
+	}
+	strictRes := analyzer.CheckPackage(strictPkg, reg, borrowck.Options{})
+	codes := make(map[string]int)
+	for _, d := range strictRes.Diagnostics {
+		codes[d.Code]++
+	}
+	if codes[borrowck.ErrForbiddenUnsafe] < 2 {
+		t.Errorf("expected >=2 E012 diagnostics (unsafe + reflect), got %v (%+v)", codes[borrowck.ErrForbiddenUnsafe], strictRes.Diagnostics)
+	}
+	if codes[borrowck.ErrForbiddenRawPointer] < 2 {
+		t.Errorf("expected >=2 E013 diagnostics (*int + &v), got %v (%+v)", codes[borrowck.ErrForbiddenRawPointer], strictRes.Diagnostics)
+	}
+	if codes[borrowck.ErrUnannotatedImport] < 1 {
+		t.Errorf("expected >=1 E014 diagnostic (math/big), got %v (%+v)", codes[borrowck.ErrUnannotatedImport], strictRes.Diagnostics)
+	}
+
+	// 2. In audited disabled path: the exact same code passes with 0 diagnostics!
+	fset2 := token.NewFileSet()
+	arenaPkg, err := loader.LoadSource(fset2, "github.com/acme/app/internal/arena", "arena.go", bypassSrc, "..")
+	if err != nil {
+		t.Fatalf("LoadSource arenaPkg: %v", err)
+	}
+	arenaRes := analyzer.CheckPackage(arenaPkg, reg, borrowck.Options{})
+	if len(arenaRes.Diagnostics) != 0 {
+		t.Fatalf("expected 0 diagnostics in disabled arena path, got %+v", arenaRes.Diagnostics)
+	}
+
+	// 3. In strict path: compliant code using own.*, own.WithMutDo, own.BorrowField, and schema-annotated stdlib (*os.File, &bytes.Buffer) passes cleanly!
+	const compliantSrc = `package billing
+
+import (
+	"bytes"
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type Ledger struct {
+	Balance int
+	Note    string
+}
+
+func SafeTransfer(path string) error {
+	acc := own.New(Ledger{Balance: 100, Note: "init"})
+	own.WithMutDo(acc.BorrowMut(), func(l *Ledger) {
+		l.Balance += 50
+	})
+	balRef := own.BorrowField(acc.Borrow(), func(l *Ledger) *int {
+		return &l.Balance
+	})
+	_ = balRef.Deref()
+
+	var buf bytes.Buffer
+	buf.WriteString("ok")
+	_ = &buf
+
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	_, err = f.Write(buf.Bytes())
+	return err
+}
+`
+	fset3 := token.NewFileSet()
+	okPkg, err := loader.LoadSource(fset3, "github.com/acme/app/core/billing", "safe.go", compliantSrc, "..")
+	if err != nil {
+		t.Fatalf("LoadSource okPkg: %v", err)
+	}
+	okRes := analyzer.CheckPackage(okPkg, reg, borrowck.Options{})
+	if len(okRes.Diagnostics) != 0 {
+		for _, d := range okRes.Diagnostics {
+			t.Log(d.Format(fset3))
+		}
+		t.Fatalf("expected 0 diagnostics for compliant strict-mode code, got %d", len(okRes.Diagnostics))
+	}
+}
+

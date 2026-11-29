@@ -140,16 +140,30 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 }
 
 // CheckPackage lowers a loaded Go package to CFG IR and runs the borrow checker
-// over every function in the package.
+// over every function in the package, enforcing any path-based policy rules
+// registered in reg.
 func CheckPackage(pkg *loader.LoadedPackage, reg *schema.Registry, opts borrowck.Options) PackageResult {
 	if pkg == nil {
 		return PackageResult{}
 	}
-	fns := ir.BuildPackage(pkg.Fset, pkg.Files, pkg.Info, reg)
-	var diags []borrowck.Diagnostic
-	for _, fn := range fns {
-		diags = append(diags, borrowck.CheckFunction(fn, opts)...)
+
+	pol := reg.ResolvePolicy(pkg.ImportPath, opts.StrictDrops)
+	if pol.Mode == schema.PolicyDisabled {
+		return PackageResult{
+			ImportPath: pkg.ImportPath,
+			Fset:       pkg.Fset,
+		}
 	}
+
+	diags := CheckPolicy(pkg, reg, pol)
+
+	effOpts := opts
+	effOpts.StrictDrops = pol.StrictDrops
+	fns := ir.BuildPackage(pkg.Fset, pkg.Files, pkg.Info, reg)
+	for _, fn := range fns {
+		diags = append(diags, borrowck.CheckFunction(fn, effOpts)...)
+	}
+
 	return PackageResult{
 		ImportPath:  pkg.ImportPath,
 		Fset:        pkg.Fset,

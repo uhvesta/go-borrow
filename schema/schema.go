@@ -96,13 +96,15 @@ type PackageSpec struct {
 type File struct {
 	Version  string
 	Includes []string
+	Policies []PolicyRule
 	Packages map[string]PackageSpec
 }
 
-// Registry stores merged ownership specifications across packages.
-// Later loads override earlier ones on a per-symbol basis.
+// Registry stores merged ownership specifications and path policies across
+// packages. Later loads override earlier ones on a per-symbol / per-path basis.
 type Registry struct {
 	packages map[string]*PackageSpec
+	policies []PolicyRule
 }
 
 // NewRegistry returns an empty Registry.
@@ -385,6 +387,12 @@ func decodeFile(raw map[string]any) (*File, error) {
 				}
 				f.Includes = append(f.Includes, s)
 			}
+		case "policies":
+			rules, err := decodePolicies(v)
+			if err != nil {
+				return nil, err
+			}
+			f.Policies = rules
 		case "packages":
 			pkgsMap, ok := v.(map[string]any)
 			if !ok {
@@ -646,6 +654,9 @@ func (r *Registry) merge(f *File) {
 			dst.Methods[name] = cloneFuncSpec(ms)
 		}
 	}
+	for _, pr := range f.Policies {
+		r.policies = append(r.policies, clonePolicyRule(pr))
+	}
 }
 
 func cloneTypeSpec(ts TypeSpec) TypeSpec {
@@ -746,6 +757,9 @@ func Validate(f *File) error {
 	}
 	if f.Version != "1" {
 		return fmt.Errorf("unsupported schema version %q (expected \"1\")", f.Version)
+	}
+	if err := validatePolicies(f.Policies); err != nil {
+		return err
 	}
 	for pkgPath, pkg := range f.Packages {
 		if strings.TrimSpace(pkgPath) == "" {

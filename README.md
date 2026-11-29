@@ -302,7 +302,26 @@ This repository runs `//:self_borrow_test` via `go_borrow_test` as part of `baze
 
 ---
 
-## Diagnostics Reference (`E001`–`E011`)
+## Path-Based Enforcement Policies (`[[policies]]`)
+
+To prevent developers from bypassing `go-borrow` in critical packages (e.g., falling back to `unsafe`, raw `*T` pointers, or unannotated third-party libraries) while still allowing audited low-level packages (like arenas or FFI layers), define `[[policies]]` in TOML or `policies:` in YAML. Later matching rules override earlier ones:
+
+```toml
+version = "1"
+
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"           # enables strict_drops, forbid_unsafe, forbid_raw_pointers, forbid_unannotated_imports
+forbid_reflect = true
+
+[[policies]]
+paths = ["github.com/acme/app/internal/arena/**"]
+mode = "disabled"         # audited escape hatch (protect this config file with CODEOWNERS)
+```
+
+---
+
+## Diagnostics Reference (`E001`–`E014`)
 
 Every diagnostic includes the source position (`file:line:col`), a stable error code, a clear description, and contextual notes pointing to the originating move or active borrow.
 
@@ -319,6 +338,9 @@ Every diagnostic includes the source position (`file:line:col`), a stable error 
 | `E009` | Goroutine borrow escape | A non-`Shared` borrow (`Ref` or `Mut`) or still-used owned value is captured by a `go` statement, risking a data race across goroutines. |
 | `E010` | Shallow-copy alias | `Own.Get()`, `Ref.Deref()`, or `Mut.Deref()` was assigned/returned for a non-copyable inner type containing slices, maps, pointers, channels, funcs, or interfaces. Use `own.With` / `own.WithMut` or direct field projection instead. |
 | `E011` | Raw pointer escape | `Mut.Ptr()` was assigned, returned, or passed out instead of mutating fields in place. Use in-place field writes or `own.WithMut` / `own.WithMutDo`. |
+| `E012` | Forbidden `unsafe` / `reflect` | Importing `"unsafe"` (or `"reflect"` when `forbid_reflect = true`) is disallowed by the package's path policy. |
+| `E013` | Forbidden raw pointer | Declaring a raw `*T` type or taking `&x` is disallowed by `forbid_raw_pointers` in strict paths unless `T` is schema-annotated or inside `own.With` / `own.WithMut` / `own.BorrowField`. |
+| `E014` | Unannotated import | Importing an external package without a registered `.borrow.toml` / `.borrow.yaml` schema is disallowed by `forbid_unannotated_imports` in strict paths. |
 
 ---
 
