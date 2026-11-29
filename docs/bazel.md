@@ -1,13 +1,212 @@
 # Bazel
 
-go-borrow ships a Bazel test rule, `go_borrow_test`, defined in
-[`bzl/go_borrow.bzl`](https://github.com/uhvesta/go-borrow/blob/main/bzl/go_borrow.bzl).
-A `go_borrow_test` target builds the [CLI](cli.md) from source, copies your Go
-sources into a scratch workspace in the test sandbox, and runs the checker there
-with the Bazel-managed Go SDK. Borrow-check failures become test failures, so
-`bazel test //...` enforces them like any other test.
+go-borrow integrates with Bazel (`rules_go` + Bzlmod) in two ways:
 
-## Quick example
+1. **`go_borrow_aspect` (recommended)** — defined in
+   [`bzl/aspect.bzl`](https://github.com/uhvesta/go-borrow/blob/main/bzl/aspect.bzl).
+   Enable borrow checking across every `go_library` and `go_binary` in your
+   workspace with **one `.bazelrc` line** and zero per-package test targets.
+   It reuses `rules_go`'s already-compiled `.x` export files and stdlib `.a`
+   archives hermetically in manifest mode — no `go list`, no vendoring, and no
+   cold `GOCACHE` rebuilds.
+2. **`go_borrow_test`** — defined in
+   [`bzl/go_borrow.bzl`](https://github.com/uhvesta/go-borrow/blob/main/bzl/go_borrow.bzl).
+   A standalone test rule that copies a workspace into `$TEST_TMPDIR` and runs
+   the CLI with `go list` (useful for `-check-schema` or workspaces that do not
+   use `rules_go` library targets everywhere).
+
+## Aspect mode (recommended)
+
+### 1. Add `go_borrow` to `MODULE.bazel`
+
+`go_borrow` is a Bzlmod module (version `0.1.0`, not yet on the Bazel Central
+Registry). Pin it with `git_override` or `local_path_override`:
+
+=== "git_override"
+
+    ```starlark title="MODULE.bazel"
+    bazel_dep(name = "go_borrow", version = "0.1.0")
+    git_override(
+        module_name = "go_borrow",
+        remote = "https://github.com/uhvesta/go-borrow.git",
+        commit = "<commit sha>",  # pin a specific commit
+    )
+    ```
+
+=== "local_path_override"
+
+    ```starlark title="MODULE.bazel"
+    bazel_dep(name = "go_borrow", version = "0.1.0")
+    local_path_override(
+        module_name = "go_borrow",
+        path = "../go-borrow",  # a local checkout
+    )
+    ```
+
+`go_borrow` brings in `rules_go` (`0.65.0`) and `gazelle` (`0.54.0`) and
+registers a Go `1.27.4` SDK. If your root module already uses `rules_go`,
+Bazel picks the higher version and your own `go_sdk` registration takes
+precedence (minimum Go 1.27.4).
+
+### 2. Enable the aspect in `.bazelrc`
+
+Add one line to `.bazelrc`:
+
+```text title=".bazelrc"
+build --aspects=@go_borrow//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow
+```
+
+Then build normally:
+
+```console
+$ bazel build //...
+```
+
+Every main-repo `go_library` and `go_binary` target is borrow-checked in
+parallel as part of the build. Any error diagnostic fails the build with
+Rust-style inline source snippets:
+
+```console
+ERROR: //examples/aspect_fail:aspect_fail: Borrow-checking //examples/aspect_fail:aspect_fail failed: (Exit 1)
+error[E001]: use of moved value "x"
+  --> examples/aspect_fail/fail.go:16:14
+   |
+15 |     y := own.Move(x)
+   |          ----------- value moved here
+16 |     fmt.Println(x.Get(), y.Get())
+   |                 ^^^^^^^ use of moved value "x"
+   |
+```
+
+Because each package is checked in its own incremental Bazel action using
+`rules_go`'s pre-compiled `.x` export archives, unchanged packages are cached
+by Bazel and never re-run.
+
+### Build flags
+
+Configure `go_borrow_aspect` in `.bazelrc` or on the command line using its
+built-in build settings (no `bazel_skylib` dependency required):
+
+| Flag | Default | Description |
+| :--- | :--- | :--- |
+| `--@go_borrow//bzl:strict_drops` | `false` | Report `E008` errors when `must_drop` resources exit scope without being dropped. |
+| `--@go_borrow//bzl:consumer_schemas` | `@go_borrow//bzl:empty_schemas` | Label of a `filegroup` (or schema file) containing consumer workspace schemas and `[[policies]]` rules. |
+| `--@go_borrow//bzl:schema_hub` | `@go_borrow_schemas//:all` | Schema hub target produced by the `go_borrow_schemas` module extension. |
+
+Example `.bazelrc` with strict drop checking and workspace schemas:
+
+```text title=".bazelrc"
+build --aspects=@go_borrow//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow
+build --@go_borrow//bzl:strict_drops=true
+build --@go_borrow//bzl:consumer_schemas=//.borrow:schemas
+```
+
+Where `.borrow/BUILD.bazel` exports your consumer schemas and policies:
+
+```starlark title=".borrow/BUILD.bazel"
+filegroup(
+    name = "schemas",
+    srcs = glob(["**/*.borrow.toml", "**/*.borrow.yaml", "**/*.borrow.yml"], allow_empty = True),
+    visibility = ["//visibility:public"],
+)
+```
+
+### Wiring third-party and author-shipped schemas
+
+In aspect mode, schema resolution stays 100% hermetic without walking the
+sandbox or invoking `go list`:
+
+- **Tier 1 (stdlib):** Embedded inside the `go-borrow` binary — zero network
+  fetches required.
+- **Tier 2 (inline `//borrow:` directives):** Extracted automatically from
+  target sources and any transitive dependency `.go` files containing
+  `borrow:`.
+- **Tier 3a (author-shipped schemas in `go_deps` modules):** `gazelle`'s
+  `go_deps` already downloads third-party Go modules (including any
+  `*.borrow.{toml,yaml,yml}` files shipped by library authors), though Gazelle
+  does not expose those schema files as Bazel targets. Wire them into the
+  `@go_borrow_schemas` hub using the `go_borrow_schemas.go_module` tag in
+  `MODULE.bazel`:
+
+    ```starlark title="MODULE.bazel"
+    go_borrow_schemas = use_extension("@go_borrow//bzl:extensions.bzl", "go_borrow_schemas")
+
+    # Symlink author-shipped schemas already downloaded by go_deps (no extra fetch):
+    go_borrow_schemas.go_module(
+        anchor = "@com_github_foo_bar//:BUILD.bazel",
+        importpath = "github.com/foo/bar",
+    )
+
+    use_repo(go_borrow_schemas, "go_borrow_schemas")
+    ```
+
+    The hub repository rule walks `rctx.path(anchor).dirname` and symlinks any
+    `borrow.{toml,yaml,yml}` or `*.borrow.{toml,yaml,yml}` files while
+    preserving relative paths. They load in Tier 3 (producer-locked, scoped to
+    `importpath`, with `[[policies]]` ignored).
+
+- **Tier 3b (package-local schemas in your own repo):** Add a package's
+  `*.borrow.{toml,yaml,yml}` file to its `go_library`'s `data` attribute:
+
+    ```starlark title="pkg/pool/BUILD.bazel"
+    go_library(
+        name = "pool",
+        srcs = ["pool.go"],
+        data = ["pool.borrow.toml"],
+        importpath = "example.com/app/pkg/pool",
+    )
+    ```
+
+    The aspect discovers package-local `data` schemas on the target and
+    propagates them across `deps` and `embed` automatically.
+
+- **Community schema bundles (`archive` tag):** Fetch third-party community
+  schema archives into `@go_borrow_schemas` using `go_borrow_schemas.archive`:
+
+    ```starlark title="MODULE.bazel"
+    go_borrow_schemas.archive(
+        name = "community_schemas",
+        urls = ["https://example.com/go-borrow-schemas-v1.tar.gz"],
+        sha256 = "<sha256>",
+        strip_prefix = "go-borrow-schemas-1.0.0",
+    )
+    ```
+
+    Archive bundles load after producer locking as extra consumer schemas
+    (cannot override Tiers 1–3, `[[policies]]` ignored, and can be refined by
+    your `--@go_borrow//bzl:consumer_schemas` files).
+
+### Running the aspect as a `bazel test` target
+
+If you prefer invoking the aspect from `bazel test` instead of globally via
+`.bazelrc`, use the thin `go_borrow_aspect_test` wrapper from
+`@go_borrow//bzl:aspect.bzl`:
+
+```starlark title="BUILD.bazel"
+load("@go_borrow//bzl:aspect.bzl", "go_borrow_aspect_test")
+
+go_borrow_aspect_test(
+    name = "borrow_check_test",
+    targets = [
+        "//cmd/server",
+        "//pkg/service",
+    ],
+)
+```
+
+Building or testing `//:borrow_check_test` runs `go_borrow_aspect` over every
+listed target and its transitive main-repo `deps` and `embed` libraries.
+
+---
+
+## Standalone `go_borrow_test` rule
+
+For workspaces that want to run `go-borrow` via `go list` (for example to run
+`-check-schema` or check packages without `rules_go` targets),
+[`bzl/go_borrow.bzl`](https://github.com/uhvesta/go-borrow/blob/main/bzl/go_borrow.bzl)
+provides `go_borrow_test`.
+
+### Quick example
 
 ```starlark title="BUILD.bazel"
 load("@go_borrow//bzl:go_borrow.bzl", "go_borrow_test")
@@ -37,41 +236,7 @@ $ bazel test //:borrow_test
 Inside the go-borrow repository itself, load the rule by its local label,
 `//bzl:go_borrow.bzl`.
 
-## Using go-borrow from another repository
-
-The repository is a Bzlmod module named `go_borrow` (version `0.1.0`). It is
-not published to the Bazel Central Registry. Add it with `bazel_dep` and pin the
-source with an override:
-
-=== "git_override"
-
-    ```starlark title="MODULE.bazel"
-    bazel_dep(name = "go_borrow", version = "0.1.0")
-    git_override(
-        module_name = "go_borrow",
-        remote = "https://github.com/uhvesta/go-borrow.git",
-        commit = "<commit sha>",  # pin a specific commit
-    )
-    ```
-
-=== "local_path_override"
-
-    ```starlark title="MODULE.bazel"
-    bazel_dep(name = "go_borrow", version = "0.1.0")
-    local_path_override(
-        module_name = "go_borrow",
-        path = "../go-borrow",  # a local checkout
-    )
-    ```
-
-`go_borrow` brings in `rules_go` (`0.65.0`) and `gazelle` (`0.54.0`) and
-registers a Go `1.27.4` SDK. A consumer that only runs `go_borrow_test` needs no
-Go rules of its own. If your root module already uses `rules_go`, Bazel's
-version resolution picks the higher `rules_go` version. Your own `go_sdk`
-registration takes precedence. Make sure the Go SDK you select is at least
-1.27.4.
-
-### Requirements for the consumer workspace
+### Requirements for `go_borrow_test`
 
 The test copies every file in `srcs` to the same relative path under a scratch
 workspace root (`$TEST_TMPDIR/workspace`) and runs `go-borrow -dir <that root>`.
@@ -84,41 +249,15 @@ This has several consequences:
   into `$TEST_TMPDIR`, so the module cache starts empty on every run. Either
   allow network access so `go list` can download modules, or run
   `go mod vendor` and add `vendor/` (including `vendor/modules.txt`) to `srcs`.
-  go-borrow itself vendors `gorilla/mux`. On remote execution or with a
-  network-blocking sandbox, vendoring is the reliable option.
+  To avoid vendoring and cold `GOCACHE` rebuilds altogether, use
+  [`go_borrow_aspect`](#aspect-mode-recommended) instead.
 - **Files from external repositories are skipped.** Entries in `srcs` whose
-  runfiles path starts with `../` (files in other Bazel repositories) are not
-  copied. Only files in your main repository are materialized.
-- **Exclude Bazel's convenience symlinks** (`bazel-*`) from root-level globs, as
-  in the example above. Otherwise, a `**/*.go` glob can match files under
-  `bazel-bin` and break the copy step.
-- **Globs don't cross package boundaries.** If your Go packages have their own
-  `BUILD.bazel` files, a root `glob` can't see their sources. Export a
-  `filegroup` from each package and aggregate them, as go-borrow does in its
-  [root `BUILD.bazel`](#this-repositorys-self-check):
+  runfiles path starts with `../` are not copied.
+- **Exclude Bazel's convenience symlinks** (`bazel-*`) from root-level globs.
+- **Globs don't cross package boundaries.** Export a `:srcs` `filegroup` from
+  each package and aggregate them in the root `BUILD.bazel`.
 
-    ```starlark title="pkg/api/BUILD.bazel"
-    filegroup(
-        name = "srcs",
-        srcs = glob(["*.go", "*.toml", "*.yaml"], allow_empty = True),
-        visibility = ["//visibility:public"],
-    )
-    ```
-
-    ```starlark title="BUILD.bazel"
-    filegroup(
-        name = "workspace_srcs",
-        srcs = [
-            "go.mod",
-            "go.sum",
-            "//pkg/api:srcs",
-            "//pkg/store:srcs",
-            "//.borrow:srcs",
-        ],
-    )
-    ```
-
-## `go_borrow_test` reference
+### `go_borrow_test` reference
 
 ```starlark
 go_borrow_test(
@@ -135,156 +274,32 @@ go_borrow_test(
 | Attribute | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `name` | name | *required* | Target name. |
-| `packages` | list of strings | `["./..."]` | Go package patterns to check, relative to the materialized workspace root. Passed to the CLI as positional arguments. |
-| `srcs` | list of labels | `[]` | Files to copy into the test workspace at their repository-relative paths: `go.mod`, `go.sum`, `*.go`, `vendor/`, and any `*.borrow.{toml,yaml,yml}` or `.borrow/` schemas to [auto-discover](cli.md#schema-discovery). Any file type is accepted. |
-| `schemas` | list of labels | `[]` | Schema files passed as explicit `-schema` flags, one per file. They are read from runfiles, not copied. Labels in other repositories work here. |
+| `packages` | list of strings | `["./..."]` | Go package patterns to check, relative to the materialized workspace root. |
+| `srcs` | list of labels | `[]` | Files to copy into the test workspace at their repository-relative paths. |
+| `schemas` | list of labels | `[]` | Schema files passed as explicit `-schema` flags, one per file. |
 | `strict_drops` | bool | `False` | Pass `-strict-drops` to enable `E008` leak checking. |
-| `extra_args` | list of strings | `[]` | Extra CLI flags, inserted after the generated flags and before the package patterns, for example `["-check-schema"]` or `["-no-auto-schema"]`. |
-| `**kwargs` | | | Standard test attributes: `size`, `timeout`, `tags`, `flaky`, `shard_count`, `env`, `visibility`, and others. |
-
-The rule always runs the go-borrow binary built from `@go_borrow//cmd/go-borrow`
-and the Go tool from `@rules_go//go`. You cannot override either.
-
-### What the test runs
-
-The rule writes a `<name>_runner.sh` script. For this target:
-
-```starlark
-go_borrow_test(
-    name = "borrow_test",
-    packages = ["./service/...", "./handlers/..."],
-    srcs = [":workspace_srcs"],
-    schemas = ["//ci:borrow_overrides"],
-    strict_drops = True,
-    extra_args = ["-no-auto-schema"],
-)
-```
-
-the script runs, in effect:
-
-```bash
-export GOCACHE="$TEST_TMPDIR/gocache"
-export GOPATH="$TEST_TMPDIR/gopath"
-export GO_BORROW_GO_BIN="<runfiles>/<@rules_go//go>"
-
-# copy each file in srcs to $TEST_TMPDIR/workspace/<path>, dereferencing symlinks
-
-exec go-borrow \
-  -dir "$TEST_TMPDIR/workspace" \
-  -strict-drops \
-  -schema "<runfiles>/ci/overrides.borrow.toml" \
-  -no-auto-schema \
-  ./service/... ./handlers/...
-```
-
-Arguments always appear in this order: `-dir`, `-strict-drops`, each
-`-schema`, `extra_args`, then `packages`. The test passes if go-borrow exits `0`.
-It fails on `1` (error diagnostics) or `2` (configuration or load errors). The
-checker's stderr, including every diagnostic, goes to the test log:
-
-```console
-$ bazel test //:borrow_test
-FAIL: //:borrow_test (Exit 1) (see .../testlogs/borrow_test/test.log)
-
-$ cat bazel-testlogs/borrow_test/test.log
-Executing tests from //:borrow_test
------------------------------------------------------------------------------
-/.../sandbox/.../workspace/store/store.go:7:2: error[E008]: owned resource "f" must be closed, dropped, moved, or returned on every exit path
-```
-
-Positions point into the sandbox copy. The path after `workspace/` is your
-repository-relative path. The repository's `.bazelrc` sets
-`test --test_output=errors`, which prints failing logs inline.
-
-!!! note "Cold caches"
-    Each run starts with an empty `GOCACHE`, so `go list -export` recompiles
-    the standard library and dependencies. A medium-sized module takes tens of
-    seconds. Bazel caches a passing result until an input changes.
-
-### Recipes
-
-=== "Leak checking"
-
-    ```starlark
-    go_borrow_test(
-        name = "borrow_test",
-        srcs = [":workspace_srcs"],
-        strict_drops = True,
-    )
-    ```
-
-=== "Schema validation"
-
-    ```starlark
-    go_borrow_test(
-        name = "check_schema_test",
-        srcs = [":workspace_srcs"],
-        extra_args = ["-check-schema"],
-    )
-    ```
-
-=== "One subtree, extra schemas"
-
-    ```starlark
-    go_borrow_test(
-        name = "payments_borrow_test",
-        packages = ["./payments/..."],
-        srcs = [":workspace_srcs"],
-        schemas = ["//third_party/borrow:schemas"],
-        strict_drops = True,
-        size = "large",
-    )
-    ```
-
-=== "Producer contracts only"
-
-    ```starlark
-    go_borrow_test(
-        name = "producer_only_borrow_test",
-        srcs = [":workspace_srcs"],
-        extra_args = ["-no-auto-schema"],
-    )
-    ```
+| `extra_args` | list of strings | `[]` | Extra CLI flags, e.g. `["-check-schema"]` or `["-no-auto-schema"]`. |
+| `**kwargs` | | | Standard test attributes: `size`, `timeout`, `tags`, `flaky`, `env`, etc. |
 
 ## This repository's self-check
 
-go-borrow checks its own code with `go_borrow_test`. The root
-[`BUILD.bazel`](https://github.com/uhvesta/go-borrow/blob/main/BUILD.bazel)
-defines `//:workspace_srcs`, a `filegroup` that aggregates `go.mod`, `go.sum`,
-and a `:srcs` filegroup from every Go package, `examples/webapi/.borrow`, and
-`vendor`. The test targets use it as `srcs`:
+go-borrow verifies itself with both the aspect and `go_borrow_test`:
+
+```bash
+# Run the hermetic aspect across every Go package in this repo:
+bazel build --aspects=//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow //...
+
+# Verify the aspect rejects a deliberately buggy manual target:
+bazel build --aspects=//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow //examples/aspect_fail
+
+# Run the full test suite (unit tests, aspect_self_borrow_test, self_borrow_test, check_schema_test):
+bazel test //...
+```
 
 | Target | What it runs |
 | :--- | :--- |
-| `//:self_borrow_test` | `go-borrow -strict-drops` with `examples/webapi/.borrow/` schemas over `./own/...`, `./schema/...`, `./ir/...`, `./borrowck/...`, `./loader/...`, `./analyzer/...`, `./cmd/...`, `./examples/...`. |
-| `//:check_schema_test` | The same packages and schemas with `-check-schema`, so any stale or unresolved schema entry (`E016`) fails the build. |
+| `//:aspect_self_borrow_test` | `go_borrow_aspect_test` checking every Go library and binary target in the repo hermetically via `go_borrow_aspect`. |
+| `//:self_borrow_test` | `go_borrow_test` (`-strict-drops`) with `examples/webapi/.borrow/` schemas via `go list`. |
+| `//:check_schema_test` | The same packages and schemas with `-check-schema` (`E016`). |
 | `//examples/webapi:webapi_borrow_test` | `go-borrow -strict-drops ./examples/webapi/...` under the example's strict policy. |
-| `//:checker_test` | A regular `go_test` (`checker_test.go`) that drives the loader, IR builder, and checker against fixtures. |
-
-```console
-$ bazel test //:self_borrow_test //:check_schema_test //examples/webapi:webapi_borrow_test
-//:check_schema_test                                            PASSED in 23.4s
-//:self_borrow_test                                             PASSED in 23.9s
-//examples/webapi:webapi_borrow_test                            PASSED in 21.1s
-
-Executed 3 out of 3 tests: 3 tests pass.
-```
-
-All of them run as part of `bazel test //...`. Other useful targets:
-
-```bash
-bazel build //cmd/go-borrow           # CLI at bazel-bin/cmd/go-borrow/go-borrow_/go-borrow
-bazel run //examples/demo             # runnable demo
-bazel run //examples/webapi:server    # web API example on :8080
-```
-
-!!! tip "Adding a package to this repository"
-    Give the new package a `srcs` filegroup and add it to `//:workspace_srcs`.
-    Otherwise, the self-check test can't see its files.
-
-## Bazel without the rule
-
-`go_borrow_test` is a thin wrapper. To run the checker another way, such as from
-a `sh_test` or a CI step after `bazel build`, build `//cmd/go-borrow` (or
-`@go_borrow//cmd/go-borrow`) and set `GO_BORROW_GO_BIN` to a Go binary. See
-the [CLI environment variables](cli.md#environment).
+| `//:checker_test` | A `go_test` (`checker_test.go`) driving the loader, IR builder, and checker against fixtures. |

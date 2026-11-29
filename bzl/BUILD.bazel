@@ -1,4 +1,35 @@
+load("//bzl:providers.bzl", "bool_flag")
+
 exports_files(
-    ["go_borrow.bzl"],
+    [
+        "aspect.bzl",
+        "extensions.bzl",
+        "go_borrow.bzl",
+        "providers.bzl",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "empty_schemas",
+    srcs = [],
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "consumer_schemas",
+    build_setting_default = ":empty_schemas",
+    visibility = ["//visibility:public"],
+)
+
+bool_flag(
+    name = "strict_drops",
+    build_setting_default = False,
+    visibility = ["//visibility:public"],
+)
+
+label_flag(
+    name = "schema_hub",
+    build_setting_default = "@go_borrow_schemas//:all",
     visibility = ["//visibility:public"],
 )

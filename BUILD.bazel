@@ -1,4 +1,5 @@
 load("@rules_go//go:def.bzl", "go_test")
+load("//bzl:aspect.bzl", "go_borrow_aspect_test")
 load("//bzl:go_borrow.bzl", "go_borrow_test")
 
 filegroup(
@@ -76,4 +77,21 @@ go_borrow_test(
     ],
     schemas = ["//examples/webapi/.borrow:srcs"],
     srcs = [":workspace_srcs"],
+)
+
+go_borrow_aspect_test(
+    name = "aspect_self_borrow_test",
+    targets = [
+        "//analyzer",
+        "//borrowck",
+        "//cmd/go-borrow",
+        "//examples/demo",
+        "//examples/kvstore",
+        "//examples/thirdparty/pool",
+        "//examples/webapi:server",
+        "//ir",
+        "//loader",
+        "//own",
+        "//schema",
+    ],
 )

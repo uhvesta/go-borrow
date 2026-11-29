@@ -2,14 +2,20 @@ load("@rules_go//go:def.bzl", "go_library", "go_test")
 
 go_library(
     name = "loader",
-    srcs = ["loader.go"],
+    srcs = [
+        "loader.go",
+        "manifest.go",
+    ],
     importpath = "github.com/uhvesta/go-borrow/loader",
     visibility = ["//visibility:public"],
 )
 
 go_test(
     name = "loader_test",
-    srcs = ["loader_test.go"],
+    srcs = [
+        "loader_test.go",
+        "manifest_test.go",
+    ],
     data = [
         "//:workspace_srcs",
         "@rules_go//go",

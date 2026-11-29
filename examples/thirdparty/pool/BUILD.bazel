@@ -5,6 +5,7 @@ exports_files(["pool.borrow.toml"])
 go_library(
     name = "pool",
     srcs = ["pool.go"],
+    data = ["pool.borrow.toml"],
     importpath = "github.com/uhvesta/go-borrow/examples/thirdparty/pool",
     visibility = ["//visibility:public"],
 )

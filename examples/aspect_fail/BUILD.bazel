@@ -1,0 +1,13 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+# Deliberately failing target (tagged manual so `bazel build //...` stays green).
+# Verify failure with:
+#   bazel build --aspects=//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow //examples/aspect_fail
+go_library(
+    name = "aspect_fail",
+    srcs = ["fail.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/aspect_fail",
+    tags = ["manual"],
+    visibility = ["//visibility:public"],
+    deps = ["//own"],
+)

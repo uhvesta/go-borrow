@@ -2191,3 +2191,146 @@ func BadRawPtrBypasses(x helper.IntPtr) int {
 	})
 }
 
+func TestCheckLoadedAuthorSchemaSetsAndExtraSchemas(t *testing.T) {
+	tmp := t.TempDir()
+
+	// Create a loaded package using an external-looking import path via LoadSource.
+	lp, err := loader.LoadSource(nil, "example.org/app", filepath.Join(tmp, "app.go"), `package app
+
+import "os"
+
+func LeakFile() {
+	f, err := os.Open("x")
+	if err != nil {
+		return
+	}
+	_ = f
+}
+`, "..")
+	if err != nil {
+		t.Fatalf("LoadSource failed: %v", err)
+	}
+
+	// 1. AuthorSchemaSets: valid module-scoped author schema with an ignored [[policies]] block.
+	authorFile := filepath.Join(tmp, "author.borrow.toml")
+	if err := os.WriteFile(authorFile, []byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "disabled"
+
+[packages."github.com/example/foo".types.Client]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. ExtraSchemaPaths: community bundle with an ignored [[policies]] block and an unannotated package.
+	extraFile := filepath.Join(tmp, "community.borrow.toml")
+	if err := os.WriteFile(extraFile, []byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "disabled"
+
+[packages."github.com/example/bar".types.Conn]
+mode = "shared"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Consumer schema overriding ExtraSchemaPaths (allowed!) and keeping strict_drops active.
+	consumerFile := filepath.Join(tmp, "consumer.borrow.toml")
+	if err := os.WriteFile(consumerFile, []byte(`version = "1"
+
+[packages."github.com/example/bar".types.Conn]
+mode = "owned"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	results, err := analyzer.CheckLoaded([]*loader.LoadedPackage{lp}, analyzer.Config{
+		StrictDrops: true,
+		AuthorSchemaSets: []analyzer.AuthorSchemaSet{
+			{Module: "github.com/example/foo", Files: []string{authorFile}},
+		},
+		ExtraSchemaPaths: []string{extraFile},
+		SchemaPaths:      []string{consumerFile},
+	})
+	if err != nil {
+		t.Fatalf("CheckLoaded failed: %v", err)
+	}
+	// Both authorFile and extraFile had mode="disabled" policies, which MUST be ignored;
+	// therefore LeakFile MUST still report E008!
+	foundE008 := false
+	for _, r := range results {
+		for _, d := range r.Diagnostics {
+			if d.Code == borrowck.ErrMustDropLeak {
+				foundE008 = true
+			}
+		}
+	}
+	if !foundE008 {
+		t.Fatalf("expected E008 (author/extra [[policies]] must be ignored), got %+v", results)
+	}
+
+	// 4. Consumer schema attempting to override a symbol locked by AuthorSchemaSets must fail.
+	badOverride := filepath.Join(tmp, "bad_override.borrow.toml")
+	if err := os.WriteFile(badOverride, []byte(`version = "1"
+
+[packages."github.com/example/foo".types.Client]
+mode = "copy"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = analyzer.CheckLoaded([]*loader.LoadedPackage{lp}, analyzer.Config{
+		AuthorSchemaSets: []analyzer.AuthorSchemaSet{
+			{Module: "github.com/example/foo", Files: []string{authorFile}},
+		},
+		SchemaPaths: []string{badOverride},
+	})
+	if err == nil || !strings.Contains(err.Error(), "cannot override producer-defined") {
+		t.Fatalf("expected locked-override error against AuthorSchemaSets, got: %v", err)
+	}
+
+	// 5. Out-of-module annotation inside AuthorSchemaSets must fail.
+	outOfMod := filepath.Join(tmp, "out_of_mod.borrow.toml")
+	if err := os.WriteFile(outOfMod, []byte(`version = "1"
+
+[packages."github.com/other/pkg".types.Thing]
+mode = "owned"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = analyzer.CheckLoaded([]*loader.LoadedPackage{lp}, analyzer.Config{
+		AuthorSchemaSets: []analyzer.AuthorSchemaSet{
+			{Module: "github.com/example/foo", Files: []string{outOfMod}},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected out-of-module scope error for AuthorSchemaSets")
+	}
+
+	// 6. Nested module boundary across OtherModules must be enforced.
+	nestedFile := filepath.Join(tmp, "nested.borrow.toml")
+	if err := os.WriteFile(nestedFile, []byte(`version = "1"
+
+[packages."github.com/example/foo/v2/sub".types.V2Thing]
+mode = "owned"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = analyzer.CheckLoaded([]*loader.LoadedPackage{lp}, analyzer.Config{
+		AuthorSchemaSets: []analyzer.AuthorSchemaSet{
+			{Module: "github.com/example/foo", Files: []string{nestedFile}},
+			{Module: "github.com/example/foo/v2", Files: []string{}},
+		},
+	})
+	if err == nil {
+		t.Fatalf("expected nested-module scope error when OtherModules contains github.com/example/foo/v2")
+	}
+}
+
+

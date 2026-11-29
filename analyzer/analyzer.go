@@ -18,8 +18,22 @@ import (
 
 const schemaPackagePath = "github.com/uhvesta/go-borrow/schema"
 
-// Config controls how CheckPackages and BuildRegistry discover schemas and
-// evaluate borrow-checking diagnostics.
+// AuthorSchemaSet groups author-shipped Tier-3 schema files belonging to a
+// single Go module (e.g. discovered via Bazel's go_borrow_schemas.go_module).
+type AuthorSchemaSet struct {
+	Module string
+	Files  []string
+}
+
+// PackageSchemaSet groups package-local Tier-3 schema files belonging to a
+// single Go package import path (e.g. attached via a Bazel target's data attr).
+type PackageSchemaSet struct {
+	ImportPath string
+	Files      []string
+}
+
+// Config controls how CheckPackages, CheckLoaded, and BuildRegistry discover
+// schemas and evaluate borrow-checking diagnostics.
 type Config struct {
 	// StrictDrops reports E008 errors when must_drop resources exit scope
 	// without being dropped.
@@ -28,6 +42,19 @@ type Config struct {
 	// SchemaPaths lists explicit .borrow.toml/.borrow.yaml/.borrow.yml files
 	// or directories (loaded recursively) applied with highest precedence.
 	SchemaPaths []string
+
+	// ExtraSchemaPaths lists additional community/third-party schema files or
+	// directories loaded after producer locking with [[policies]] ignored and
+	// before SchemaPaths.
+	ExtraSchemaPaths []string
+
+	// AuthorSchemaSets lists module-scoped author-shipped Tier-3 schema files
+	// loaded before producer locking with [[policies]] ignored.
+	AuthorSchemaSets []AuthorSchemaSet
+
+	// PackageSchemaSets lists package-scoped author-shipped Tier-3 schema files
+	// loaded before producer locking with [[policies]] ignored.
+	PackageSchemaSets []PackageSchemaSet
 
 	// NoAutoSchema disables automatic discovery of consumer workspace schemas
 	// (Tier 4: workDir and workDir/.borrow/). Producer contracts (Tiers 1–3:
@@ -397,6 +424,66 @@ func buildBaseRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config)
 		}
 	}
 
+	// Tier 3c: Explicit module-scoped author schema sets (e.g. from Bazel
+	// go_borrow_schemas.go_module). Loaded before locking with [[policies]]
+	// ignored and scoped to each set's real Go module path.
+	if len(cfg.AuthorSchemaSets) > 0 {
+		authorModSet := make(map[string]struct{}, len(cfg.AuthorSchemaSets))
+		for _, set := range cfg.AuthorSchemaSets {
+			if set.Module != "" {
+				authorModSet[set.Module] = struct{}{}
+			}
+		}
+		authorModules := make([]string, 0, len(authorModSet))
+		for m := range authorModSet {
+			authorModules = append(authorModules, m)
+		}
+		sort.Strings(authorModules)
+
+		for _, set := range cfg.AuthorSchemaSets {
+			if len(set.Files) == 0 {
+				continue
+			}
+			opts := schema.LoadOptions{
+				AllowedModule:  set.Module,
+				OtherModules:   authorModules,
+				IgnorePolicies: true,
+			}
+			files := append([]string(nil), set.Files...)
+			sort.Strings(files)
+			for _, f := range files {
+				if set.Module == schemaPackagePath && filepath.Base(f) == "stdlib.borrow.toml" {
+					continue
+				}
+				if err := reg.LoadFileWithOptions(f, opts); err != nil {
+					return nil, "", "", fmt.Errorf("analyzer: load author schema %q for module %q: %w", f, set.Module, err)
+				}
+			}
+		}
+	}
+
+	// Tier 3d: Explicit package-scoped author schema sets (e.g. from a Bazel
+	// target's data attribute). Loaded before locking with [[policies]] ignored.
+	for _, ps := range cfg.PackageSchemaSets {
+		if len(ps.Files) == 0 {
+			continue
+		}
+		opts := schema.LoadOptions{
+			AllowedPackage: ps.ImportPath,
+			IgnorePolicies: true,
+		}
+		files := append([]string(nil), ps.Files...)
+		sort.Strings(files)
+		for _, f := range files {
+			if ps.ImportPath == schemaPackagePath && filepath.Base(f) == "stdlib.borrow.toml" {
+				continue
+			}
+			if err := reg.LoadFileWithOptions(f, opts); err != nil {
+				return nil, "", "", fmt.Errorf("analyzer: load package schema %q for %q: %w", f, ps.ImportPath, err)
+			}
+		}
+	}
+
 	// Lock all producer-defined symbols (Tiers 1–3: built-in stdlib, inline
 	// //borrow: directives, and author-shipped package schemas) so consumer
 	// workspace schemas and explicit -schema overlays cannot weaken or override
@@ -404,6 +491,15 @@ func buildBaseRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config)
 	// unannotated symbols/packages, layer their own consumer schemas, and
 	// configure [[policies]].
 	reg.LockExisting()
+	if len(cfg.ExtraSchemaPaths) > 0 {
+		extraOpts := schema.LoadOptions{
+			ForbidOverrideLocked: true,
+			IgnorePolicies:       true,
+		}
+		if err := loadExplicitSchemas(reg, cfg.ExtraSchemaPaths, extraOpts); err != nil {
+			return nil, "", "", err
+		}
+	}
 	consumerOpts := schema.LoadOptions{
 		ForbidOverrideLocked: true,
 	}
@@ -498,6 +594,34 @@ func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResu
 
 	results := make([]PackageResult, 0, len(pkgs))
 	for _, pkg := range pkgs {
+		reg := pkgRegs[pkg]
+		if reg == nil {
+			reg = defaultReg
+		}
+		results = append(results, CheckPackage(pkg, reg, opts))
+	}
+	return results, nil
+}
+
+// CheckLoaded builds the layered schema registry for already-loaded packages
+// (such as packages loaded via loader.LoadManifest without invoking `go list`)
+// with workspace auto-discovery disabled, and borrow-checks each package.
+func CheckLoaded(pkgs []*loader.LoadedPackage, cfg Config) ([]PackageResult, error) {
+	cfg.NoAutoSchema = true
+	pkgRegs, defaultReg, err := buildPackageRegistries("", pkgs, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := borrowck.Options{
+		StrictDrops: cfg.StrictDrops,
+	}
+
+	results := make([]PackageResult, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
 		reg := pkgRegs[pkg]
 		if reg == nil {
 			reg = defaultReg

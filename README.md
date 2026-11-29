@@ -109,6 +109,8 @@ go-borrow -schema ./schemas -json ./...      # add schema files, emit JSON
 | `-no-auto-schema` | Skip discovery of consumer workspace schemas. Producer schemas still load. |
 | `-check-schema` | Check registered schemas against the installed packages (E016). |
 | `-schema-coverage` | Per symbol, report whether an external call has a declared schema or falls back to inferred behavior. |
+| `-manifest <file.json>` | Load a single package hermetically from a JSON manifest (pre-compiled `.x`/`.a` exports, no `go list`). Used by `go_borrow_aspect`. |
+| `-stamp <path>` | Write a stamp file on success (optional override for `stamp_file` in manifest mode). |
 
 Exit codes: `0` for no errors, `1` when the checker reports errors, and `2` for usage, loading, or schema configuration errors. Diagnostics that a policy downgrades to warnings do not change the exit code.
 
@@ -116,18 +118,14 @@ Diagnostic codes run from E001 to E016. See [docs/diagnostics.md](docs/diagnosti
 
 ### Bazel
 
-```starlark
-load("//bzl:go_borrow.bzl", "go_borrow_test")
+Enable hermetic, per-target borrow checking across your entire Bazel workspace with one `.bazelrc` line (no `go list`, no vendoring, and no per-package test targets):
 
-go_borrow_test(
-    name = "borrow_test",
-    packages = ["./pkg/..."],
-    srcs = [":workspace_srcs"],  # go.mod, .go files, and schemas
-    strict_drops = True,
-)
+```text title=".bazelrc"
+build --aspects=@go_borrow//bzl:aspect.bzl%go_borrow_aspect --output_groups=+go_borrow
+build --@go_borrow//bzl:strict_drops=true
 ```
 
-From another Bazel module, load the rule from `@go_borrow//bzl:go_borrow.bzl`. See [docs/bazel.md](docs/bazel.md).
+You can also wire third-party author schemas from `go_deps` or community schema bundles via `@go_borrow//bzl:extensions.bzl%go_borrow_schemas`, or use `go_borrow_aspect_test` / `go_borrow_test`. See [docs/bazel.md](docs/bazel.md).
 
 ## Learn more
 

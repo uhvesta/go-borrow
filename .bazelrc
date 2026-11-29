@@ -1,2 +1,5 @@
 # Show detailed test errors on failure
 test --test_output=errors
+
+# Consumer schemas for go_borrow_aspect runs inside this repository
+build --//bzl:consumer_schemas=//examples/webapi/.borrow:srcs
