@@ -242,7 +242,22 @@ func LoadPackageTypes(dir string, importPaths []string) (map[string]*types.Packa
 	if err != nil {
 		allMeta, err = runGoListDeps(absDir, false, uniq)
 		if err != nil {
-			return nil, err
+			// If any single import path is invalid/unresolvable (e.g. a typo in a
+			// user schema checked by -check-schema), load each valid path
+			// individually so callers can report only the unresolved package(s).
+			if len(uniq) == 1 {
+				return map[string]*types.Package{}, nil
+			}
+			out := make(map[string]*types.Package, len(uniq))
+			for _, p := range uniq {
+				sub, subErr := LoadPackageTypes(absDir, []string{p})
+				if subErr == nil {
+					for k, v := range sub {
+						out[k] = v
+					}
+				}
+			}
+			return out, nil
 		}
 	}
 

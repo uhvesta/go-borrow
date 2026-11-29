@@ -65,10 +65,103 @@ type PackageResult struct {
 // Producer contracts (Tiers 1–3) always load. When cfg.NoAutoSchema is true,
 // only Tier 4 (workspace schema discovery) is skipped.
 func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*schema.Registry, error) {
+	baseReg, workspaceRoot, absWorkDir, err := buildBaseRegistry(workDir, pkgs, cfg)
+	if err != nil {
+		return nil, err
+	}
+	consumerOpts := schema.LoadOptions{
+		ForbidOverrideLocked: true,
+	}
+	if !cfg.NoAutoSchema {
+		for _, nestedParent := range commonNestedBorrowDirs(workspaceRoot, absWorkDir, pkgs) {
+			if err := baseReg.DiscoverDirRecursiveWithOptions(filepath.Join(nestedParent, ".borrow"), consumerOpts); err != nil {
+				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
+			}
+		}
+	}
+	if err := loadExplicitSchemas(baseReg, cfg.SchemaPaths, consumerOpts); err != nil {
+		return nil, err
+	}
+	return baseReg, nil
+}
+
+// buildPackageRegistries constructs per-package registries so nested .borrow/
+// directories under one subtree (e.g. subA/.borrow/) only apply to packages
+// inside that subtree and never leak to sibling packages (e.g. subB/) or via CWD.
+func buildPackageRegistries(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (map[*loader.LoadedPackage]*schema.Registry, *schema.Registry, error) {
+	baseReg, workspaceRoot, _, err := buildBaseRegistry(workDir, pkgs, cfg)
+	if err != nil {
+		return nil, nil, err
+	}
+	consumerOpts := schema.LoadOptions{
+		ForbidOverrideLocked: true,
+	}
+
+	rootFinal := baseReg.Clone()
+	if err := loadExplicitSchemas(rootFinal, cfg.SchemaPaths, consumerOpts); err != nil {
+		return nil, nil, err
+	}
+
+	byPkg := make(map[*loader.LoadedPackage]*schema.Registry, len(pkgs))
+	cache := make(map[string]*schema.Registry)
+
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
+		}
+		if cfg.NoAutoSchema {
+			byPkg[pkg] = rootFinal
+			continue
+		}
+		nested := nestedBorrowDirsForPkg(workspaceRoot, pkg.Dir)
+		if len(nested) == 0 {
+			byPkg[pkg] = rootFinal
+			continue
+		}
+		key := strings.Join(nested, "\x00")
+		if cached, ok := cache[key]; ok {
+			byPkg[pkg] = cached
+			continue
+		}
+		pkgReg := baseReg.Clone()
+		for _, parentDir := range nested {
+			if err := pkgReg.DiscoverDirRecursiveWithOptions(filepath.Join(parentDir, ".borrow"), consumerOpts); err != nil {
+				return nil, nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
+			}
+		}
+		if err := loadExplicitSchemas(pkgReg, cfg.SchemaPaths, consumerOpts); err != nil {
+			return nil, nil, err
+		}
+		cache[key] = pkgReg
+		byPkg[pkg] = pkgReg
+	}
+	return byPkg, rootFinal, nil
+}
+
+func loadExplicitSchemas(reg *schema.Registry, schemaPaths []string, opts schema.LoadOptions) error {
+	for _, sp := range schemaPaths {
+		info, err := os.Stat(sp)
+		if err != nil {
+			return fmt.Errorf("analyzer: stat schema %q: %w", sp, err)
+		}
+		if info.IsDir() {
+			if err := reg.LoadDirRecursiveWithOptions(sp, opts); err != nil {
+				return fmt.Errorf("analyzer: load schema dir %q: %w", sp, err)
+			}
+		} else {
+			if err := reg.LoadFileWithOptions(sp, opts); err != nil {
+				return fmt.Errorf("analyzer: load schema file %q: %w", sp, err)
+			}
+		}
+	}
+	return nil
+}
+
+func buildBaseRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*schema.Registry, string, string, error) {
 	// Tier 1: Built-in standard library ownership schema.
 	reg, err := schema.DefaultRegistry()
 	if err != nil {
-		return nil, fmt.Errorf("analyzer: load stdlib schema: %w", err)
+		return nil, "", "", fmt.Errorf("analyzer: load stdlib schema: %w", err)
 	}
 
 	// Build module ownership maps across target packages and dependencies so
@@ -160,7 +253,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	for _, p := range depPaths {
 		entry := depByPath[p]
 		if err := ir.ExtractDirectives(entry.dep.ImportPath, entry.dep.Files, reg); err != nil {
-			return nil, fmt.Errorf("analyzer: extract directives for dependency %q: %w", entry.dep.ImportPath, err)
+			return nil, "", "", fmt.Errorf("analyzer: extract directives for dependency %q: %w", entry.dep.ImportPath, err)
 		}
 		if dirs, err := ir.ScanDirectives(entry.dep.ImportPath, entry.dep.Files); err == nil {
 			recordDirectiveOrigins(entry.fset, entry.dep.ImportPath, dirs)
@@ -178,7 +271,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 			seenTargetDirectives[pkg.ImportPath] = struct{}{}
 		}
 		if err := ir.ExtractDirectives(pkg.ImportPath, pkg.Files, reg); err != nil {
-			return nil, fmt.Errorf("analyzer: extract directives for %q: %w", pkg.ImportPath, err)
+			return nil, "", "", fmt.Errorf("analyzer: extract directives for %q: %w", pkg.ImportPath, err)
 		}
 		if dirs, err := ir.ScanDirectives(pkg.ImportPath, pkg.Files); err == nil {
 			recordDirectiveOrigins(pkg.Fset, pkg.ImportPath, dirs)
@@ -188,11 +281,10 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	// Tier 3: Producer-shipped package schemas (always loaded, even with -no-auto-schema).
 	var absWorkDir string
 	if workDir != "" {
-		absWorkDir, err = filepath.Abs(workDir)
+		absWorkDir, err = canonicalPath(workDir)
 		if err != nil {
-			return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
+			return nil, "", "", fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
 		}
-		absWorkDir = filepath.Clean(absWorkDir)
 	}
 	workspaceRoot := resolveWorkspaceRoot(absWorkDir, pkgs)
 
@@ -201,7 +293,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		if dir == "" {
 			return nil
 		}
-		clean := filepath.Clean(dir)
+		clean := canonicalPathOrClean(dir)
 		if _, ok := seenDirs[clean]; ok {
 			return nil
 		}
@@ -231,7 +323,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 			if dep.Standard || dep.Dir == "" {
 				continue
 			}
-			clean := filepath.Clean(dep.Dir)
+			clean := canonicalPathOrClean(dep.Dir)
 			if _, exists := depDirMap[clean]; exists {
 				continue
 			}
@@ -255,7 +347,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 			if impDir == "" {
 				continue
 			}
-			clean := filepath.Clean(impDir)
+			clean := canonicalPathOrClean(impDir)
 			if workspaceRoot != "" && clean == workspaceRoot {
 				continue
 			}
@@ -278,7 +370,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	for _, d := range sortedDepDirs {
 		entry := depDirMap[d]
 		if err := discoverWithOpts(entry.dir, entry.importPath, entry.opts); err != nil {
-			return nil, fmt.Errorf("analyzer: load author schema in %q: %w", entry.dir, err)
+			return nil, "", "", fmt.Errorf("analyzer: load author schema in %q: %w", entry.dir, err)
 		}
 	}
 
@@ -290,7 +382,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		if pkg == nil || pkg.Dir == "" {
 			continue
 		}
-		clean := filepath.Clean(pkg.Dir)
+		clean := canonicalPathOrClean(pkg.Dir)
 		opts := schema.LoadOptions{
 			AllowedModule:    pkg.ModulePath,
 			AllowedModuleDir: pkg.ModuleDir,
@@ -301,7 +393,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 			IgnorePolicies:   true,
 		}
 		if err := discoverWithOpts(clean, pkg.ImportPath, opts); err != nil {
-			return nil, fmt.Errorf("analyzer: load package schema in %q: %w", pkg.Dir, err)
+			return nil, "", "", fmt.Errorf("analyzer: load package schema in %q: %w", pkg.Dir, err)
 		}
 	}
 
@@ -316,42 +408,20 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		ForbidOverrideLocked: true,
 	}
 
-	if !cfg.NoAutoSchema {
-		// Tier 4: Consumer workspace schemas discovered from the stable module
-		// root (workspaceRoot and workspaceRoot/.borrow/ recursively), plus any
-		// nested .borrow/ directories along each target package's ancestor path
-		// inside workspaceRoot (in top-down order so narrower rollout policies
-		// take precedence regardless of invocation directory).
-		if workspaceRoot != "" {
-			if err := reg.DiscoverDirWithOptions(workspaceRoot, consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", workspaceRoot, err)
-			}
+	if !cfg.NoAutoSchema && workspaceRoot != "" {
+		// Tier 4 (root): Consumer workspace schemas at the stable module root
+		// (workspaceRoot and workspaceRoot/.borrow/ recursively). Nested
+		// .borrow/ directories are layered per package by buildPackageRegistries
+		// so one subtree's policy never leaks to sibling packages.
+		if err := reg.DiscoverDirWithOptions(workspaceRoot, consumerOpts); err != nil {
+			return nil, "", "", fmt.Errorf("analyzer: load workspace schema in %q: %w", workspaceRoot, err)
 		}
-		for _, borrowParent := range collectBorrowAncestorDirs(workspaceRoot, absWorkDir, pkgs) {
-			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(borrowParent, ".borrow"), consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
-			}
+		if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(workspaceRoot, ".borrow"), consumerOpts); err != nil {
+			return nil, "", "", fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
 		}
 	}
 
-	// Tier 5: Explicit schema paths (files or recursive directories).
-	for _, sp := range cfg.SchemaPaths {
-		info, err := os.Stat(sp)
-		if err != nil {
-			return nil, fmt.Errorf("analyzer: stat schema %q: %w", sp, err)
-		}
-		if info.IsDir() {
-			if err := reg.LoadDirRecursiveWithOptions(sp, consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load schema dir %q: %w", sp, err)
-			}
-		} else {
-			if err := reg.LoadFileWithOptions(sp, consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load schema file %q: %w", sp, err)
-			}
-		}
-	}
-
-	return reg, nil
+	return reg, workspaceRoot, absWorkDir, nil
 }
 
 // CheckPackage lowers a loaded Go package to CFG IR and runs the borrow checker
@@ -381,6 +451,11 @@ func CheckPackage(pkg *loader.LoadedPackage, reg *schema.Registry, opts borrowck
 
 	if pol.Severity == schema.SeverityWarning {
 		for i := range diags {
+			// Irreversible inline_directives = "forbid" (E015) cannot be
+			// weakened to a non-fatal warning by narrower rollout rules.
+			if diags[i].Code == borrowck.ErrForbiddenInlineDirective && pol.InlineDirectives == schema.LintForbid {
+				continue
+			}
 			diags[i].Severity = "warning"
 		}
 	}
@@ -399,7 +474,7 @@ func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResu
 	if workDir == "" {
 		workDir = "."
 	}
-	absWorkDir, err := filepath.Abs(workDir)
+	absWorkDir, err := canonicalPath(workDir)
 	if err != nil {
 		return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
 	}
@@ -412,7 +487,7 @@ func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResu
 		return nil, fmt.Errorf("analyzer: load packages: %w", err)
 	}
 
-	reg, err := BuildRegistry(absWorkDir, pkgs, cfg)
+	pkgRegs, defaultReg, err := buildPackageRegistries(absWorkDir, pkgs, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -423,6 +498,10 @@ func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResu
 
 	results := make([]PackageResult, 0, len(pkgs))
 	for _, pkg := range pkgs {
+		reg := pkgRegs[pkg]
+		if reg == nil {
+			reg = defaultReg
+		}
 		results = append(results, CheckPackage(pkg, reg, opts))
 	}
 	return results, nil
@@ -458,16 +537,37 @@ func discoverDirExcluding(reg *schema.Registry, dir, excludeName string, opts sc
 	return nil
 }
 
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(realPath), nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+func canonicalPathOrClean(p string) string {
+	if p == "" {
+		return ""
+	}
+	if c, err := canonicalPath(p); err == nil {
+		return c
+	}
+	return filepath.Clean(p)
+}
+
 func resolveWorkspaceRoot(absWorkDir string, pkgs []*loader.LoadedPackage) string {
 	if absWorkDir == "" {
 		return ""
 	}
-	cleanWork := filepath.Clean(absWorkDir)
+	cleanWork := canonicalPathOrClean(absWorkDir)
 	for _, pkg := range pkgs {
 		if pkg == nil || !pkg.ModuleMain || pkg.ModuleDir == "" {
 			continue
 		}
-		modDir := filepath.Clean(pkg.ModuleDir)
+		modDir := canonicalPathOrClean(pkg.ModuleDir)
 		if isDirAncestorOrEqual(modDir, cleanWork) {
 			return modDir
 		}
@@ -497,60 +597,71 @@ func isDirAncestorOrEqual(ancestor, child string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// collectBorrowAncestorDirs returns every directory between workspaceRoot and
-// each target package directory (and absWorkDir), deduplicated and ordered
-// top-down (shallowest ancestor first) so nested .borrow/ rollout policies
-// apply identically regardless of invocation directory.
-func collectBorrowAncestorDirs(workspaceRoot, absWorkDir string, pkgs []*loader.LoadedPackage) []string {
-	dirSet := make(map[string]struct{})
-	addAncestors := func(dir string) {
-		if dir == "" {
-			return
-		}
-		clean := filepath.Clean(dir)
-		if workspaceRoot == "" {
-			dirSet[clean] = struct{}{}
-			return
-		}
-		cleanRoot := filepath.Clean(workspaceRoot)
-		if !isDirAncestorOrEqual(cleanRoot, clean) {
-			return
-		}
-		cur := clean
-		for {
-			dirSet[cur] = struct{}{}
-			if cur == cleanRoot {
-				break
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
-		}
+// nestedBorrowDirsForPkg returns every directory strictly below workspaceRoot
+// along pkgDir's ancestor chain (top-down) that contains a `.borrow` directory.
+func nestedBorrowDirsForPkg(workspaceRoot, pkgDir string) []string {
+	if workspaceRoot == "" || pkgDir == "" {
+		return nil
 	}
+	cleanRoot := canonicalPathOrClean(workspaceRoot)
+	cleanPkg := canonicalPathOrClean(pkgDir)
+	if !isDirAncestorOrEqual(cleanRoot, cleanPkg) || cleanPkg == cleanRoot {
+		return nil
+	}
+	var dirs []string
+	cur := cleanPkg
+	for cur != cleanRoot {
+		if info, err := os.Stat(filepath.Join(cur, ".borrow")); err == nil && info.IsDir() {
+			dirs = append(dirs, cur)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	// Reverse to top-down order so shallower ancestors load before deeper ones.
+	for i, j := 0, len(dirs)-1; i < j; i, j = i+1, j-1 {
+		dirs[i], dirs[j] = dirs[j], dirs[i]
+	}
+	return dirs
+}
 
-	if workspaceRoot != "" {
-		dirSet[filepath.Clean(workspaceRoot)] = struct{}{}
+// commonNestedBorrowDirs returns nested .borrow/ parent directories strictly
+// below workspaceRoot that are ancestors of ALL pkgs (or absWorkDir if pkgs is empty).
+func commonNestedBorrowDirs(workspaceRoot, absWorkDir string, pkgs []*loader.LoadedPackage) []string {
+	if workspaceRoot == "" {
+		return nil
 	}
-	addAncestors(absWorkDir)
+	var pkgDirs []string
 	for _, pkg := range pkgs {
 		if pkg != nil && pkg.Dir != "" {
-			addAncestors(pkg.Dir)
+			pkgDirs = append(pkgDirs, pkg.Dir)
 		}
 	}
-
-	dirs := make([]string, 0, len(dirSet))
-	for d := range dirSet {
-		dirs = append(dirs, d)
+	if len(pkgDirs) == 0 {
+		return nestedBorrowDirsForPkg(workspaceRoot, absWorkDir)
 	}
-	sort.Slice(dirs, func(i, j int) bool {
-		di := strings.Count(dirs[i], string(filepath.Separator))
-		dj := strings.Count(dirs[j], string(filepath.Separator))
-		if di != dj {
-			return di < dj
+	common := nestedBorrowDirsForPkg(workspaceRoot, pkgDirs[0])
+	if len(common) == 0 {
+		return nil
+	}
+	for _, d := range pkgDirs[1:] {
+		other := nestedBorrowDirsForPkg(workspaceRoot, d)
+		otherSet := make(map[string]bool, len(other))
+		for _, o := range other {
+			otherSet[o] = true
 		}
-		return dirs[i] < dirs[j]
-	})
-	return dirs
+		var filtered []string
+		for _, c := range common {
+			if otherSet[c] {
+				filtered = append(filtered, c)
+			}
+		}
+		common = filtered
+		if len(common) == 0 {
+			return nil
+		}
+	}
+	return common
 }

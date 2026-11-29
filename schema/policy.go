@@ -117,8 +117,14 @@ type EffectivePolicy struct {
 
 // HasPackage reports whether pkgPath has any ownership entries registered in r.
 func (r *Registry) HasPackage(pkgPath string) bool {
-	_, ok := r.packages[pkgPath]
-	return ok
+	if r == nil {
+		return false
+	}
+	pkg, ok := r.packages[pkgPath]
+	if !ok || pkg == nil {
+		return false
+	}
+	return len(pkg.Types)+len(pkg.Functions)+len(pkg.Methods) > 0
 }
 
 // Policies returns a defensive copy of all policy rules registered in r.
@@ -154,11 +160,12 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 		return eff
 	}
 
+	everForbidden := false
 	for _, rule := range r.policies {
 		if !ruleMatchesPath(rule.Paths, pkgPath) {
 			continue
 		}
-		wasForbidden := eff.InlineDirectives == LintForbid
+		wasForbidden := everForbidden || eff.InlineDirectives == LintForbid
 		switch rule.Mode {
 		case "":
 			if eff.Mode != PolicyDisabled {
@@ -211,6 +218,9 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 			applyBoolOverrides(&eff, rule)
 			applyAllowUnannotatedImports(&eff, rule, true)
 			applyInlineDirectiveOverrides(&eff, rule, true)
+		}
+		if eff.InlineDirectives == LintForbid {
+			everForbidden = true
 		}
 	}
 	return eff

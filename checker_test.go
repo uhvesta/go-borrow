@@ -1599,5 +1599,1219 @@ func badCopyRef() {
 		resRef := checkSource(t, srcRef, borrowck.Options{})
 		assertHasCode(t, resRef, borrowck.ErrMutateWhileBorrowed)
 	})
+
+	t.Run("ReturnSameOwnerTwiceRejected", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func dupOwn() (own.Own[int], own.Own[int]) {
+	x := own.New(1)
+	return x, x
+}
+`
+		assertHasCode(t, checkSource(t, srcBad, borrowck.Options{}), borrowck.ErrDoubleMove)
+
+		srcBadMut := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func dupMut(x *own.Own[int]) (own.Mut[int], own.Mut[int]) {
+	m := x.BorrowMut()
+	return m, m
+}
+`
+		assertHasCode(t, checkSource(t, srcBadMut, borrowck.Options{}), borrowck.ErrDoubleMove)
+
+		srcOk := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func distinctOwners() (own.Own[int], own.Own[int]) {
+	x := own.New(1)
+	y := own.New(2)
+	return x, y
+}
+`
+		assertNoDiags(t, checkSource(t, srcOk, borrowck.Options{}))
+	})
+
+	t.Run("ScopedCallbacksCannotLeakOrMutateInput", func(t *testing.T) {
+		srcLeak := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badLeakFromWithMutDo() {
+	x := own.New(1)
+	var saved *int
+	own.WithMutDo(x.BorrowMut(), func(p *int) {
+		saved = p
+	})
+	r := x.Borrow()
+	*saved = 2
+	_ = r.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcLeak, borrowck.Options{}), borrowck.ErrRawPointerEscape)
+
+		srcMutFieldProj := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func badMutateInBorrowField() {
+	x := own.New(Pair{A: 1, B: 2})
+	r := own.BorrowField(x.Borrow(), func(p *Pair) *int {
+		p.B = 3
+		return &p.A
+	})
+	_ = r.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcMutFieldProj, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		srcOk := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type Pair struct {
+	A int
+	B int
+}
+
+func okScopedCallbacks() {
+	x := own.New(Pair{A: 1, B: 2})
+	own.WithMutDo(x.BorrowMut(), func(p *Pair) {
+		p.A = 10
+	})
+	r := own.BorrowField(x.Borrow(), func(p *Pair) *int {
+		return &p.A
+	})
+	_ = r.Deref()
+}
+`
+		assertNoDiags(t, checkSource(t, srcOk, borrowck.Options{}))
+	})
+
+	t.Run("BindingSchemaReturnPreservesArgExclusivity", func(t *testing.T) {
+		src := `package testpkg
+
+//borrow:params=mut,ref returns=ref:param:0
+func First(dst, src []byte) []byte {
+	return dst
+}
+
+func badBoundResult() {
+	buf := make([]byte, 4)
+	out := First(buf, buf)
+	_ = out
+}
+
+func okBoundResult() {
+	a := make([]byte, 4)
+	b := make([]byte, 4)
+	out := First(a, b)
+	_ = out
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		var badE003, okDiags int
+		for _, d := range res.diags {
+			switch d.FuncName {
+			case "badBoundResult":
+				if d.Code == borrowck.ErrBorrowConflict {
+					badE003++
+				}
+			case "okBoundResult":
+				okDiags++
+			}
+		}
+		if badE003 == 0 {
+			t.Errorf("expected E003 in badBoundResult for out := First(buf, buf), got:%s", formatDiags(res))
+		}
+		if okDiags != 0 {
+			t.Errorf("expected zero diagnostics in okBoundResult, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("NewSharedInvalidatesPreexistingWritableAlias", func(t *testing.T) {
+		srcMapAlias := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badMapAlias() {
+	m := map[string]int{"a": 1}
+	old := m
+	s := own.NewShared(m)
+	old["a"] = 2
+	_ = s.Deref()["a"]
+}
+`
+		assertHasCode(t, checkSource(t, srcMapAlias, borrowck.Options{}), borrowck.ErrUseAfterMove)
+
+		srcSliceAlias := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badSliceAlias() {
+	sl := []byte("hello")
+	sub := sl[:]
+	s := own.NewShared(sl)
+	sub[0] = 'X'
+	_ = s
+}
+`
+		assertHasCode(t, checkSource(t, srcSliceAlias, borrowck.Options{}), borrowck.ErrUseAfterMove)
+
+		srcOkBefore := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func okMutateBeforeNewShared() {
+	m := map[string]int{"a": 1}
+	old := m
+	old["a"] = 2
+	s := own.NewShared(m)
+	_ = s
+}
+`
+		assertNoDiags(t, checkSource(t, srcOkBefore, borrowck.Options{}))
+	})
+
+	t.Run("StoredBorrowsAndEscapingSchemaParamsRetainOwnerLoan", func(t *testing.T) {
+		srcAppend := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badAppendBorrow() {
+	x := own.New(1)
+	var rs []own.Ref[int]
+	rs = append(rs, x.Borrow())
+	x.Set(2)
+	_ = rs[0].Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcAppend, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		srcIndexAssign := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badIndexStoreBorrow() {
+	x := own.New(1)
+	rs := make([]own.Ref[int], 1)
+	rs[0] = x.Borrow()
+	x.Set(2)
+	_ = rs[0].Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcIndexAssign, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		// Schema parameter marked escapes = true must reject borrowed references / keep loan live.
+		schemaPath := filepath.Join(t.TempDir(), "retain.borrow.toml")
+		if err := os.WriteFile(schemaPath, []byte(`version = "1"
+
+[packages."testpkg".functions.RetainRef]
+params = [{ mode = "ref", escapes = true }]
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		srcEscapes := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func RetainRef(r own.Ref[int]) {}
+
+func badEscapingParam() {
+	x := own.New(1)
+	RetainRef(x.Borrow())
+	x.Set(2)
+}
+`
+		resEscapes := checkSource(t, srcEscapes, borrowck.Options{}, schemaPath)
+		foundEsc := false
+		for _, d := range resEscapes.diags {
+			if d.Code == borrowck.ErrGoroutineBorrowEscape || d.Code == borrowck.ErrMutateWhileBorrowed {
+				foundEsc = true
+			}
+		}
+		if !foundEsc {
+			t.Errorf("expected E009 or E004 for escaping schema param RetainRef(x.Borrow()), got:%s", formatDiags(resEscapes))
+		}
+	})
+
+	t.Run("DeferredDropInvalidatesReturnedResource", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "os"
+
+func badDeferReturn(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return f, nil
+}
+`
+		assertHasCode(t, checkSource(t, srcBad, borrowck.Options{StrictDrops: true}), borrowck.ErrUseAfterMove)
+
+		srcOk := `package testpkg
+
+import "os"
+
+func okReturnWithoutDefer(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+`
+		assertNoDiags(t, checkSource(t, srcOk, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("PassingOwnerAsAnyMovesOwner", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func consumeAny(v any) {
+	if o, ok := v.(own.Own[int]); ok {
+		o.Drop()
+	}
+}
+
+func badPassAsAny() int {
+	x := own.New(42)
+	consumeAny(x)
+	return x.Get()
+}
+`
+		assertHasCode(t, checkSource(t, srcBad, borrowck.Options{}), borrowck.ErrUseAfterMove)
+	})
+
+	t.Run("ParallelSwapOfOwnersIsValid", func(t *testing.T) {
+		srcOk := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func okSwap() int {
+	a := own.New(1)
+	b := own.New(2)
+	a, b = b, a
+	return a.Get() + b.Get()
+}
+`
+		assertNoDiags(t, checkSource(t, srcOk, borrowck.Options{}))
+
+		srcBadDup := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badDupAssign() int {
+	a := own.New(1)
+	b := own.New(2)
+	a, b = a, a
+	return a.Get() + b.Get()
+}
+`
+		assertHasCode(t, checkSource(t, srcBadDup, borrowck.Options{}), borrowck.ErrDoubleMove)
+	})
+
+	t.Run("RedTeamA_Round1_ReborrowAndNonMoveCopyChecks", func(t *testing.T) {
+		srcDualReborrow := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func dualReborrow() {
+	x := own.New(42)
+	m := x.BorrowMut()
+	r := m.AsRef()
+	m2 := m.ReborrowMut()
+	m2.Set(99)
+	_ = r.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcDualReborrow, borrowck.Options{}), borrowck.ErrBorrowConflict)
+
+		srcMovedReborrow := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func danglingAfterMovedReborrow() own.Mut[int] {
+	x := own.New(42)
+	m1 := x.BorrowMut()
+	m2 := m1
+	_ = m2
+	return m1.ReborrowMut()
+}
+`
+		assertHasCode(t, checkSource(t, srcMovedReborrow, borrowck.Options{}), borrowck.ErrUseAfterMove)
+
+		srcCopyWhileMutBorrowed := `package testpkg
+
+func copyWhileMut() int {
+	x := 1
+	p := &x
+	y := x
+	*p = 99
+	return y
+}
+`
+		assertHasCode(t, checkSource(t, srcCopyWhileMutBorrowed, borrowck.Options{}), borrowck.ErrReadWhileMutBorrowed)
+	})
+
+	t.Run("RedTeamA_Round1_ConversionsAssertionsCommaOkAndRange", func(t *testing.T) {
+		srcConv := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func convBypass() own.Ref[int] {
+	x := own.New(42)
+	r := own.Ref[int](x.Borrow())
+	x.Set(99)
+	return r
+}
+`
+		resConv := checkSource(t, srcConv, borrowck.Options{})
+		assertHasCode(t, resConv, borrowck.ErrMutateWhileBorrowed)
+		assertHasCode(t, resConv, borrowck.ErrDanglingBorrow)
+
+		srcAny := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func anyBypass() {
+	x := own.New(42)
+	r := x.Borrow()
+	a := any(r)
+	go func() { _ = a.(own.Ref[int]).Deref() }()
+	x.Set(99)
+}
+`
+		assertHasCode(t, checkSource(t, srcAny, borrowck.Options{}), borrowck.ErrGoroutineBorrowEscape)
+
+		srcCommaOk := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func commaOkBypass() own.Ref[int] {
+	x := own.New(42)
+	m := map[int]own.Ref[int]{0: x.Borrow()}
+	r, _ := m[0]
+	x.Set(99)
+	return r
+}
+`
+		resCommaOk := checkSource(t, srcCommaOk, borrowck.Options{})
+		assertHasCode(t, resCommaOk, borrowck.ErrMutateWhileBorrowed)
+		assertHasCode(t, resCommaOk, borrowck.ErrDanglingBorrow)
+
+		srcRange := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func rangeBypass() own.Ref[int] {
+	x := own.New(42)
+	refs := []own.Ref[int]{x.Borrow()}
+	var out own.Ref[int]
+	for _, r := range refs {
+		out = r
+	}
+	x.Set(99)
+	return out
+}
+`
+		resRange := checkSource(t, srcRange, borrowck.Options{})
+		assertHasCode(t, resRange, borrowck.ErrMutateWhileBorrowed)
+		assertHasCode(t, resRange, borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("RedTeamA_Round1_MethodExpressions", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func methodExprBypasses() own.Mut[int] {
+	x := own.New(42)
+	m1 := (*own.Own[int]).BorrowMut(&x)
+	m2 := (*own.Own[int]).BorrowMut(&x)
+	m1.Set(1)
+	m2.Set(2)
+	p := (own.Mut[int]).Ptr(m1)
+	_ = p
+
+	y := own.New([]int{1, 2})
+	sl := (*own.Own[[]int]).Get(&y)
+	_ = sl
+	(*own.Own[[]int]).Drop(&y)
+	_ = y.Get()
+
+	return m1
+}
+`
+		resBad := checkSource(t, srcBad, borrowck.Options{})
+		assertHasCode(t, resBad, borrowck.ErrBorrowConflict)
+		assertHasCode(t, resBad, borrowck.ErrRawPointerEscape)
+		assertHasCode(t, resBad, borrowck.ErrShallowCopyAlias)
+		assertHasCode(t, resBad, borrowck.ErrUseAfterMove)
+		assertHasCode(t, resBad, borrowck.ErrDanglingBorrow)
+
+		srcOkDefer := `package testpkg
+
+import "os"
+
+func okDeferMethodExpr() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	defer (*os.File).Close(f)
+	_, _ = f.Read(make([]byte, 1))
+}
+`
+		assertNoDiags(t, checkSource(t, srcOkDefer, borrowck.Options{StrictDrops: true}))
+	})
+
+	t.Run("RedTeamA_Round1_NestedContainersMustDropAndMapKeys", func(t *testing.T) {
+		srcNested := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type Holder struct{ Refs []own.Ref[int] }
+
+func nestedContainerBypass() Holder {
+	x := own.New(42)
+	h := Holder{Refs: []own.Ref[int]{x.Borrow()}}
+	x.Set(99)
+	return h
+}
+`
+		resNested := checkSource(t, srcNested, borrowck.Options{})
+		assertHasCode(t, resNested, borrowck.ErrMutateWhileBorrowed)
+		assertHasCode(t, resNested, borrowck.ErrDanglingBorrow)
+
+		srcBoxLeak := `package testpkg
+
+import "os"
+
+type FileBox struct{ F *os.File }
+
+func leakViaStruct() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	b := FileBox{F: f}
+	_ = b
+}
+`
+		assertHasCode(t, checkSource(t, srcBoxLeak, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+
+		srcMapKey := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func mapKeyBypass() map[own.Ref[int]]int {
+	x := own.New(42)
+	r := x.Borrow()
+	return map[own.Ref[int]]int{r: 1}
+}
+`
+		assertHasCode(t, checkSource(t, srcMapKey, borrowck.Options{}), borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("RedTeamA_Round1_ClosuresAndMethodValueEscapes", func(t *testing.T) {
+		srcClosure := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func closureSoundnessBreak() {
+	x := own.New(42)
+	dropIt := func() { x.Drop() }
+	mutate := func() { x.Set(99) }
+
+	r := x.Borrow()
+	mutate()
+	dropIt()
+	dropIt()
+	_ = r.Deref()
+	_ = x.Get()
+}
+`
+		resClosure := checkSource(t, srcClosure, borrowck.Options{})
+		assertHasCode(t, resClosure, borrowck.ErrMutateWhileBorrowed)
+		assertHasCode(t, resClosure, borrowck.ErrDoubleMove)
+		assertHasCode(t, resClosure, borrowck.ErrUseAfterMove)
+
+		srcGoClosure := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func closureGoRace() {
+	x := own.New(42)
+	fn := func() { x.Set(99) }
+	go fn()
+	x.Set(100)
+}
+`
+		assertHasCode(t, checkSource(t, srcGoClosure, borrowck.Options{}), borrowck.ErrGoroutineBorrowEscape)
+
+		srcMethodValEsc := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func methodValEscape() func() int {
+	x := own.New(42)
+	r := x.Borrow()
+	f := r.Deref
+	go f()
+	return f
+}
+`
+		resMV := checkSource(t, srcMethodValEsc, borrowck.Options{})
+		assertHasCode(t, resMV, borrowck.ErrGoroutineBorrowEscape)
+		assertHasCode(t, resMV, borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("RedTeamA_Round1_ErrGuardsDeferAndSpawnLifecycle", func(t *testing.T) {
+		srcLeak := `package testpkg
+
+import "os"
+
+func missedFileLeak(buf []byte) error {
+	f, err := os.Open("a")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(buf)
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+`
+		assertHasCode(t, checkSource(t, srcLeak, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+
+		srcValidErrReuse := `package testpkg
+
+import "os"
+
+func doOtherWork() error { return nil }
+
+func validCloseThenErrCheck() error {
+	f, err := os.Open("a")
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	err = doOtherWork()
+	if err != nil {
+		return err
+	}
+	return nil
+}
+`
+		assertNoDiags(t, checkSource(t, srcValidErrReuse, borrowck.Options{StrictDrops: true}))
+
+		srcDeferMove := `package testpkg
+
+import "os"
+
+func deferDoubleClose() (*os.File, error) {
+	f, err := os.Open("a")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	g := f
+	return g, nil
+}
+`
+		assertHasCode(t, checkSource(t, srcDeferMove, borrowck.Options{StrictDrops: true}), borrowck.ErrUseAfterMove)
+
+		srcDeferExplicit := `package testpkg
+
+import "os"
+
+func deferExplicitDoubleClose() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_ = f.Close()
+}
+`
+		assertHasCode(t, checkSource(t, srcDeferExplicit, borrowck.Options{StrictDrops: true}), borrowck.ErrDoubleMove)
+
+		srcSpawnDropped := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func spawnMoved() {
+	x := own.New(42)
+	x.Drop()
+	go func() { _ = x.Get() }()
+}
+`
+		assertHasCode(t, checkSource(t, srcSpawnDropped, borrowck.Options{}), borrowck.ErrUseAfterMove)
+
+		srcSpawnDeferred := `package testpkg
+
+import "os"
+
+func spawnDeferredClose() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	go func() { _, _ = f.Read(make([]byte, 8)) }()
+}
+`
+		assertHasCode(t, checkSource(t, srcSpawnDeferred, borrowck.Options{StrictDrops: true}), borrowck.ErrGoroutineBorrowEscape)
+
+		srcValidSpawnTransfer := `package testpkg
+
+import "os"
+
+func validSpawnTransfer() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	go func() { defer f.Close() }()
+}
+`
+		assertNoDiags(t, checkSource(t, srcValidSpawnTransfer, borrowck.Options{StrictDrops: true}))
+
+		srcDeferClosureArg := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func deferClosureArg() {
+	x := own.New(42)
+	defer func(y own.Own[int]) { y.Drop() }(x)
+	_ = x.Get()
+}
+`
+		assertHasCode(t, checkSource(t, srcDeferClosureArg, borrowck.Options{}), borrowck.ErrUseAfterMove)
+	})
+
+	t.Run("RedTeamA_Round1_ScopedCallbacksGlobalsAndRangeShallowCopy", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+var globalPtr *int
+var globalSlice []int
+
+func savePtr(p *int) { globalPtr = p }
+func stealAndMutate(p *int) int { *p = 999; globalPtr = p; return *p }
+
+func badNamedCallback() {
+	x := own.New(42)
+	_ = own.With(x.Borrow(), stealAndMutate)
+}
+
+func badVarAliasAndHelperCall() {
+	x := own.New(42)
+	own.WithMutDo(x.BorrowMut(), func(p *int) {
+		var q = p
+		globalPtr = q
+		savePtr(p)
+	})
+}
+
+func badSliceDerefInWith() {
+	slOwn := own.New([]int{1, 2})
+	_ = own.With(slOwn.Borrow(), func(p *[]int) int {
+		s := (*p)[:]
+		s[0] = 99
+		return 0
+	})
+}
+
+func badGlobalEscapesAndRangeShared() {
+	x := own.New(42)
+	m := x.BorrowMut()
+	globalPtr = m.Ptr()
+
+	slOwn := own.New([]int{1, 2})
+	globalSlice = slOwn.Get()
+
+	sh := own.NewShared([][]int{{1, 2}})
+	for _, elem := range sh.Deref() {
+		elem[0] = 99
+	}
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badNamedCallback"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 in badNamedCallback, got:%s", formatDiags(res))
+		}
+		if byFn["badVarAliasAndHelperCall$closure1"][borrowck.ErrRawPointerEscape] < 2 {
+			t.Errorf("expected >=2 E011 in badVarAliasAndHelperCall$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badSliceDerefInWith$closure1"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected E004 in badSliceDerefInWith$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badGlobalEscapesAndRangeShared"][borrowck.ErrRawPointerEscape] == 0 ||
+			byFn["badGlobalEscapesAndRangeShared"][borrowck.ErrShallowCopyAlias] < 2 {
+			t.Errorf("expected E011 and >=2 E010 in badGlobalEscapesAndRangeShared, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("RedTeamA_Round2_ContainerGranularityAndOwnFromSlice", func(t *testing.T) {
+		srcValid := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type View struct {
+	R     own.Ref[int]
+	Label string
+}
+
+func validStructRefField() string {
+	x := own.New(1)
+	v := View{R: x.Borrow(), Label: "a"}
+	v.Label = "b"
+	lbl := v.Label
+	_ = v.R.Deref()
+	return lbl
+}
+
+func validSliceOfRefs() {
+	x := own.New(1)
+	rs := make([]own.Ref[int], 1)
+	rs[0] = x.Borrow()
+	_ = rs[0].Deref()
+}
+
+type Tagged struct {
+	Owner own.Own[int]
+	ID    int
+}
+
+func validCopyFieldOfOwnedStruct() int {
+	t := Tagged{Owner: own.New(1), ID: 42}
+	a := t.ID
+	b := t.ID
+	_ = t.Owner.Get()
+	return a + b
+}
+
+func validSelfReborrow() int {
+	x := own.New(1)
+	m := x.BorrowMut()
+	m = m.ReborrowMut()
+	m.Set(2)
+	return m.Deref()
+}
+`
+		assertNoDiags(t, checkSource(t, srcValid, borrowck.Options{}))
+
+		srcDupOwn := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badDupOwnFromSlice() {
+	xs := []own.Own[int]{own.New(1)}
+	a := xs[0]
+	b := xs[0]
+	_ = a.Get() + b.Get()
+}
+`
+		assertHasCode(t, checkSource(t, srcDupOwn, borrowck.Options{}), borrowck.ErrDoubleMove)
+	})
+
+	t.Run("RedTeamA_Round2_GlobalAndNonLocalShallowCopyAndWithReturn", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+var globalRef own.Ref[int]
+var globalFn func() int
+
+func badGlobalBorrowEscape() {
+	x := own.New(42)
+	globalRef = x.Borrow()
+	r := x.Borrow()
+	globalFn = func() int { return r.Deref() }
+	x.Drop()
+}
+
+type DataBox struct {
+	Data []int
+	Ptr  *int
+}
+
+func mutateSlice(s []int) { s[0] = 1 }
+func mutatePtr(p *int)    { *p = 999 }
+
+func badNonLocalShallowAndWithReturn() {
+	sh := own.NewShared([]int{1, 2, 3})
+	b := DataBox{Data: sh.Deref()}
+	_ = b
+	mutateSlice(sh.Deref())
+
+	x := own.New(42)
+	r := x.Borrow()
+	mutatePtr(own.With(r, func(p *int) *int { return p }))
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrDanglingBorrow)
+		assertHasCode(t, res, borrowck.ErrShallowCopyAlias)
+		assertHasCode(t, res, borrowck.ErrRawPointerEscape)
+	})
+
+	t.Run("RedTeamA_Round2_ClosuresIIFEBranchNestedBoundArgAndConditionalDrop", func(t *testing.T) {
+		src := `package testpkg
+
+import (
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+func invoke(f func()) { f() }
+
+func badIIFE() {
+	x := own.New(1)
+	r := x.Borrow()
+	func() { x.Set(99); x.Drop() }()
+	_ = r.Deref()
+}
+
+func badBranchClosure(cond bool) {
+	y := own.New(1)
+	var fn func()
+	if cond {
+		fn = func() { y.Drop() }
+	} else {
+		fn = func() {}
+	}
+	fn()
+	_ = y.Get()
+}
+
+func badNestedClosureSpawn() {
+	z := own.New(1)
+	f1 := func() { z.Set(99) }
+	f2 := func() { f1() }
+	go f2()
+	z.Set(100)
+}
+
+func badBoundMethodArg() {
+	w := own.New(1)
+	rw := w.Borrow()
+	invoke(w.Drop)
+	_ = rw.Deref()
+}
+
+func badConditionalDropClosure(cond bool) {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	maybeClose := func() {
+		if cond {
+			_ = f.Close()
+		}
+	}
+	maybeClose()
+}
+`
+		res := checkSource(t, src, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badIIFE"][borrowck.ErrMoveWhileBorrowed] == 0 && byFn["badIIFE"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected borrow violation in badIIFE, got:%s", formatDiags(res))
+		}
+		if byFn["badBranchClosure"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badBranchClosure, got:%s", formatDiags(res))
+		}
+		if byFn["badNestedClosureSpawn"][borrowck.ErrGoroutineBorrowEscape] == 0 {
+			t.Errorf("expected E009 in badNestedClosureSpawn, got:%s", formatDiags(res))
+		}
+		if byFn["badBoundMethodArg"][borrowck.ErrMoveWhileBorrowed] == 0 {
+			t.Errorf("expected E006 in badBoundMethodArg, got:%s", formatDiags(res))
+		}
+		if byFn["badConditionalDropClosure"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badConditionalDropClosure, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("RedTeamA_Round2_ScopedStructEscapeBorrowFieldGotoSelectAnyAndNewShared", func(t *testing.T) {
+		src := `package testpkg
+
+import (
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+func evilProj(p *int) *int { *p = 999; return p }
+
+func badScopedStructAndBorrowField() {
+	x := own.New(42)
+	r := x.Borrow()
+	var leaked *int
+	own.With(r, func(p *int) int {
+		var box struct{ ptr *int }
+		box.ptr = p
+		leaked = box.ptr
+		return 0
+	})
+	_ = leaked
+	r2 := own.BorrowField(x.Borrow(), evilProj)
+	_ = r2.Deref()
+}
+
+func consumeOwn(x own.Own[int]) { x.Drop() }
+
+func badGotoDoubleMove() {
+	x := own.New(1)
+	i := 0
+again:
+	consumeOwn(x)
+	i++
+	if i < 2 {
+		goto again
+	}
+}
+
+func badGotoLeak(cond bool) {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	if cond {
+		goto done
+	}
+	_ = f.Close()
+done:
+}
+
+func badNewSharedAliases() {
+	s := []int{1, 2, 3}
+	sh1 := own.NewShared(s[:])
+	s[0] = 999
+	_ = sh1
+
+	v := 1
+	sh2 := own.NewShared(&v)
+	v = 999
+	_ = sh2
+
+	s2 := []int{1, 2, 3}
+	box := struct{ d []int }{d: s2}
+	sh3 := own.NewShared(s2)
+	box.d[0] = 999
+	_ = sh3
+}
+
+func idAny(v any) any { return v }
+
+func badViaAny() own.Ref[int] {
+	x := own.New(1)
+	m := x.BorrowMut()
+	m2 := idAny(m).(own.Mut[int])
+	m.Set(2)
+	m2.Set(3)
+	r := x.Borrow()
+	return idAny(r).(own.Ref[int])
+}
+
+func badSelectEvalOrder(ch1 chan int, ch2 chan struct{}) {
+	x := own.New(42)
+	select {
+	case ch1 <- x.IntoInner():
+	case <-ch2:
+		_ = x.Get()
+	}
+}
+
+type Buf struct{ data []int }
+
+func (b Buf) Poison() { b.data[0] = 999 }
+
+type Counter struct{ n int }
+
+func (c *Counter) Inc() { c.n++ }
+
+//borrow:params=ref returns=ref:param:0
+func borrowCounter(c *Counter) *Counter { return c }
+
+func badMethodExprAndValueRecvInWith() {
+	x := own.New(Buf{data: []int{1, 2}})
+	own.With(x.Borrow(), func(p *Buf) int { p.Poison(); return 0 })
+
+	c := Counter{}
+	ref := borrowCounter(&c)
+	(*Counter).Inc(ref)
+}
+`
+		res := checkSource(t, src, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badScopedStructAndBorrowField$closure1"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 in badScopedStructAndBorrowField$closure1, got:%s", formatDiags(res))
+		}
+		if byFn["badScopedStructAndBorrowField"][borrowck.ErrRawPointerEscape] == 0 {
+			t.Errorf("expected E011 for named BorrowField proj, got:%s", formatDiags(res))
+		}
+		if byFn["badGotoDoubleMove"][borrowck.ErrDoubleMove] == 0 {
+			t.Errorf("expected E002 in badGotoDoubleMove, got:%s", formatDiags(res))
+		}
+		if byFn["badGotoLeak"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badGotoLeak, got:%s", formatDiags(res))
+		}
+		if byFn["badNewSharedAliases"][borrowck.ErrUseAfterMove] < 2 ||
+			byFn["badNewSharedAliases"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected >=2 E001 and >=1 E004 in badNewSharedAliases, got:%s", formatDiags(res))
+		}
+		if byFn["badViaAny"][borrowck.ErrUseAfterMove] == 0 || byFn["badViaAny"][borrowck.ErrDanglingBorrow] == 0 {
+			t.Errorf("expected E001 and E007 in badViaAny, got:%s", formatDiags(res))
+		}
+		if byFn["badSelectEvalOrder"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badSelectEvalOrder, got:%s", formatDiags(res))
+		}
+		if byFn["badMethodExprAndValueRecvInWith$closure1"][borrowck.ErrMutateWhileBorrowed] == 0 ||
+			byFn["badMethodExprAndValueRecvInWith"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected E004 in both value-recv-in-With and user method-expr, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("RedTeamA_Round2_DeferClosureAndIdiomaticStrictDrops", func(t *testing.T) {
+		srcValid := `package testpkg
+
+import "os"
+
+func validDeferClosureVar() error {
+	f, err := os.Open("a")
+	if err != nil {
+		return err
+	}
+	cleanup := func() { _ = f.Close() }
+	defer cleanup()
+	_, err = f.Read(make([]byte, 8))
+	return err
+}
+
+func validNamedErrReturn(p string) (f *os.File, err error) {
+	f, err = os.Open(p)
+	if err != nil {
+		return
+	}
+	return
+}
+
+func validIfErrNil(p string) {
+	if f, err := os.Open(p); err == nil {
+		defer f.Close()
+	}
+}
+
+func validResetNilAfterClose(p string) error {
+	f, err := os.Open(p)
+	if err != nil {
+		return err
+	}
+	_ = f.Close()
+	f = nil
+	return nil
+}
+
+type FileBox struct{ F *os.File }
+
+func validCloseStructField(p string) {
+	f, err := os.Open(p)
+	if err != nil {
+		return
+	}
+	b := FileBox{F: f}
+	_ = b.F.Close()
+}
+`
+		assertNoDiags(t, checkSource(t, srcValid, borrowck.Options{StrictDrops: true}))
+
+		srcBad := `package testpkg
+
+import "os"
+
+func badDeferClosureReassign() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	defer func() { _ = f.Close() }()
+	f, err = os.Open("b")
+	if err != nil {
+		return
+	}
+	_ = f.Close()
+}
+
+type TwoFiles struct {
+	F1 *os.File
+	F2 *os.File
+}
+
+func badTwoFilesPartialDefer() {
+	f1, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	f2, err := os.Open("b")
+	if err != nil {
+		_ = f1.Close()
+		return
+	}
+	tf := TwoFiles{F1: f1, F2: f2}
+	defer tf.F1.Close()
+}
+`
+		res := checkSource(t, srcBad, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badDeferClosureReassign"][borrowck.ErrMustDropLeak] == 0 ||
+			byFn["badDeferClosureReassign"][borrowck.ErrDoubleMove] == 0 {
+			t.Errorf("expected E008 + E002 in badDeferClosureReassign, got:%s", formatDiags(res))
+		}
+		if byFn["badTwoFilesPartialDefer"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badTwoFilesPartialDefer, got:%s", formatDiags(res))
+		}
+	})
 }
 

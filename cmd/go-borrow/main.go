@@ -39,13 +39,14 @@ type jsonDiag struct {
 
 func main() {
 	var (
-		schemaPaths stringList
-		strictDrops bool
-		dumpIR      bool
-		jsonOut     bool
-		noAuto      bool
-		checkSchema bool
-		workDir     string
+		schemaPaths    stringList
+		strictDrops    bool
+		dumpIR         bool
+		jsonOut        bool
+		noAuto         bool
+		checkSchema    bool
+		schemaCoverage bool
+		workDir        string
 	)
 
 	flag.Var(&schemaPaths, "schema", "path to a .borrow.toml/.borrow.yaml file or directory (repeatable)")
@@ -54,6 +55,7 @@ func main() {
 	flag.BoolVar(&jsonOut, "json", false, "emit diagnostics as JSON")
 	flag.BoolVar(&noAuto, "no-auto-schema", false, "disable automatic discovery of consumer workspace schemas (producer contracts still load)")
 	flag.BoolVar(&checkSchema, "check-schema", false, "validate registered schemas against installed package types, functions, and methods")
+	flag.BoolVar(&schemaCoverage, "schema-coverage", false, "report per-symbol external schema coverage (declared contract vs inferred fallback)")
 	flag.StringVar(&workDir, "dir", ".", "working directory for resolving Go packages and workspace schemas")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: go-borrow [flags] [packages...]\n\n")
@@ -80,6 +82,21 @@ func main() {
 		SchemaPaths:  schemaPaths,
 		NoAutoSchema: noAuto,
 		DumpIR:       dumpIR,
+	}
+	if schemaCoverage {
+		rep, covErr := analyzer.AnalyzeSchemaCoverage(absWorkDir, patterns, cfg)
+		if covErr != nil {
+			fmt.Fprintf(os.Stderr, "go-borrow: %v\n", covErr)
+			os.Exit(2)
+		}
+		if jsonOut {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rep)
+		} else {
+			fmt.Fprint(os.Stdout, rep.Format())
+		}
+		return
 	}
 	var results []analyzer.PackageResult
 	if checkSchema {

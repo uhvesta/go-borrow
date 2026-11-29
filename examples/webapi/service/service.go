@@ -79,6 +79,9 @@ func NewTaskService(db *sql.DB, cfg own.Shared[Config]) (TaskService, error) {
 // Create validates and inserts a new task inside a transaction, returning
 // exclusive ownership of the created Task.
 func (s TaskService) Create(ctx context.Context, in own.Own[CreateTaskInput]) (own.Own[Task], error) {
+	// Buggy without go-borrow (compile-time error[E001]):
+	//   input := in.IntoInner()
+	//   _ = in.Get() // use of moved value "in" (E001)
 	input := in.IntoInner()
 	title, err := s.validateTitle(input.Title)
 	if err != nil {
@@ -89,6 +92,9 @@ func (s TaskService) Create(ctx context.Context, in own.Own[CreateTaskInput]) (o
 	if err != nil {
 		return own.Own[Task]{}, fmt.Errorf("begin create tx: %w", err)
 	}
+	// Buggy without go-borrow (compile-time error[E008]):
+	//   Omitting `defer tx.Rollback()` leaks the open DB transaction and its
+	//   connection lock whenever tx.ExecContext or res.LastInsertId fails.
 	defer tx.Rollback()
 
 	createdAt := time.Now().UTC().Format(time.RFC3339)
@@ -119,6 +125,9 @@ func (s TaskService) List(ctx context.Context) (own.Own[[]Task], error) {
 	if err != nil {
 		return own.Own[[]Task]{}, fmt.Errorf("query tasks: %w", err)
 	}
+	// Buggy without go-borrow (compile-time error[E008]):
+	//   Omitting `defer rows.Close()` leaks the SQL cursor and pins a DB pool
+	//   connection whenever rows.Scan returns an error mid-iteration.
 	defer rows.Close()
 
 	tasks := make([]Task, 0)
@@ -201,6 +210,9 @@ func (s TaskService) Update(ctx context.Context, id int64, in own.Own[UpdateTask
 		scanErr = rows.Scan(&updated.ID, &updated.Title, &updated.Done, &updated.CreatedAt)
 	}
 	rowsErr := rows.Err()
+	// Buggy without go-borrow (compile-time error[E008] / [E001]):
+	//   // Returning on scanErr before calling rows.Close() leaks rows (E008).
+	//   // Calling rows.Next() or rows.Err() after rows.Close() is use-after-close (E001).
 	if err := rows.Close(); err != nil {
 		return own.Own[Task]{}, fmt.Errorf("close updated task rows %d: %w", id, err)
 	}

@@ -4,6 +4,7 @@ go_library(
     name = "analyzer",
     srcs = [
         "analyzer.go",
+        "coverage.go",
         "policy.go",
         "schema_check.go",
     ],

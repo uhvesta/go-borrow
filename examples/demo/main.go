@@ -36,6 +36,11 @@ func run() error {
 	}
 	// Last use of ref was above; NLL ends the shared borrow here so a mutable
 	// borrow is immediately valid in the same lexical scope.
+	//
+	// Buggy without go-borrow (compile-time error[E003] / [E004]):
+	//   ref := store.Borrow()
+	//   kvstore.Put(store.BorrowMut(), "status", "ready") // mutates while ref is still live!
+	//   _ = kvstore.Count(ref)                            // reads stale/racy view through ref
 	kvstore.Put(store.BorrowMut(), "status", "ready")
 
 	var buf bytes.Buffer
@@ -44,6 +49,11 @@ func run() error {
 	summary := buf.Bytes()
 	fmt.Println(string(summary))
 	// summary is no longer live after fmt.Println, so mutating buf is valid under NLL.
+	//
+	// Buggy without go-borrow (compile-time error[E004]):
+	//   summary := buf.Bytes() // aliases buf's internal []byte backing array
+	//   buf.Reset()            // overwrites/invalidates backing array while summary is live!
+	//   fmt.Println(string(summary))
 	buf.Reset()
 
 	fmt.Println("\n=== 2. File Persistence (os.Create / os.Open with defer Close) ===")
@@ -66,6 +76,13 @@ func run() error {
 	fmt.Println("\n=== 3. Ownership Move into Shared Snapshot Across Goroutines ===")
 	// Explicitly transfer ownership of reloaded into IntoSnapshot; reloaded is
 	// moved and cannot be accessed afterwards.
+	//
+	// Buggy without go-borrow (compile-time error[E001] / [E009]):
+	//   snap := kvstore.IntoSnapshot(own.Move(reloaded))
+	//   _ = kvstore.Count(reloaded.Borrow()) // use-after-move (E001)
+	//   // Or spawning a goroutine capturing a stack borrow:
+	//   ref := store.Borrow()
+	//   go func() { _, _ = kvstore.Get(ref, "status") }() // goroutine borrow escape (E009)
 	var snap own.Shared[map[string]kvstore.Record] = kvstore.IntoSnapshot(own.Move(reloaded))
 	readSnapshotConcurrently(snap, 3)
 
@@ -85,6 +102,9 @@ func readSnapshotConcurrently(snap own.Shared[map[string]kvstore.Record], worker
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			// Buggy without go-borrow (compile-time error[E004] / [E010]):
+			//   workerSnap.Deref()["status"] = kvstore.Record{} // mutates shared map (E004)
+			//   m := workerSnap.Deref(); m["k"] = ...           // shallow-copy alias (E010)
 			svc := workerSnap.Deref()["service"]
 			st := workerSnap.Deref()["status"]
 			fmt.Printf("  [worker %d] service=%s (v%d), status=%s (v%d)\n",
@@ -101,6 +121,9 @@ func runPoolDemo() error {
 	if err != nil {
 		return fmt.Errorf("acquire connection: %w", err)
 	}
+	// Buggy without go-borrow (compile-time error[E008] / [E001]):
+	//   // Forgetting defer conn.Release() leaks the leased connection if Exec fails (E008).
+	//   // Calling conn.Query(...) after conn.Release() fails at runtime with ErrConnReleased (E001).
 	defer conn.Release()
 
 	if err := conn.Exec("SET service = 'billing'"); err != nil {
@@ -108,6 +131,11 @@ func runPoolDemo() error {
 	}
 
 	// Buffer borrows immutably from conn; read it before the next mutating Exec.
+	//
+	// Buggy without go-borrow (compile-time error[E004]):
+	//   buffered := conn.Buffer()
+	//   _ = conn.Exec("SET status = 'ready'") // reallocates/mutates conn's internal buffer
+	//   fmt.Println(string(buffered))         // silently reads stale/corrupted bytes!
 	buffered := conn.Buffer()
 	fmt.Printf("Connection buffer after exec 1: %q\n", string(buffered))
 

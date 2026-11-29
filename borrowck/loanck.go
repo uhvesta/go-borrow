@@ -136,12 +136,14 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		} else {
 			orig = make(map[ir.LoanID]struct{})
 		}
-		orig[s.LoanID] = struct{}{}
+		if s.Target != s.Source && s.LoanID >= 0 {
+			orig[s.LoanID] = struct{}{}
+			st.issuedLoans[s.LoanID] = struct{}{}
+		}
 		for id := range st.origins[s.Source] {
 			orig[id] = struct{}{}
 		}
 		st.origins[s.Target] = orig
-		st.issuedLoans[s.LoanID] = struct{}{}
 
 		var po map[ir.LocalID]struct{}
 		if s.Merge && len(st.paramOrigins[s.Target]) > 0 {
@@ -429,11 +431,56 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 					}
 				}
 
+			case *ir.StmtReborrow:
+				if int(s.Source) >= 0 && int(s.Source) < len(fn.Locals) {
+					srcPlace := ir.LocalPlace(s.Source)
+					if s.Kind == ir.BorrowMut && fn.Locals[s.Source].Kind == ir.KindRef {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot mutably reborrow read-only shared reference %q", srcPlace.Format(fn)),
+						})
+						break
+					}
+					for _, al := range active {
+						if s.Merge && al.holder == s.Target {
+							continue
+						}
+						if !ir.PlacesConflict(al.loan.Borrowed, srcPlace) {
+							continue
+						}
+						if s.Kind == ir.BorrowMut || al.loan.Kind == ir.BorrowMut {
+							var msg string
+							switch {
+							case s.Kind == ir.BorrowMut && al.loan.Kind == ir.BorrowMut:
+								msg = fmt.Sprintf("cannot borrow %q as mutable more than once at a time", srcPlace.Format(fn))
+							case s.Kind == ir.BorrowMut:
+								msg = fmt.Sprintf("cannot borrow %q as mutable because it is also borrowed as immutable", srcPlace.Format(fn))
+							default:
+								msg = fmt.Sprintf("cannot borrow %q as immutable because it is also borrowed as mutable", srcPlace.Format(fn))
+							}
+							emit(Diagnostic{
+								Code:     ErrBorrowConflict,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  msg,
+								Notes:    loanNotes(al, pt),
+							})
+							break
+						}
+					}
+				}
+
 			case *ir.StmtWrite:
 				if int(s.Place.Base) >= 0 && int(s.Place.Base) < len(fn.Locals) {
-					baseKind := fn.Locals[s.Place.Base].Kind
+					baseLocal := fn.Locals[s.Place.Base]
+					baseKind := baseLocal.Kind
+					isReadOnlyRef := baseKind == ir.KindRef && !baseLocal.IsContainer
 					isSharedDerefWrite := baseKind == ir.KindShared && len(s.Place.Projections) > 0 && s.Place.Projections[0].Kind == ir.ProjDeref
-					if baseKind == ir.KindRef || isSharedDerefWrite {
+					if isReadOnlyRef || isSharedDerefWrite {
 						emit(Diagnostic{
 							Code:     ErrMutateWhileBorrowed,
 							Severity: "error",
@@ -530,6 +577,20 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 								Pos:      s.Pos,
 								FuncName: fn.Name,
 								Message:  fmt.Sprintf("cannot move %q while it is borrowed", s.Source.Format(fn)),
+								Notes:    loanNotes(al, pt),
+							})
+							break
+						}
+					}
+				} else if !s.InitOnly {
+					for _, al := range active {
+						if al.loan.Kind == ir.BorrowMut && ir.PlacesConflict(al.loan.Borrowed, s.Source) {
+							emit(Diagnostic{
+								Code:     ErrReadWhileMutBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot read %q while it is mutably borrowed", s.Source.Format(fn)),
 								Notes:    loanNotes(al, pt),
 							})
 							break
@@ -657,12 +718,18 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 					local := fn.Locals[capPlace.Base]
 					switch local.Kind {
 					case ir.KindRef, ir.KindMut:
+						code := ErrGoroutineBorrowEscape
 						msg := fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn))
 						if s.ViaChannel {
 							msg = fmt.Sprintf("cannot send borrowed reference %q over channel", capPlace.Format(fn))
+						} else if s.EscapeCallee == "package global" {
+							code = ErrDanglingBorrow
+							msg = fmt.Sprintf("cannot escape borrowed reference %q into package global", capPlace.Format(fn))
+						} else if s.EscapeCallee != "" {
+							msg = fmt.Sprintf("cannot pass borrowed reference %q to escaping parameter of %s", capPlace.Format(fn), s.EscapeCallee)
 						}
 						emit(Diagnostic{
-							Code:     ErrGoroutineBorrowEscape,
+							Code:     code,
 							Severity: "error",
 							Pos:      s.Pos,
 							FuncName: fn.Name,

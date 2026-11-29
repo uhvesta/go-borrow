@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"go/token"
 	"go/types"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -54,6 +53,14 @@ func ValidatePackageSchema(tpkg *types.Package, reg *schema.Registry) []SchemaIs
 				Package: pkgPath,
 				Symbol:  "type " + typeName,
 				Message: fmt.Sprintf("schema for %q references unresolved type %q", pkgPath, typeName),
+			})
+			continue
+		}
+		if tn.IsAlias() {
+			issues = append(issues, SchemaIssue{
+				Package: pkgPath,
+				Symbol:  "type " + typeName,
+				Message: fmt.Sprintf("schema for %q type %q targets a Go type alias (underlying %q); annotate the concrete target type instead", pkgPath, typeName, types.Unalias(tn.Type()).String()),
 			})
 			continue
 		}
@@ -146,6 +153,23 @@ func ValidatePackageSchema(tpkg *types.Package, reg *schema.Registry) []SchemaIs
 			continue
 		}
 		if sig, ok := mFn.Type().(*types.Signature); ok {
+			// Reject consumer schemas overriding a promoted producer-locked method
+			// (e.g. overriding (*MyFile).Close when Close is promoted from *os.File).
+			if sig.Recv() != nil {
+				declPkg, declType, declPtr := namedRecvInfo(sig.Recv().Type())
+				if declPkg != "" && (declPkg != pkgPath || declType != typeName) {
+					if prodLoc, locked := reg.IsMethodLocked(declPkg, declType, declPtr, methodName); locked {
+						if _, outerLocked := reg.IsMethodLocked(pkgPath, typeName, isPtr, methodName); !outerLocked {
+							issues = append(issues, SchemaIssue{
+								Package: pkgPath,
+								Symbol:  "method " + methodKey,
+								Message: fmt.Sprintf("consumer schema for %q method %q cannot override promoted producer-locked method %s.(%s).%s (declared in %s)", pkgPath, methodKey, declPkg, declType, methodName, prodLoc),
+							})
+							continue
+						}
+					}
+				}
+			}
 			if msg := checkSignatureCompat(pkgPath, "method "+methodKey, ms, sig); msg != "" {
 				issues = append(issues, SchemaIssue{
 					Package: pkgPath,
@@ -194,16 +218,22 @@ func parseMethodKey(key string) (typeName, methodName string, isPtr bool, ok boo
 }
 
 func checkSignatureCompat(pkgPath, label string, fs schema.FuncSpec, sig *types.Signature) string {
-	if len(fs.Params) > 0 {
+	if fs.Params != nil {
 		gotParams := sig.Params().Len()
 		if len(fs.Params) != gotParams {
 			return fmt.Sprintf("schema for %q %s declares %d param(s), but installed signature has %d", pkgPath, label, len(fs.Params), gotParams)
 		}
-		if fs.Params[len(fs.Params)-1].Variadic && !sig.Variadic() {
-			return fmt.Sprintf("schema for %q %s marks last param as variadic, but installed signature is not variadic", pkgPath, label)
+		if len(fs.Params) > 0 {
+			lastVariadic := fs.Params[len(fs.Params)-1].Variadic
+			if lastVariadic && !sig.Variadic() {
+				return fmt.Sprintf("schema for %q %s marks last param as variadic, but installed signature is not variadic", pkgPath, label)
+			}
+			if !lastVariadic && sig.Variadic() {
+				return fmt.Sprintf("schema for %q %s omits variadic on last param, but installed signature is variadic", pkgPath, label)
+			}
 		}
 	}
-	if len(fs.Returns) > 0 {
+	if fs.Returns != nil {
 		gotResults := sig.Results().Len()
 		if len(fs.Returns) != gotResults {
 			return fmt.Sprintf("schema for %q %s declares %d return(s), but installed signature has %d", pkgPath, label, len(fs.Returns), gotResults)
@@ -219,7 +249,7 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 	if workDir == "" {
 		workDir = "."
 	}
-	absWorkDir, err := filepath.Abs(workDir)
+	absWorkDir, err := canonicalPath(workDir)
 	if err != nil {
 		return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
 	}
@@ -232,12 +262,22 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 		return nil, fmt.Errorf("analyzer: load packages: %w", err)
 	}
 
-	reg, err := BuildRegistry(absWorkDir, pkgs, cfg)
+	pkgRegs, defaultReg, err := buildPackageRegistries(absWorkDir, pkgs, cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	// Collect all reachable package paths (targets + transitive imports).
+	// Collect all unique registries (root + any nested .borrow/ registries) and
+	// all reachable package paths (targets + transitive imports + user-declared schema packages).
+	seenRegs := map[*schema.Registry]bool{defaultReg: true}
+	allRegs := []*schema.Registry{defaultReg}
+	for _, pkg := range pkgs {
+		if r := pkgRegs[pkg]; r != nil && !seenRegs[r] {
+			seenRegs[r] = true
+			allRegs = append(allRegs, r)
+		}
+	}
+
 	targetTypes := make(map[string]*types.Package, len(pkgs))
 	byPath := make(map[string]*types.Package)
 	var visit func(tp *types.Package)
@@ -260,14 +300,28 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 		}
 	}
 
-	paths := make([]string, 0, len(byPath))
-	var needDirect []string
-	for p := range byPath {
-		if reg.HasPackage(p) {
-			paths = append(paths, p)
-			if _, isTarget := targetTypes[p]; !isTarget {
-				needDirect = append(needDirect, p)
+	pathSet := make(map[string]bool)
+	userDeclared := make(map[string]bool)
+	for _, r := range allRegs {
+		for p := range byPath {
+			if r.HasPackage(p) {
+				pathSet[p] = true
 			}
+		}
+		for _, up := range r.UserPackages() {
+			if r.HasPackage(up) {
+				pathSet[up] = true
+				userDeclared[up] = true
+			}
+		}
+	}
+
+	paths := make([]string, 0, len(pathSet))
+	var needDirect []string
+	for p := range pathSet {
+		paths = append(paths, p)
+		if _, isTarget := targetTypes[p]; !isTarget {
+			needDirect = append(needDirect, p)
 		}
 	}
 	sort.Strings(paths)
@@ -291,18 +345,38 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 		if tp == nil {
 			tp = byPath[p]
 		}
-		issues := ValidatePackageSchema(tp, reg)
-		if len(issues) == 0 {
+		if tp == nil {
+			if userDeclared[p] {
+				results = append(results, PackageResult{
+					ImportPath: p,
+					Diagnostics: []borrowck.Diagnostic{{
+						Code:     borrowck.ErrInvalidSchemaEntry,
+						Severity: "error",
+						Pos:      token.NoPos,
+						Message:  fmt.Sprintf("schema references unresolved package %q", p),
+					}},
+				})
+			}
 			continue
 		}
-		diags := make([]borrowck.Diagnostic, 0, len(issues))
-		for _, iss := range issues {
-			diags = append(diags, borrowck.Diagnostic{
-				Code:     borrowck.ErrInvalidSchemaEntry,
-				Severity: "error",
-				Pos:      token.NoPos,
-				Message:  iss.Message,
-			})
+		seenMsg := make(map[string]bool)
+		var diags []borrowck.Diagnostic
+		for _, r := range allRegs {
+			for _, iss := range ValidatePackageSchema(tp, r) {
+				if seenMsg[iss.Message] {
+					continue
+				}
+				seenMsg[iss.Message] = true
+				diags = append(diags, borrowck.Diagnostic{
+					Code:     borrowck.ErrInvalidSchemaEntry,
+					Severity: "error",
+					Pos:      token.NoPos,
+					Message:  iss.Message,
+				})
+			}
+		}
+		if len(diags) == 0 {
+			continue
 		}
 		results = append(results, PackageResult{
 			ImportPath:  p,

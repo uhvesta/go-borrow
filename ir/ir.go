@@ -61,16 +61,19 @@ func (k BorrowKind) String() string {
 
 // Local represents a variable, parameter, or compiler-introduced temporary in a Function.
 type Local struct {
-	ID            LocalID
-	Name          string
-	Type          types.Type
-	Kind          OwnershipKind
-	IsParam       bool
-	ConsumedParam bool // true when parameter is declared mode="move" (callee consumes it)
-	IsTemp        bool
-	MustDrop      bool
-	DropMethods   []string
-	Pos           token.Pos
+	ID             LocalID
+	Name           string
+	Type           types.Type
+	Kind           OwnershipKind
+	IsParam        bool
+	ConsumedParam  bool // true when parameter is declared mode="move" (callee consumes it)
+	IsTemp         bool
+	MustDrop       bool
+	MustDropFields []string // struct fields initialized with locally-acquired MustDrop resources
+	HasRef         bool     // true for copy-kind locals whose Go type contains a slice/map/ptr/chan/func/interface
+	IsContainer    bool     // true for local structs/slices/maps/arrays holding Ref/Mut values (not a read-only ref handle itself)
+	DropMethods    []string
+	Pos            token.Pos
 }
 
 // ProjectionKind classifies a step along a Place access path.
@@ -238,8 +241,10 @@ func (*StmtAssign) stmtNode()           {}
 func (s *StmtAssign) Position() token.Pos { return s.Pos }
 
 // StmtInit initializes Target with a fresh owned/copy value (e.g., own.New, os.Open, literal).
+// When IsNil is true, Target is assigned nil (overwriting any live resource without creating a new live handle).
 type StmtInit struct {
 	Target Place
+	IsNil  bool
 	Pos    token.Pos
 }
 
@@ -292,11 +297,12 @@ func (s *StmtWrite) Position() token.Pos { return s.Pos }
 
 // StmtDrop consumes or closes Place (e.g., Drop(), Close(), or deferred Close()).
 type StmtDrop struct {
-	Place    Place
-	Explicit bool
-	Deferred bool
-	Reason   string
-	Pos      token.Pos
+	Place        Place
+	Explicit     bool
+	Deferred     bool
+	ByRefCapture bool // true when deferred via closure capturing variable by reference (`defer func() { f.Close() }()`)
+	Reason       string
+	Pos          token.Pos
 }
 
 func (*StmtDrop) stmtNode()           {}
@@ -312,12 +318,13 @@ type StmtMove struct {
 func (*StmtMove) stmtNode()           {}
 func (s *StmtMove) Position() token.Pos { return s.Pos }
 
-// StmtSpawn represents a `go` statement (or channel send when ViaChannel is true)
-// that escapes places to another goroutine.
+// StmtSpawn represents a `go` statement, channel send (ViaChannel), or call to
+// a schema parameter with escapes=true (EscapeCallee) that escapes places.
 type StmtSpawn struct {
-	Captured   []Place
-	ViaChannel bool
-	Pos        token.Pos
+	Captured     []Place
+	ViaChannel   bool
+	EscapeCallee string
+	Pos          token.Pos
 }
 
 func (*StmtSpawn) stmtNode()           {}

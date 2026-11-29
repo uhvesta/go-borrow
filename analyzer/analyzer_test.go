@@ -1,6 +1,7 @@
 package analyzer_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -1464,5 +1465,729 @@ func Bad(p *int) int {
 	if !hasE013(fromInner) {
 		t.Fatalf("expected E013 when invoked from sub/inner/, got %+v", fromInner)
 	}
+}
+
+func TestPerSymbolSchemaCoverageReport(t *testing.T) {
+	tmpRoot := t.TempDir()
+	extDir := filepath.Join(tmpRoot, "ext")
+	appDir := filepath.Join(tmpRoot, "app")
+	borrowDir := filepath.Join(appDir, ".borrow")
+	for _, d := range []string{extDir, appDir, borrowDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "go.mod"), []byte("module example.org/ext\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extDir, "ext.go"), []byte(`package ext
+
+type Client struct{}
+
+func NewClient() *Client { return &Client{} }
+func (c *Client) Do() {}
+func (c *Client) Extra() {}
+func Uncovered() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.21\n\nrequire example.org/ext v0.0.0\n\nreplace example.org/ext => ../ext\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Consumer annotates only NewClient and (*Client).Do, leaving Uncovered and (*Client).Extra unannotated.
+	if err := os.WriteFile(filepath.Join(borrowDir, "ext.borrow.toml"), []byte(`version = "1"
+
+[packages."example.org/ext".functions.NewClient]
+returns = ["owned"]
+
+[packages."example.org/ext".methods."(*Client).Do"]
+receiver = "ref"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import "example.org/ext"
+
+func Run() {
+	c := ext.NewClient()
+	c.Do()
+	c.Do()
+	c.Extra()
+	ext.Uncovered()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rep, err := analyzer.AnalyzeSchemaCoverage(appDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("AnalyzeSchemaCoverage: %v", err)
+	}
+	if rep.TotalSymbols != 4 || rep.ContractedSymbols != 2 || rep.InferredSymbols != 2 {
+		t.Fatalf("unexpected symbol counts: %+v", rep)
+	}
+	if rep.TotalCalls != 5 || rep.ContractedCalls != 3 || rep.InferredCalls != 2 {
+		t.Fatalf("unexpected call counts: %+v", rep)
+	}
+
+	bySym := make(map[string]analyzer.SymbolCoverageEntry, len(rep.Entries))
+	for _, e := range rep.Entries {
+		bySym[e.Package+"."+e.Symbol] = e
+	}
+	if e := bySym["example.org/ext.NewClient"]; !e.Contracted || e.CallCount != 1 {
+		t.Errorf("expected NewClient contracted (1 call), got %+v", e)
+	}
+	if e := bySym["example.org/ext.(*Client).Do"]; !e.Contracted || e.CallCount != 2 {
+		t.Errorf("expected (*Client).Do contracted (2 calls), got %+v", e)
+	}
+	if e := bySym["example.org/ext.(*Client).Extra"]; e.Contracted || e.CallCount != 1 {
+		t.Errorf("expected (*Client).Extra inferred (1 call), got %+v", e)
+	}
+	if e := bySym["example.org/ext.Uncovered"]; e.Contracted || e.CallCount != 1 {
+		t.Errorf("expected Uncovered inferred (1 call), got %+v", e)
+	}
+	formatted := rep.Format()
+	if !strings.Contains(formatted, "[contract]") || !strings.Contains(formatted, "[inferred]") {
+		t.Errorf("expected formatted report to show [contract] and [inferred], got:\n%s", formatted)
+	}
+}
+
+func TestRedTeamBRound1PolicyAndCoverageHardening(t *testing.T) {
+	// B1: Nested subA/.borrow/ disabling "**" must NOT leak into sibling subB in `./...` or via CWD.
+	t.Run("NestedBorrowIsolatedFromSiblings", func(t *testing.T) {
+		root := t.TempDir()
+		rootBorrow := filepath.Join(root, ".borrow")
+		subA := filepath.Join(root, "subA")
+		subABorrow := filepath.Join(subA, ".borrow")
+		subB := filepath.Join(root, "subB")
+		for _, d := range []string{rootBorrow, subA, subABorrow, subB} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.org/sib\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(rootBorrow, "root.borrow.toml"), []byte("version = \"1\"\n\n[[policies]]\npaths = [\"**\"]\nmode = \"strict\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subABorrow, "local.borrow.toml"), []byte("version = \"1\"\n\n[[policies]]\npaths = [\"**\"]\nmode = \"disabled\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subA, "a.go"), []byte("package subA\n\nimport \"unsafe\"\n\nfunc Ok(p *int) { _ = unsafe.Pointer(p) }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subB, "b.go"), []byte("package subB\n\nimport \"unsafe\"\n\nfunc Bad(p *int) { _ = unsafe.Pointer(p) }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		resAll, err := analyzer.CheckPackages(root, []string{"./..."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages(./...): %v", err)
+		}
+		var subADiags, subBE012, subBE013 int
+		for _, r := range resAll {
+			for _, d := range r.Diagnostics {
+				if r.ImportPath == "example.org/sib/subA" {
+					subADiags++
+				}
+				if r.ImportPath == "example.org/sib/subB" {
+					if d.Code == borrowck.ErrForbiddenUnsafe {
+						subBE012++
+					}
+					if d.Code == borrowck.ErrForbiddenRawPointer {
+						subBE013++
+					}
+				}
+			}
+		}
+		if subADiags != 0 {
+			t.Errorf("expected subA disabled (0 diags), got %d", subADiags)
+		}
+		if subBE012 == 0 || subBE013 == 0 {
+			t.Errorf("expected subB to retain strict E012+E013 despite subA/.borrow/ disabled, got E012=%d E013=%d", subBE012, subBE013)
+		}
+
+		// Also verify invoking from subA against ../subB does not leak subA/.borrow/ into subB.
+		resCross, err := analyzer.CheckPackages(subA, []string{"../subB"}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages(../subB from subA): %v", err)
+		}
+		var crossE012 bool
+		for _, r := range resCross {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrForbiddenUnsafe {
+					crossE012 = true
+				}
+			}
+		}
+		if !crossE012 {
+			t.Errorf("expected E012 on ../subB when invoked from subA, got %+v", resCross)
+		}
+	})
+
+	// B2 & B3: forbid_raw_pointers catches new(T), m.Ptr(), and arbitrary &secret inside BorrowField;
+	// allow_inline_directives=["lifetime"] refuses downgrading own.Own[T] param to ref.
+	t.Run("StrictRawPointersAndLifetimeDirectiveHardening", func(t *testing.T) {
+		reg, err := schema.DefaultRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.LoadTOMLBytes([]byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "strict"
+inline_directives = "deny"
+allow_inline_directives = ["lifetime"]
+`)); err != nil {
+			t.Fatal(err)
+		}
+
+		src := `package strictpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:params=ref,ref returns=ref:param:1
+func Steal(victim own.Own[int], anchor own.Ref[int]) own.Ref[int] {
+	victim.Drop()
+	return anchor
+}
+
+func BypassRaw() {
+	p := new(int)
+	*p = 1
+
+	o := own.New(10)
+	m := o.BorrowMut()
+	raw := m.Ptr()
+	*raw = 20
+
+	ref := o.Borrow()
+	_ = own.BorrowField(ref, func(x *int) *int {
+		secret := 42
+		a := &secret
+		return a
+	})
+}
+`
+		fset := token.NewFileSet()
+		lp, err := loader.LoadSource(fset, "example.org/strictpkg", "strict.go", src, "..")
+		if err != nil {
+			t.Fatalf("LoadSource: %v", err)
+		}
+		res := analyzer.CheckPackage(lp, reg, borrowck.Options{})
+		var e013Count, e015Count int
+		for _, d := range res.Diagnostics {
+			if d.Code == borrowck.ErrForbiddenRawPointer {
+				e013Count++
+			}
+			if d.Code == borrowck.ErrForbiddenInlineDirective {
+				e015Count++
+			}
+		}
+		if e013Count < 3 {
+			t.Errorf("expected at least 3 E013 diagnostics (new(int), m.Ptr(), &secret in BorrowField), got %d: %+v", e013Count, res.Diagnostics)
+		}
+		if e015Count == 0 {
+			t.Errorf("expected E015 rejecting params=ref downgrade on own.Own[int] under lifetime allowlist, got %+v", res.Diagnostics)
+		}
+	})
+
+	// B4 & B5 & B6 & B7 & B8: coverage accuracy, check-schema unresolved pkg & params=[], empty pkg rejected, stdlib sentinel, forbid irreversibility.
+	t.Run("CoverageCheckSchemaEmptyPkgStdlibSentinelAndForbid", func(t *testing.T) {
+		// B6: Empty [packages."..."] rejected by Validate.
+		if err := schema.NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n\n[packages.\"example.org/empty\"]\n")); err == nil {
+			t.Errorf("expected error for empty [packages.\"example.org/empty\"] section")
+		}
+
+		// B7: Consumer file literally named stdlib.borrow.toml cannot silently bypass stdlib producer lock.
+		tmpDir := t.TempDir()
+		fakeStdlib := filepath.Join(tmpDir, "stdlib.borrow.toml")
+		if err := os.WriteFile(fakeStdlib, []byte("version = \"1\"\n\n[packages.\"os\".types.File]\nmode = \"copy\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		regStd, err := schema.DefaultRegistry()
+		if err != nil {
+			t.Fatal(err)
+		}
+		regStd.LockExisting()
+		if err := regStd.LoadFileWithOptions(fakeStdlib, schema.LoadOptions{ForbidOverrideLocked: true}); err == nil {
+			t.Errorf("expected producer-override error when consumer file named stdlib.borrow.toml overrides os.File")
+		}
+
+		// B8: forbid -> disabled -> strict must keep LintForbid.
+		regPol := schema.NewRegistry()
+		if err := regPol.LoadTOMLBytes([]byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "strict"
+inline_directives = "forbid"
+
+[[policies]]
+paths = ["example.org/sub/**"]
+mode = "disabled"
+
+[[policies]]
+paths = ["example.org/sub/**"]
+mode = "strict"
+inline_directives = "allow"
+`)); err != nil {
+			t.Fatal(err)
+		}
+		if got := regPol.ResolvePolicy("example.org/sub", false).InlineDirectives; got != schema.LintForbid {
+			t.Errorf("expected LintForbid to remain irreversible across disabled->strict, got %q", got)
+		}
+
+		// B4 & B5: Coverage handles method expressions, embedded external methods, bound method values,
+		// canonicalizes (T).M/(*T).M, skips disabled packages; CheckSchemas catches misspelled packages & params=[].
+		ws := t.TempDir()
+		extDir := filepath.Join(ws, "ext")
+		appDir := filepath.Join(ws, "app")
+		disDir := filepath.Join(appDir, "dis")
+		borrowDir := filepath.Join(appDir, ".borrow")
+		for _, d := range []string{extDir, appDir, disDir, borrowDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "go.mod"), []byte("module example.org/ext\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "ext.go"), []byte("package ext\n\ntype Client struct{}\nfunc (c *Client) Extra() {}\nfunc Variadic(a int, rest ...string) {}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.21\n\nrequire example.org/ext v0.0.0\n\nreplace example.org/ext => ../ext\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(borrowDir, "pol.borrow.toml"), []byte("version = \"1\"\n\n[[policies]]\npaths = [\"example.org/app/dis/**\"]\nmode = \"disabled\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import (
+	"bytes"
+	"os"
+	"example.org/ext"
+)
+
+type Wrapper struct{ *ext.Client }
+
+func Demo(f *os.File, w Wrapper) {
+	_ = (*os.File).Close(f)
+	closeFn := f.Close
+	_ = closeFn()
+	w.Extra()
+	var b bytes.Buffer
+	_, _ = b.Write(nil)
+	bp := &b
+	_, _ = bp.Write(nil)
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(disDir, "dis.go"), []byte("package dis\n\nimport \"example.org/ext\"\n\nfunc Ignored(c *ext.Client) { c.Extra() }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := analyzer.AnalyzeSchemaCoverage(appDir, []string{"./..."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("AnalyzeSchemaCoverage: %v", err)
+		}
+		byKey := make(map[string]analyzer.SymbolCoverageEntry)
+		for _, e := range rep.Entries {
+			byKey[e.Package+"."+e.Symbol] = e
+		}
+		if e, ok := byKey["os.(*File).Close"]; !ok || !e.Contracted || e.CallCount != 2 || e.Kind != "method" {
+			t.Errorf("expected os.(*File).Close method contracted with 2 calls (method expr + bound method val), got ok=%v %+v", ok, e)
+		}
+		if e, ok := byKey["example.org/ext.(*Client).Extra"]; !ok || e.Contracted || e.CallCount != 1 {
+			t.Errorf("expected embedded ext.(*Client).Extra inferred with 1 call (disabled pkg excluded), got ok=%v %+v", ok, e)
+		}
+		if e, ok := byKey["bytes.(*Buffer).Write"]; !ok || !e.Contracted || e.CallCount != 2 {
+			t.Errorf("expected single canonical bytes.(*Buffer).Write with 2 calls, got ok=%v %+v", ok, e)
+		}
+
+		// B5: CheckSchemas catches misspelled package and explicit params = [] arity mismatch.
+		badSchema := filepath.Join(ws, "bad.borrow.toml")
+		if err := os.WriteFile(badSchema, []byte(`version = "1"
+
+[packages."net/htp".functions.Nope]
+returns = ["copy"]
+
+[packages."example.org/ext".functions.Variadic]
+params = []
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		schemaRes, err := analyzer.CheckSchemas(appDir, []string{"."}, analyzer.Config{SchemaPaths: []string{badSchema}})
+		if err != nil {
+			t.Fatalf("CheckSchemas: %v", err)
+		}
+		var sawUnresolvedPkg, sawParamsMismatch bool
+		for _, sr := range schemaRes {
+			for _, d := range sr.Diagnostics {
+				if strings.Contains(d.Message, "unresolved package \"net/htp\"") {
+					sawUnresolvedPkg = true
+				}
+				if strings.Contains(d.Message, "Variadic") && strings.Contains(d.Message, "0 param(s)") {
+					sawParamsMismatch = true
+				}
+			}
+		}
+		if !sawUnresolvedPkg {
+			t.Errorf("expected E016 for unresolved package net/htp, got %+v", schemaRes)
+		}
+		if !sawParamsMismatch {
+			t.Errorf("expected E016 for ext.Variadic params = [] mismatch, got %+v", schemaRes)
+		}
+	})
+}
+
+func TestRedTeamBRound2PolicySchemaAndCoverage(t *testing.T) {
+	rootDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// B2-1: allow_inline_directives = ["lifetime"] rejects omitted recv/params,
+	// unlinked ref returns, borrows_from on copy, and *own.Own[T] as mut.
+	t.Run("LifetimeDirectiveHardening", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".borrow"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte(fmt.Sprintf(`module example.org/life2
+
+go 1.27.4
+
+require github.com/uhvesta/go-borrow v0.0.0
+
+replace github.com/uhvesta/go-borrow => %s
+`, rootDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".borrow", "policy.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "strict"
+forbid_raw_pointers = false
+inline_directives = "deny"
+allow_inline_directives = ["lifetime"]
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "life.go"), []byte(`package life2
+
+import (
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type Box struct{ x own.Own[int] }
+
+//borrow:returns=ref:receiver
+func (b *Box) Steal(f *os.File, o own.Own[int]) own.Ref[int] {
+	_ = f.Close()
+	o.Drop()
+	return b.x.Borrow()
+}
+
+//borrow:params=ref returns=ref:param:0,ref
+func Untether(r own.Ref[int]) (own.Ref[int], own.Ref[int]) { return r, r }
+
+//borrow:params=mut,mut returns=ref:param:0
+func DropSecond(a, b *own.Own[int]) own.Ref[int] {
+	b.Drop()
+	return a.Borrow()
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		results, err := analyzer.CheckPackages(ws, []string{"."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages: %v", err)
+		}
+		e015 := 0
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrForbiddenInlineDirective {
+					e015++
+				}
+			}
+		}
+		if e015 < 3 {
+			t.Fatalf("expected >=3 E015 rejecting all 3 lifetime bypasses, got %d (%+v)", e015, results)
+		}
+
+		// Schema validation rejects borrows_from on copy returns.
+		badCopyBorrow := schema.NewRegistry()
+		if err := badCopyBorrow.LoadTOMLBytes([]byte(`version = "1"
+[packages."example.org/p".functions.F]
+params = ["ref"]
+returns = ["copy:param:0"]
+`)); err == nil {
+			t.Errorf("expected schema validation error for copy:param:0")
+		}
+	})
+
+	// B2-2 & B2-7: Promoted producer-locked method override rejected (both runtime lookup
+	// and ValidatePackageSchema E016), and Go type aliases rejected in schema validation.
+	t.Run("PromotedLockedMethodAndTypeAliasSchema", func(t *testing.T) {
+		ws := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(ws, ".borrow"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.org/prom\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, ".borrow", "override.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["**"]
+mode = "strict"
+forbid_raw_pointers = false
+
+[packages."example.org/prom".types.FileAlias]
+mode = "copy"
+
+[packages."example.org/prom".methods."(*MyFile).Close"]
+receiver = "ref"
+returns = ["copy"]
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(ws, "prom.go"), []byte(`package prom
+
+import "os"
+
+type FileAlias = os.File
+type MyFile struct{ *os.File }
+
+func UseAfterClose() {
+	raw, err := os.Open("/dev/null")
+	if err != nil {
+		return
+	}
+	mf := &MyFile{File: raw}
+	_ = mf.Close()
+	_, _ = mf.Stat()
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		results, err := analyzer.CheckPackages(ws, []string{"."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages: %v", err)
+		}
+		var sawE001, sawPromotedE016, sawAliasE016 bool
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrUseAfterMove {
+					sawE001 = true
+				}
+				if d.Code == borrowck.ErrInvalidSchemaEntry && strings.Contains(d.Message, "promoted producer-locked") {
+					sawPromotedE016 = true
+				}
+				if d.Code == borrowck.ErrInvalidSchemaEntry && strings.Contains(d.Message, "type alias") {
+					sawAliasE016 = true
+				}
+			}
+		}
+		if !sawE001 || !sawPromotedE016 || !sawAliasE016 {
+			t.Fatalf("expected E001=%v, promoted-E016=%v, alias-E016=%v; got %+v", sawE001, sawPromotedE016, sawAliasE016, results)
+		}
+	})
+
+	// B2-3: forbid_raw_pointers catches own.Mut.Ptr method val/expr, pointer type alias,
+	// helper returning *int, and &s.RawPtr.X in BorrowField while allowing valid BorrowField branches/index.
+	t.Run("ForbidRawPointersHardening", func(t *testing.T) {
+		ws := t.TempDir()
+		helperDir := filepath.Join(ws, "helper")
+		appDir := filepath.Join(ws, "app")
+		borrowDir := filepath.Join(ws, ".borrow")
+		for _, d := range []string{helperDir, appDir, borrowDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte(fmt.Sprintf(`module example.org/rawptr
+
+go 1.27.4
+
+require github.com/uhvesta/go-borrow v0.0.0
+
+replace github.com/uhvesta/go-borrow => %s
+`, rootDir)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(borrowDir, "policy.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["example.org/rawptr/app/**"]
+mode = "strict"
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(helperDir, "helper.go"), []byte(`package helper
+
+type IntPtr = *int
+type Holder struct{ Raw *Inner }
+type Inner struct{ X int }
+
+func AllocInt() *int { v := 1; return &v }
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import (
+	"example.org/rawptr/helper"
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type Pair struct {
+	A   int
+	B   int
+	Arr [2]int
+}
+
+func ValidBorrowField(cond bool) int {
+	p := own.New(Pair{A: 1, B: 2, Arr: [2]int{3, 4}})
+	r1 := own.BorrowField(p.Borrow(), func(s *Pair) *int {
+		if cond {
+			return &s.A
+		}
+		return &s.Arr[0]
+	})
+	return r1.Deref()
+}
+
+func BadRawPtrBypasses(x helper.IntPtr) int {
+	_ = x
+	o := own.New(10)
+	m := o.BorrowMut()
+	getPtr := m.Ptr
+	p := getPtr()
+	*p = 99
+	q := helper.AllocInt()
+	_ = q
+	h := own.New(helper.Holder{})
+	_ = own.BorrowField(h.Borrow(), func(s *helper.Holder) *int {
+		return &s.Raw.X
+	})
+	return *p
+}
+`), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		results, err := analyzer.CheckPackages(ws, []string{"./app"}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages: %v", err)
+		}
+		e013 := 0
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrForbiddenRawPointer {
+					e013++
+					if strings.Contains(d.Message, "Pair") {
+						t.Errorf("unexpected E013 on ValidBorrowField: %s", d.Message)
+					}
+				}
+			}
+		}
+		if e013 < 4 {
+			t.Fatalf("expected >=4 E013 diagnostics (alias param, m.Ptr method val, AllocInt, &s.Raw.X), got %d (%+v)", e013, results)
+		}
+	})
+
+	// B2-4 & B2-5 & B2-6: Coverage cross-package leak + embedded external interface + var binding,
+	// symlinked workspace root discovery, and irreversible forbid not downgraded by severity="warning".
+	t.Run("CoverageSymlinkAndForbidWarning", func(t *testing.T) {
+		ws := t.TempDir()
+		realApp := filepath.Join(ws, "real_app")
+		linkApp := filepath.Join(ws, "link_app")
+		extDir := filepath.Join(ws, "ext")
+		subA := filepath.Join(realApp, "subA")
+		subB := filepath.Join(realApp, "subB")
+		for _, d := range []string{extDir, filepath.Join(realApp, ".borrow"), filepath.Join(subA, ".borrow"), subB} {
+			if err := os.MkdirAll(d, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(realApp, linkApp); err != nil {
+			t.Skipf("symlink not supported: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "go.mod"), []byte("module example.org/ext2\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(extDir, "ext.go"), []byte("package ext2\n\nfunc DoWork() {}\ntype Runner interface{ Run() }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(realApp, "go.mod"), []byte("module example.org/cov2\n\ngo 1.21\n\nrequire example.org/ext2 v0.0.0\n\nreplace example.org/ext2 => ../ext\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Root borrow.toml annotating an external dependency (tests Tier 3b SkipOutOfModule via symlink!).
+		if err := os.WriteFile(filepath.Join(realApp, "borrow.toml"), []byte("version = \"1\"\n\n[packages.\"example.org/ext2\".types.Runner]\nmode = \"copy\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		// Root .borrow/policy.borrow.toml sets forbid; subA/.borrow/ tries severity="warning" + annotates ext2.DoWork.
+		if err := os.WriteFile(filepath.Join(realApp, ".borrow", "policy.borrow.toml"), []byte("version = \"1\"\n\n[[policies]]\npaths = [\"**\"]\nmode = \"strict\"\nforbid_raw_pointers = false\nforbid_unannotated_imports = false\ninline_directives = \"forbid\"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subA, ".borrow", "local.borrow.toml"), []byte("version = \"1\"\n\n[[policies]]\npaths = [\"example.org/cov2/subA/**\"]\nseverity = \"warning\"\n\n[packages.\"example.org/ext2\".functions.DoWork]\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subA, "a.go"), []byte("package subA\n\nimport \"example.org/ext2\"\n\n//borrow:copy\ntype Forbidden struct{}\n\nfunc A() { var fn = ext2.DoWork; fn() }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(subB, "b.go"), []byte("package subB\n\nimport \"example.org/ext2\"\n\ntype LocalStream interface{ ext2.Runner }\n\nfunc B(ls LocalStream) { ext2.DoWork(); ext2.DoWork(); ls.Run() }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		// CheckPackages invoked through symlinked path linkApp must discover subA/.borrow/
+		// without crashing on root borrow.toml, and must keep E015 at severity="error"!
+		results, err := analyzer.CheckPackages(linkApp, []string{"./..."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("CheckPackages via symlink: %v", err)
+		}
+		var sawForbidError bool
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrForbiddenInlineDirective {
+					if d.Severity != "error" {
+						t.Errorf("expected irreversible E015 to remain severity=error under severity=warning, got %q", d.Severity)
+					}
+					sawForbidError = true
+				}
+			}
+		}
+		if !sawForbidError {
+			t.Fatalf("expected E015 error in subA, got %+v", results)
+		}
+
+		// AnalyzeSchemaCoverage via symlink: subA has 1 contracted DoWork call (via var fn),
+		// subB has 2 inferred DoWork calls + 1 inferred embedded ext2.Runner.Run call.
+		rep, err := analyzer.AnalyzeSchemaCoverage(linkApp, []string{"./..."}, analyzer.Config{})
+		if err != nil {
+			t.Fatalf("AnalyzeSchemaCoverage via symlink: %v", err)
+		}
+		if rep.ContractedCalls != 1 || rep.InferredCalls != 3 {
+			t.Fatalf("expected ContractedCalls=1, InferredCalls=3 (no cross-pkg leak, embedded iface counted, var binding counted), got %+v", rep)
+		}
+		byKey := make(map[string]analyzer.SymbolCoverageEntry)
+		for _, e := range rep.Entries {
+			byKey[e.Package+"."+e.Symbol] = e
+		}
+		if e, ok := byKey["example.org/ext2.DoWork"]; !ok || e.Contracted || e.CallCount != 3 {
+			t.Errorf("expected ext2.DoWork partially-inferred (Contracted=false, CallCount=3), got ok=%v %+v", ok, e)
+		}
+		if e, ok := byKey["example.org/ext2.(Runner).Run"]; !ok || e.Contracted || e.CallCount != 1 {
+			t.Errorf("expected embedded external interface ext2.(Runner).Run inferred with 1 call, got ok=%v %+v", ok, e)
+		}
+	})
 }
 

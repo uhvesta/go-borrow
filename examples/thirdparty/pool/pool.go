@@ -3,6 +3,24 @@
 //
 // Ownership, borrowing, and must-drop resource semantics for this package are
 // declared externally in the companion pool.borrow.toml schema file.
+//
+// Buggy caller patterns that go-borrow catches via pool.borrow.toml without
+// modifying this package:
+//
+//	// 1. Leaked connection on early return (error[E008]):
+//	conn, err := p.Acquire()
+//	if err != nil { return err }
+//	if err := conn.Exec("..."); err != nil { return err } // forgot conn.Release()!
+//	_ = conn.Release()
+//
+//	// 2. Use-after-release (error[E001]):
+//	_ = conn.Release()
+//	_, _ = conn.Query("SELECT 1") // runtime ErrConnReleased, caught statically as E001
+//
+//	// 3. Mutating Conn while holding an aliased Buffer() slice (error[E004]):
+//	b := conn.Buffer()
+//	_ = conn.Exec("more") // overwrites/reallocates b's backing array
+//	_ = string(b)
 package pool
 
 import (

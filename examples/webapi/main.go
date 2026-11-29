@@ -26,9 +26,16 @@ func main() {
 		logger.Error("failed to open database", "error", err)
 		os.Exit(1)
 	}
+	// Buggy without go-borrow (compile-time error[E008]):
+	//   Omitting `defer db.Close()` leaks the database pool on error exits
+	//   (e.g. if NewTaskService fails below).
 	defer db.Close()
 	db.SetMaxOpenConns(1)
 
+	// Buggy without go-borrow (data race / compile-time error[E013] in handlers):
+	//   Passing a raw mutable `*service.Config` to concurrent HTTP handlers lets
+	//   one handler mutate settings while another reads them; own.Shared[Config]
+	//   enforces read-only sharing across goroutines.
 	cfg := own.NewShared(service.Config{MaxTitleLen: 120})
 	svc, err := service.NewTaskService(db, cfg)
 	if err != nil {

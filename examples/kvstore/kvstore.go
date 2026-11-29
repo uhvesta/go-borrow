@@ -34,6 +34,15 @@ func NewStore() own.Own[Store] {
 
 // Put inserts or updates key with val through an exclusive mutable borrow,
 // incrementing the record's Version on each write.
+//
+// Buggy without go-borrow (compile-time error[E011] / [E001]):
+//
+//	var leaked *Store
+//	own.WithMutDo(s, func(st *Store) { leaked = st }) // raw pointer escapes borrow scope (E011)
+//	// Or aliasing a mutable borrow:
+//	s2 := s
+//	Put(s, "a", "1")  // use of moved exclusive Mut handle (E001)
+//	Put(s2, "b", "2")
 func Put(s own.Mut[Store], key, val string) {
 	own.WithMutDo(s, func(st *Store) {
 		if st.data == nil {
@@ -83,10 +92,18 @@ func SaveToFile(s own.Ref[Store], path string) error {
 	if err != nil {
 		return fmt.Errorf("kvstore: create %q: %w", path, err)
 	}
+	// Buggy without go-borrow (compile-time error[E008]):
+	//   // Calling f.Close() only at the end of the function leaks the file
+	//   // descriptor whenever f.Write returns an error (caught under -strict-drops).
 	defer f.Close()
 
 	// payload borrows immutably from buf; its last use is f.Write(payload),
 	// after which NLL releases the borrow so buf.Reset() is safe.
+	//
+	// Buggy without go-borrow (compile-time error[E004]):
+	//   payload := buf.Bytes()
+	//   buf.Reset()              // mutates buf while payload aliases its backing slice!
+	//   _, _ = f.Write(payload)  // writes corrupted/overwritten bytes to disk
 	payload := buf.Bytes()
 	if _, err := f.Write(payload); err != nil {
 		return fmt.Errorf("kvstore: write %q: %w", path, err)
@@ -122,6 +139,12 @@ func LoadFromFile(path string) (own.Own[Store], error) {
 
 // IntoSnapshot consumes ownership of s and returns a thread-safe immutable
 // Shared handle containing a snapshot of all records.
+//
+// Buggy without go-borrow (compile-time error[E001]):
+//
+//	alias := snapshot
+//	sh := own.NewShared(snapshot)
+//	alias["evil"] = Record{} // mutates map behind supposedly immutable Shared handle (E001)
 func IntoSnapshot(s own.Own[Store]) own.Shared[map[string]Record] {
 	inner := s.IntoInner()
 	snapshot := make(map[string]Record, len(inner.data))

@@ -26,21 +26,33 @@ type placeState struct {
 }
 
 type moveState struct {
-	places       map[string]placeState
-	deferredDrop map[ir.LocalID]bool
+	places             map[string]placeState
+	deferredDrop       map[ir.LocalID]bool
+	deferredDropPlaces map[string]bool       // projected places covered by a defer (e.g. defer b.F1.Close())
+	mayDeferredDrop    map[ir.LocalID]string // non-empty deferred drop reason when a defer drop may run on exit
+	deferredByRef      map[ir.LocalID]string // deferred drop from a closure capturing local by reference
+	aliases            map[ir.LocalID]map[ir.LocalID]struct{}
 }
 
 func newMoveState() moveState {
 	return moveState{
-		places:       make(map[string]placeState),
-		deferredDrop: make(map[ir.LocalID]bool),
+		places:             make(map[string]placeState),
+		deferredDrop:       make(map[ir.LocalID]bool),
+		deferredDropPlaces: make(map[string]bool),
+		mayDeferredDrop:    make(map[ir.LocalID]string),
+		deferredByRef:      make(map[ir.LocalID]string),
+		aliases:            make(map[ir.LocalID]map[ir.LocalID]struct{}),
 	}
 }
 
 func cloneMoveState(s moveState) moveState {
 	dst := moveState{
-		places:       make(map[string]placeState, len(s.places)),
-		deferredDrop: make(map[ir.LocalID]bool, len(s.deferredDrop)),
+		places:             make(map[string]placeState, len(s.places)),
+		deferredDrop:       make(map[ir.LocalID]bool, len(s.deferredDrop)),
+		deferredDropPlaces: make(map[string]bool, len(s.deferredDropPlaces)),
+		mayDeferredDrop:    make(map[ir.LocalID]string, len(s.mayDeferredDrop)),
+		deferredByRef:      make(map[ir.LocalID]string, len(s.deferredByRef)),
+		aliases:            make(map[ir.LocalID]map[ir.LocalID]struct{}, len(s.aliases)),
 	}
 	for k, v := range s.places {
 		dst.places[k] = v
@@ -48,11 +60,23 @@ func cloneMoveState(s moveState) moveState {
 	for k, v := range s.deferredDrop {
 		dst.deferredDrop[k] = v
 	}
+	for k, v := range s.deferredDropPlaces {
+		dst.deferredDropPlaces[k] = v
+	}
+	for k, v := range s.mayDeferredDrop {
+		dst.mayDeferredDrop[k] = v
+	}
+	for k, v := range s.deferredByRef {
+		dst.deferredByRef[k] = v
+	}
+	for k, set := range s.aliases {
+		dst.aliases[k] = copyLocalSet(set)
+	}
 	return dst
 }
 
 func moveStateEqual(a, b moveState) bool {
-	if len(a.places) != len(b.places) || len(a.deferredDrop) != len(b.deferredDrop) {
+	if len(a.places) != len(b.places) || len(a.deferredDrop) != len(b.deferredDrop) || len(a.deferredDropPlaces) != len(b.deferredDropPlaces) || len(a.mayDeferredDrop) != len(b.mayDeferredDrop) || len(a.deferredByRef) != len(b.deferredByRef) || len(a.aliases) != len(b.aliases) {
 		return false
 	}
 	for k, va := range a.places {
@@ -66,11 +90,37 @@ func moveStateEqual(a, b moveState) bool {
 			return false
 		}
 	}
+	for k, va := range a.deferredDropPlaces {
+		if vb, ok := b.deferredDropPlaces[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, va := range a.mayDeferredDrop {
+		if vb, ok := b.mayDeferredDrop[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, va := range a.deferredByRef {
+		if vb, ok := b.deferredByRef[k]; !ok || va != vb {
+			return false
+		}
+	}
+	for k, setA := range a.aliases {
+		setB, ok := b.aliases[k]
+		if !ok || !localSetEqual(setA, setB) {
+			return false
+		}
+	}
 	return true
 }
 
 func isLocalMayBeLive(s moveState, id ir.LocalID) bool {
 	ps, ok := s.places[ir.LocalPlace(id).Key()]
+	return ok && ps.mayBeLive
+}
+
+func isPlaceKeyMayBeLive(s moveState, key string) bool {
+	ps, ok := s.places[key]
 	return ok && ps.mayBeLive
 }
 
@@ -112,6 +162,52 @@ func joinMoveState(a, b moveState) moveState {
 		bCovered := b.deferredDrop[id] || !isLocalMayBeLive(b, id)
 		if aCovered && bCovered && (a.deferredDrop[id] || b.deferredDrop[id]) {
 			res.deferredDrop[id] = true
+		}
+	}
+	deferPlaceKeys := make(map[string]struct{}, len(a.deferredDropPlaces)+len(b.deferredDropPlaces))
+	for k := range a.deferredDropPlaces {
+		deferPlaceKeys[k] = struct{}{}
+	}
+	for k := range b.deferredDropPlaces {
+		deferPlaceKeys[k] = struct{}{}
+	}
+	for k := range deferPlaceKeys {
+		aCov := a.deferredDropPlaces[k] || !isPlaceKeyMayBeLive(a, k)
+		bCov := b.deferredDropPlaces[k] || !isPlaceKeyMayBeLive(b, k)
+		if aCov && bCov && (a.deferredDropPlaces[k] || b.deferredDropPlaces[k]) {
+			res.deferredDropPlaces[k] = true
+		}
+	}
+	for id, v := range a.mayDeferredDrop {
+		if v != "" {
+			res.mayDeferredDrop[id] = v
+		}
+	}
+	for id, v := range b.mayDeferredDrop {
+		if v != "" && res.mayDeferredDrop[id] == "" {
+			res.mayDeferredDrop[id] = v
+		}
+	}
+	for id, v := range a.deferredByRef {
+		if v != "" {
+			res.deferredByRef[id] = v
+		}
+	}
+	for id, v := range b.deferredByRef {
+		if v != "" && res.deferredByRef[id] == "" {
+			res.deferredByRef[id] = v
+		}
+	}
+	for id, set := range a.aliases {
+		res.aliases[id] = copyLocalSet(set)
+	}
+	for id, set := range b.aliases {
+		if _, ok := res.aliases[id]; !ok {
+			res.aliases[id] = copyLocalSet(set)
+		} else {
+			for peer := range set {
+				res.aliases[id][peer] = struct{}{}
+			}
 		}
 	}
 
@@ -176,15 +272,65 @@ func joinPlaceState(a, b placeState) placeState {
 	return out
 }
 
+func clearAliases(s *moveState, id ir.LocalID) {
+	peers, ok := s.aliases[id]
+	if !ok {
+		return
+	}
+	for peer := range peers {
+		if pset, exists := s.aliases[peer]; exists {
+			delete(pset, id)
+			if len(pset) == 0 {
+				delete(s.aliases, peer)
+			}
+		}
+	}
+	delete(s.aliases, id)
+}
+
+func addAlias(s *moveState, dst, src ir.LocalID) {
+	if dst == src {
+		return
+	}
+	group := []ir.LocalID{src}
+	for peer := range s.aliases[src] {
+		if peer != dst {
+			group = append(group, peer)
+		}
+	}
+	if _, ok := s.aliases[dst]; !ok {
+		s.aliases[dst] = make(map[ir.LocalID]struct{}, len(group))
+	}
+	for _, member := range group {
+		s.aliases[dst][member] = struct{}{}
+		if _, ok := s.aliases[member]; !ok {
+			s.aliases[member] = make(map[ir.LocalID]struct{}, 1)
+		}
+		s.aliases[member][dst] = struct{}{}
+	}
+}
+
 func markInit(s *moveState, p ir.Place) {
 	if len(p.Projections) == 0 {
-		// Re-initializing the whole local clears sub-place states and prior deferred drop.
+		// Re-initializing the whole local clears sub-place states and prior
+		// value-captured deferred drops. A by-reference closure defer still
+		// observes the reassigned variable on exit, so keep mayDeferredDrop.
 		for k, ps := range s.places {
 			if ps.place.Base == p.Base && len(ps.place.Projections) > 0 {
 				delete(s.places, k)
+				delete(s.deferredDropPlaces, k)
 			}
 		}
-		delete(s.deferredDrop, p.Base)
+		if s.deferredByRef[p.Base] == "" {
+			delete(s.deferredDrop, p.Base)
+			delete(s.mayDeferredDrop, p.Base)
+		} else {
+			s.deferredDrop[p.Base] = true
+			s.mayDeferredDrop[p.Base] = s.deferredByRef[p.Base]
+		}
+		clearAliases(s, p.Base)
+	} else {
+		delete(s.deferredDropPlaces, p.Key())
 	}
 	s.places[p.Key()] = placeState{
 		status:    statusInit,
@@ -236,10 +382,22 @@ func isOwnedLocal(fn *ir.Function, id ir.LocalID) bool {
 	return int(id) >= 0 && int(id) < len(fn.Locals) && fn.Locals[id].Kind == ir.KindOwned
 }
 
+func isOwnedOrMutLocal(fn *ir.Function, id ir.LocalID) bool {
+	if int(id) < 0 || int(id) >= len(fn.Locals) {
+		return false
+	}
+	k := fn.Locals[id].Kind
+	return k == ir.KindOwned || k == ir.KindMut
+}
+
 func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 	switch st := stmt.(type) {
 	case *ir.StmtInit:
-		markInit(s, st.Target)
+		if st.IsNil {
+			markMoved(s, st.Target, st.Pos, "assigned nil")
+		} else {
+			markInit(s, st.Target)
+		}
 	case *ir.StmtAssign:
 		if !st.InitOnly && st.IsMove {
 			markMoved(s, st.Source, st.Pos, "moved")
@@ -247,15 +405,44 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 		if len(st.Target.Projections) == 0 {
 			markInit(s, st.Target)
 		}
+		if !st.InitOnly && !st.IsMove && st.Source.Base != st.Target.Base {
+			if int(st.Source.Base) >= 0 && int(st.Source.Base) < len(fn.Locals) && fn.Locals[st.Source.Base].HasRef {
+				addAlias(s, st.Target.Base, st.Source.Base)
+			}
+		}
 	case *ir.StmtMove:
 		reason := st.Reason
 		if reason == "" {
 			reason = "moved"
 		}
 		markMoved(s, st.Place, st.Pos, reason)
+		if st.Reason == "own.NewShared()" && len(st.Place.Projections) == 0 {
+			if peers, ok := s.aliases[st.Place.Base]; ok {
+				peerIDs := make([]ir.LocalID, 0, len(peers))
+				for pid := range peers {
+					peerIDs = append(peerIDs, pid)
+				}
+				sort.Slice(peerIDs, func(i, j int) bool { return peerIDs[i] < peerIDs[j] })
+				for _, pid := range peerIDs {
+					markMoved(s, ir.LocalPlace(pid), st.Pos, "aliased by own.NewShared()")
+				}
+			}
+		}
 	case *ir.StmtDrop:
 		if st.Deferred {
-			s.deferredDrop[st.Place.Base] = true
+			reason := st.Reason
+			if reason == "" {
+				reason = "defer drop"
+			}
+			if len(st.Place.Projections) == 0 {
+				s.deferredDrop[st.Place.Base] = true
+				s.mayDeferredDrop[st.Place.Base] = reason
+				if st.ByRefCapture {
+					s.deferredByRef[st.Place.Base] = reason
+				}
+			} else {
+				s.deferredDropPlaces[st.Place.Key()] = true
+			}
 		} else {
 			reason := st.Reason
 			if reason == "" {
@@ -269,17 +456,31 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 		markInit(s, ir.LocalPlace(st.Target))
 	case *ir.StmtReturn:
 		for _, v := range st.Values {
-			if isOwnedLocal(fn, v.Base) {
+			if isOwnedOrMutLocal(fn, v.Base) {
 				markMoved(s, v, st.Pos, "returned")
+			}
+		}
+	case *ir.StmtSpawn:
+		if !st.ViaChannel && st.EscapeCallee == "" {
+			for _, capPlace := range st.Captured {
+				if isOwnedLocal(fn, capPlace.Base) {
+					// Ownership transferred to the spawned goroutine satisfies MustDrop
+					// while loanck reports E009 if the caller uses capPlace afterward.
+					s.deferredDrop[capPlace.Base] = true
+				}
 			}
 		}
 	case *ir.StmtStorageDead:
 		for k, ps := range s.places {
 			if ps.place.Base == st.Local {
 				delete(s.places, k)
+				delete(s.deferredDropPlaces, k)
 			}
 		}
 		delete(s.deferredDrop, st.Local)
+		delete(s.mayDeferredDrop, st.Local)
+		delete(s.deferredByRef, st.Local)
+		clearAliases(s, st.Local)
 	}
 }
 
@@ -413,7 +614,7 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 		if !l.MustDrop || l.IsParam || l.IsTemp {
 			return
 		}
-		if isLocalMayBeLive(cur, l.ID) && !cur.deferredDrop[l.ID] {
+		if isLocalMayBeLive(cur, l.ID) && (!cur.deferredDrop[l.ID] || cur.deferredByRef[l.ID] != "") {
 			name := l.Name
 			if name == "" {
 				name = fmt.Sprintf("_%d", l.ID)
@@ -461,6 +662,15 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 							})
 						}
 					}
+					if st.IsMove && cur.mayDeferredDrop[st.Source.Base] != "" {
+						emit(Diagnostic{
+							Code:     ErrUseAfterMove,
+							Severity: "error",
+							Pos:      st.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot move %q: a deferred drop will close it on function exit", st.Source.Format(fn)),
+						})
+					}
 					if !(len(st.Source.Projections) == 0 && st.Source.Base == st.Target.Base) {
 						checkOverwriteMustDrop(cur, st.Target, st.Pos)
 					}
@@ -474,6 +684,14 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 						FuncName: fn.Name,
 						Message:  fmt.Sprintf("cannot move %q: value was already %s", st.Place.Format(fn), moveVerb(ps)),
 						Notes:    makeMoveNote(ps),
+					})
+				} else if cur.mayDeferredDrop[st.Place.Base] != "" {
+					emit(Diagnostic{
+						Code:     ErrUseAfterMove,
+						Severity: "error",
+						Pos:      st.Pos,
+						FuncName: fn.Name,
+						Message:  fmt.Sprintf("cannot move %q: a deferred drop will close it on function exit", st.Place.Format(fn)),
 					})
 				}
 			case *ir.StmtDrop:
@@ -497,6 +715,14 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 							Notes:    makeMoveNote(ps),
 						})
 					}
+				} else if !st.Deferred && cur.mayDeferredDrop[st.Place.Base] != "" && !isIdempotentDeferRollbackCommit(cur.mayDeferredDrop[st.Place.Base], st.Reason) {
+					emit(Diagnostic{
+						Code:     ErrDoubleMove,
+						Severity: "error",
+						Pos:      st.Pos,
+						FuncName: fn.Name,
+						Message:  fmt.Sprintf("cannot drop %q: a deferred drop is already scheduled", st.Place.Format(fn)),
+					})
 				}
 			case *ir.StmtRead:
 				if ps, moved := findMovedConflict(cur, st.Place); moved {
@@ -531,17 +757,79 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 						Notes:    makeMoveNote(ps),
 					})
 				}
-			case *ir.StmtReturn:
-				for _, v := range st.Values {
-					if ps, moved := findMovedConflict(cur, v); moved {
+			case *ir.StmtReborrow:
+				srcPlace := ir.LocalPlace(st.Source)
+				if ps, moved := findMovedConflict(cur, srcPlace); moved {
+					emit(Diagnostic{
+						Code:     ErrUseAfterMove,
+						Severity: "error",
+						Pos:      st.Pos,
+						FuncName: fn.Name,
+						Message:  fmt.Sprintf("cannot reborrow moved value %q", srcPlace.Format(fn)),
+						Notes:    makeMoveNote(ps),
+					})
+				}
+			case *ir.StmtSpawn:
+				for _, capPlace := range st.Captured {
+					if ps, moved := findMovedConflict(cur, capPlace); moved {
 						emit(Diagnostic{
 							Code:     ErrUseAfterMove,
 							Severity: "error",
 							Pos:      st.Pos,
 							FuncName: fn.Name,
-							Message:  fmt.Sprintf("cannot return moved value %q", v.Format(fn)),
+							Message:  fmt.Sprintf("cannot capture moved value %q in goroutine", capPlace.Format(fn)),
 							Notes:    makeMoveNote(ps),
 						})
+					} else if !st.ViaChannel && st.EscapeCallee == "" && cur.mayDeferredDrop[capPlace.Base] != "" {
+						emit(Diagnostic{
+							Code:     ErrGoroutineBorrowEscape,
+							Severity: "error",
+							Pos:      st.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot capture %q in goroutine while a deferred drop will close it on return", capPlace.Format(fn)),
+						})
+					}
+				}
+			case *ir.StmtReturn:
+				retState := cloneMoveState(cur)
+				for _, v := range st.Values {
+					if ps, moved := findMovedConflict(retState, v); moved {
+						if ps.status == statusMoved && (ps.reason == "unacquired on error path" || ps.reason == "assigned nil") {
+							continue
+						}
+						if ps.reason == "returned" && ps.pos == st.Pos {
+							emit(Diagnostic{
+								Code:     ErrDoubleMove,
+								Severity: "error",
+								Pos:      st.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot return %q more than once", v.Format(fn)),
+								Notes:    makeMoveNote(ps),
+							})
+						} else {
+							emit(Diagnostic{
+								Code:     ErrUseAfterMove,
+								Severity: "error",
+								Pos:      st.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot return moved value %q", v.Format(fn)),
+								Notes:    makeMoveNote(ps),
+							})
+						}
+						continue
+					}
+					if cur.mayDeferredDrop[v.Base] != "" {
+						emit(Diagnostic{
+							Code:     ErrUseAfterMove,
+							Severity: "error",
+							Pos:      st.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot return %q because a deferred drop will close it before returning to caller", v.Format(fn)),
+						})
+						continue
+					}
+					if isOwnedOrMutLocal(fn, v.Base) {
+						markMoved(&retState, v, st.Pos, "returned")
 					}
 				}
 			}
@@ -549,35 +837,53 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 			applyMoveStmt(&cur, fn, stmt)
 		}
 
-		// Check MustDrop locals at TermReturn blocks when StrictDrops is enabled.
+		// Check MustDrop locals and struct fields at TermReturn blocks when StrictDrops is enabled.
 		if opts.StrictDrops {
 			if _, isRet := b.Term.(*ir.TermReturn); isRet {
 				for _, l := range fn.Locals {
-					if !l.MustDrop || l.IsParam || seenLeakLocal[l.ID] {
+					if l.IsParam {
 						continue
 					}
-					if isLocalMayBeLive(cur, l.ID) && !cur.deferredDrop[l.ID] {
-						seenLeakLocal[l.ID] = true
-						pos := l.Pos
-						if !pos.IsValid() {
-							pos = fn.Pos
+					if l.MustDrop && !seenLeakLocal[l.ID] {
+						if isLocalMayBeLive(cur, l.ID) && !cur.deferredDrop[l.ID] {
+							seenLeakLocal[l.ID] = true
+							pos := l.Pos
+							if !pos.IsValid() {
+								pos = fn.Pos
+							}
+							name := l.Name
+							if name == "" {
+								name = fmt.Sprintf("_%d", l.ID)
+							}
+							var notes []Note
+							if ps, ok := cur.places[ir.LocalPlace(l.ID).Key()]; ok && ps.status == statusMaybeMoved {
+								notes = makeMoveNote(ps)
+							}
+							diags = append(diags, Diagnostic{
+								Code:     ErrMustDropLeak,
+								Severity: "error",
+								Pos:      pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("owned resource %q must be closed, dropped, moved, or returned on every exit path", name),
+								Notes:    notes,
+							})
 						}
-						name := l.Name
-						if name == "" {
-							name = fmt.Sprintf("_%d", l.ID)
+					}
+					for _, fieldName := range l.MustDropFields {
+						fp := ir.LocalPlace(l.ID).WithField(fieldName)
+						if isPlaceKeyMayBeLive(cur, fp.Key()) && !cur.deferredDrop[l.ID] && !cur.deferredDropPlaces[fp.Key()] {
+							pos := l.Pos
+							if !pos.IsValid() {
+								pos = fn.Pos
+							}
+							emit(Diagnostic{
+								Code:     ErrMustDropLeak,
+								Severity: "error",
+								Pos:      pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("owned resource %q must be closed, dropped, moved, or returned on every exit path", fp.Format(fn)),
+							})
 						}
-						var notes []Note
-						if ps, ok := cur.places[ir.LocalPlace(l.ID).Key()]; ok && ps.status == statusMaybeMoved {
-							notes = makeMoveNote(ps)
-						}
-						diags = append(diags, Diagnostic{
-							Code:     ErrMustDropLeak,
-							Severity: "error",
-							Pos:      pos,
-							FuncName: fn.Name,
-							Message:  fmt.Sprintf("owned resource %q must be closed, dropped, moved, or returned on every exit path", name),
-							Notes:    notes,
-						})
 					}
 				}
 			}
@@ -596,4 +902,10 @@ func moveVerb(ps placeState) string {
 		return "possibly " + verb
 	}
 	return verb
+}
+
+// isIdempotentDeferRollbackCommit recognizes Go's idiomatic `defer tx.Rollback()`
+// followed by `tx.Commit()`, where Rollback is a documented no-op after Commit.
+func isIdempotentDeferRollbackCommit(deferReason, explicitReason string) bool {
+	return deferReason == "defer Rollback()" && explicitReason == "Commit()"
 }

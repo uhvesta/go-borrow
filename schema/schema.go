@@ -155,18 +155,20 @@ type LoadOptions struct {
 // packages. Later loads override earlier ones on a per-symbol / per-path basis
 // unless symbols have been locked via LockExisting.
 type Registry struct {
-	packages map[string]*PackageSpec
-	policies []PolicyRule
-	origins  map[string]string
-	locked   map[string]string
+	packages     map[string]*PackageSpec
+	policies     []PolicyRule
+	origins      map[string]string
+	locked       map[string]string
+	userPackages map[string]bool // packages declared outside embedded stdlib
 }
 
 // NewRegistry returns an empty Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		packages: make(map[string]*PackageSpec),
-		origins:  make(map[string]string),
-		locked:   make(map[string]string),
+		packages:     make(map[string]*PackageSpec),
+		origins:      make(map[string]string),
+		locked:       make(map[string]string),
+		userPackages: make(map[string]bool),
 	}
 }
 
@@ -214,6 +216,20 @@ func (r *Registry) LockExisting() {
 	}
 }
 
+// IsMethodLocked reports whether the given method was defined by a producer
+// (locked via LockExisting) and returns its declared origin if locked.
+func (r *Registry) IsMethodLocked(pkgPath, typeName string, isPtr bool, methodName string) (string, bool) {
+	if r == nil || len(r.locked) == 0 {
+		return "", false
+	}
+	key := fmt.Sprintf("(%s).%s", typeName, methodName)
+	if isPtr {
+		key = fmt.Sprintf("(*%s).%s", typeName, methodName)
+	}
+	orig, ok := r.locked[lockedSymbolKey("method", pkgPath, key)]
+	return orig, ok
+}
+
 func lockedSymbolKey(kind, pkgPath, name string) string {
 	if kind == "method" {
 		name = canonicalMethodName(name)
@@ -256,8 +272,14 @@ func alternateMethodSpelling(name string) (string, bool) {
 	return "(*" + recv + ")." + method, true
 }
 
+const embeddedStdlibSource = "<embedded>:stdlib.borrow.toml"
+
 func sameSchemaSource(a, b string) bool {
 	if a == "" || b == "" {
+		return false
+	}
+	if strings.HasPrefix(a, "<embedded>:") || strings.HasPrefix(b, "<embedded>:") ||
+		strings.HasPrefix(a, "inline //borrow:") || strings.HasPrefix(b, "inline //borrow:") {
 		return false
 	}
 	if a == b {
@@ -266,6 +288,12 @@ func sameSchemaSource(a, b string) bool {
 	absA, errA := filepath.Abs(a)
 	absB, errB := filepath.Abs(b)
 	if errA == nil && errB == nil {
+		if realA, err := filepath.EvalSymlinks(absA); err == nil {
+			absA = realA
+		}
+		if realB, err := filepath.EvalSymlinks(absB); err == nil {
+			absB = realB
+		}
 		return filepath.Clean(absA) == filepath.Clean(absB)
 	}
 	return false
@@ -275,7 +303,7 @@ func sameSchemaSource(a, b string) bool {
 // library ownership specifications.
 func DefaultRegistry() (*Registry, error) {
 	reg := NewRegistry()
-	if err := reg.LoadTOMLBytesWithOptions(stdlibSchemaTOML, LoadOptions{Source: "stdlib.borrow.toml"}); err != nil {
+	if err := reg.LoadTOMLBytesWithOptions(stdlibSchemaTOML, LoadOptions{Source: embeddedStdlibSource}); err != nil {
 		return nil, fmt.Errorf("loading embedded stdlib schema: %w", err)
 	}
 	return reg, nil
@@ -1036,9 +1064,15 @@ func (r *Registry) merge(f *File, source string, opts LoadOptions) {
 	if r.origins == nil {
 		r.origins = make(map[string]string)
 	}
+	if r.userPackages == nil {
+		r.userPackages = make(map[string]bool)
+	}
 	for pkgPath, pkgSpec := range f.Packages {
 		if opts.SkipOutOfModule && !opts.allowsPackage(pkgPath) {
 			continue
+		}
+		if source != embeddedStdlibSource {
+			r.userPackages[pkgPath] = true
 		}
 		dst, ok := r.packages[pkgPath]
 		if !ok {
@@ -1155,6 +1189,9 @@ func (r *Registry) Clone() *Registry {
 	for k, v := range r.locked {
 		cp.locked[k] = v
 	}
+	for k, v := range r.userPackages {
+		cp.userPackages[k] = v
+	}
 	return cp
 }
 
@@ -1235,6 +1272,22 @@ func (r *Registry) Packages() []string {
 	return out
 }
 
+// UserPackages returns a sorted list of package import paths declared in
+// non-stdlib schemas (workspace, explicit -schema, producer, or inline directives).
+func (r *Registry) UserPackages() []string {
+	if r == nil {
+		return nil
+	}
+	out := make([]string, 0, len(r.userPackages))
+	for pkg, ok := range r.userPackages {
+		if ok {
+			out = append(out, pkg)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // LookupType returns the TypeSpec for pkgPath.typeName, if registered.
 func (r *Registry) LookupType(pkgPath, typeName string) (TypeSpec, bool) {
 	pkg, ok := r.packages[pkgPath]
@@ -1308,6 +1361,9 @@ func Validate(f *File) error {
 		if strings.TrimSpace(pkgPath) == "" {
 			return fmt.Errorf("package path must not be empty")
 		}
+		if len(pkg.Types) == 0 && len(pkg.Functions) == 0 && len(pkg.Methods) == 0 {
+			return fmt.Errorf("package %q: schema section must declare at least one type, function, or method", pkgPath)
+		}
 		for typeName, ts := range pkg.Types {
 			if strings.TrimSpace(typeName) == "" {
 				return fmt.Errorf("package %q: type name must not be empty", pkgPath)
@@ -1371,6 +1427,9 @@ func validateFuncSpec(pkgPath, label string, fs FuncSpec, isMethod bool) error {
 	for i, ret := range fs.Returns {
 		if !ret.Mode.IsValid() {
 			return fmt.Errorf("package %q %s return[%d]: invalid mode %q", pkgPath, label, i, ret.Mode)
+		}
+		if ret.BorrowsFrom != "" && ret.Mode != ModeRef && ret.Mode != ModeMut {
+			return fmt.Errorf("package %q %s return[%d]: borrows_from is only valid on ref or mut returns (got mode %q)", pkgPath, label, i, ret.Mode)
 		}
 		if err := validateBorrowsFrom(ret.BorrowsFrom, len(fs.Params), isMethod); err != nil {
 			return fmt.Errorf("package %q %s return[%d]: %w", pkgPath, label, i, err)

@@ -74,6 +74,9 @@ func (h Handler) handleListTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
+	// Buggy without go-borrow (compile-time error[E008]):
+	//   Omitting `defer r.Body.Close()` leaks the underlying HTTP connection
+	//   body on every error return (enforced by strict_drops in .borrow/).
 	defer r.Body.Close()
 
 	body, err := io.ReadAll(r.Body)
@@ -83,6 +86,15 @@ func (h Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	input := own.New(service.CreateTaskInput{})
+	// Buggy without go-borrow (compile-time error[E011] / [E013]):
+	//   // Smuggling a raw pointer under strict policy (E013):
+	//   var raw service.CreateTaskInput
+	//   _ = json.Unmarshal(body, &raw) // taking raw address forbidden (E013)
+	//   // Or leaking the scoped callback pointer out of own.WithMut (E011):
+	//   var escaped *service.CreateTaskInput
+	//   _ = own.WithMut(input.BorrowMut(), func(p *service.CreateTaskInput) error {
+	//       escaped = p; return nil // raw pointer escapes borrow scope (E011)
+	//   })
 	if err := own.WithMut(input.BorrowMut(), func(p *service.CreateTaskInput) error {
 		return json.Unmarshal(body, p)
 	}); err != nil {
@@ -100,6 +112,9 @@ func (h Handler) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Buggy without go-borrow (compile-time error[E001]):
+	//   created, err := h.svc.Create(r.Context(), own.Move(input))
+	//   h.log.Info("created", "title", input.Get().Title) // use-after-move (E001)
 	created, err := h.svc.Create(r.Context(), own.Move(input))
 	if err != nil {
 		h.writeError(w, http.StatusBadRequest, err.Error())
@@ -215,6 +230,11 @@ func (h Handler) writeJSON(w http.ResponseWriter, status int, v any) {
 
 	// Non-lexical lifetime (NLL): payload immutably borrows buf. Once w.Write
 	// completes, payload is no longer live and buf.Reset() can mutably borrow buf.
+	//
+	// Buggy without go-borrow (compile-time error[E004]):
+	//   payload := buf.Bytes()
+	//   buf.Reset()              // mutates buf while payload still aliases it!
+	//   _, _ = w.Write(payload)  // sends truncated/corrupted JSON to HTTP client
 	payload := buf.Bytes()
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
