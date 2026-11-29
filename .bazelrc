@@ -1,0 +1,2 @@
+# Show detailed test errors on failure
+test --test_output=errors

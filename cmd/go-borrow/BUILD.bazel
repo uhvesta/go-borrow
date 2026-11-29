@@ -1,0 +1,20 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library")
+
+go_library(
+    name = "go-borrow_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/uhvesta/go-borrow/cmd/go-borrow",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//borrowck",
+        "//ir",
+        "//loader",
+        "//schema",
+    ],
+)
+
+go_binary(
+    name = "go-borrow",
+    embed = [":go-borrow_lib"],
+    visibility = ["//visibility:public"],
+)

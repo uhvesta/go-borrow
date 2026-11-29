@@ -1,0 +1,22 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "borrowck",
+    srcs = [
+        "check.go",
+        "diag.go",
+        "liveness.go",
+        "loanck.go",
+        "moveck.go",
+    ],
+    importpath = "github.com/uhvesta/go-borrow/borrowck",
+    visibility = ["//visibility:public"],
+    deps = ["//ir"],
+)
+
+go_test(
+    name = "borrowck_test",
+    srcs = ["check_test.go"],
+    embed = [":borrowck"],
+    deps = ["//ir"],
+)

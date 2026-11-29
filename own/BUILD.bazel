@@ -1,0 +1,14 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "own",
+    srcs = ["own.go"],
+    importpath = "github.com/uhvesta/go-borrow/own",
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "own_test",
+    srcs = ["own_test.go"],
+    embed = [":own"],
+)

@@ -1,0 +1,601 @@
+# Retroactive ownership and borrowing specifications for Go standard library
+# packages. Loaded by default via schema.DefaultRegistry().
+#
+# Ownership modes:
+#   copy   - freely copyable value (primitives, immutable small structs)
+#   owned  - move-only owned resource
+#   ref    - shared immutable borrow
+#   mut    - exclusive mutable borrow
+#   move   - consumes and invalidates the argument or receiver
+#   shared - thread-safe shared handle copyable across goroutines
+
+version = "1"
+
+# ==============================================================================
+# os
+# ==============================================================================
+
+[packages.os.types.File]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Open OS file descriptor; must be closed before leaving scope."
+
+[packages.os.functions.Open]
+params = ["copy"]
+returns = ["owned", "copy"]
+doc = "Opens the named file for reading and returns an owned *File."
+
+[packages.os.functions.Create]
+params = ["copy"]
+returns = ["owned", "copy"]
+doc = "Creates or truncates the named file and returns an owned *File."
+
+[packages.os.functions.OpenFile]
+params = ["copy", "copy", "copy"]
+returns = ["owned", "copy"]
+doc = "Opens the named file with specified flag and perm and returns an owned *File."
+
+[packages.os.functions.CreateTemp]
+params = ["copy", "copy"]
+returns = ["owned", "copy"]
+doc = "Creates a new temporary file and returns an owned *File."
+
+[packages.os.functions.ReadFile]
+params = ["copy"]
+returns = ["owned", "copy"]
+doc = "Reads the named file and returns an owned byte slice."
+
+[packages.os.functions.WriteFile]
+params = ["copy", "ref", "copy"]
+returns = ["copy"]
+doc = "Writes immutably borrowed data to the named file."
+
+[packages.os.methods."(*File).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.os.methods."(*File).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.os.methods."(*File).WriteString"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.os.methods."(*File).Stat"]
+receiver = "ref"
+returns = ["owned", "copy"]
+
+[packages.os.methods."(*File).Sync"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages.os.methods."(*File).Seek"]
+receiver = "mut"
+params = ["copy", "copy"]
+returns = ["copy", "copy"]
+
+# Closing a file invalidates the descriptor; subsequent reads/writes are use-after-move.
+[packages.os.methods."(*File).Close"]
+receiver = "move"
+returns = ["copy"]
+doc = "Consumes and closes the file descriptor."
+
+# ==============================================================================
+# io
+# ==============================================================================
+
+[packages.io.functions.Copy]
+params = ["mut", "mut"]
+returns = ["copy", "copy"]
+
+[packages.io.functions.ReadAll]
+params = ["mut"]
+returns = ["owned", "copy"]
+
+[packages.io.functions.WriteString]
+params = ["mut", "copy"]
+returns = ["copy", "copy"]
+
+# LimitReader wraps the underlying reader without taking ownership of it.
+[packages.io.functions.LimitReader]
+params = ["mut", "copy"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
+doc = "Returns a Reader borrowing from the underlying reader."
+
+# ==============================================================================
+# bytes
+# ==============================================================================
+
+[packages.bytes.types.Buffer]
+mode = "owned"
+doc = "Variable-sized buffer of bytes with owned backing slice."
+
+# NewBuffer takes ownership of the caller's slice; mutating the slice afterwards aliases the buffer.
+[packages.bytes.functions.NewBuffer]
+params = ["move"]
+returns = ["owned"]
+doc = "Takes ownership of the initial byte slice."
+
+[packages.bytes.functions.NewBufferString]
+params = ["copy"]
+returns = ["owned"]
+
+[packages.bytes.functions.Clone]
+params = ["ref"]
+returns = ["owned"]
+
+# (*Buffer).Bytes returns a slice aliasing the buffer's internal storage,
+# so it borrows immutably from the receiver; mutating the buffer while the
+# slice is live would invalidate or overwrite the aliased bytes.
+[packages.bytes.methods."(*Buffer).Bytes"]
+receiver = "ref"
+returns = [{ mode = "ref", borrows_from = "receiver" }]
+doc = "Returns a slice aliasing the buffer's unread portion."
+
+[packages.bytes.methods."(*Buffer).String"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages.bytes.methods."(*Buffer).Len"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages.bytes.methods."(*Buffer).Cap"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages.bytes.methods."(*Buffer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.bytes.methods."(*Buffer).WriteString"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.bytes.methods."(*Buffer).WriteByte"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy"]
+
+[packages.bytes.methods."(*Buffer).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.bytes.methods."(*Buffer).Reset"]
+receiver = "mut"
+
+[packages.bytes.methods."(*Buffer).Grow"]
+receiver = "mut"
+params = ["copy"]
+
+# ==============================================================================
+# bufio
+# ==============================================================================
+
+[packages.bufio.types.Reader]
+mode = "owned"
+
+[packages.bufio.types.Writer]
+mode = "owned"
+
+[packages.bufio.types.Scanner]
+mode = "owned"
+
+[packages.bufio.functions.NewReader]
+params = ["mut"]
+returns = ["owned"]
+
+[packages.bufio.functions.NewWriter]
+params = ["mut"]
+returns = ["owned"]
+
+[packages.bufio.functions.NewScanner]
+params = ["mut"]
+returns = ["owned"]
+
+[packages.bufio.methods."(*Reader).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
+
+[packages.bufio.methods."(*Reader).ReadString"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.bufio.methods."(*Reader).ReadBytes"]
+receiver = "mut"
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages.bufio.methods."(*Writer).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.bufio.methods."(*Writer).WriteString"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.bufio.methods."(*Writer).Flush"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages.bufio.methods."(*Scanner).Scan"]
+receiver = "mut"
+returns = ["copy"]
+
+# (*Scanner).Bytes aliases the scanner's internal token buffer, which is
+# overwritten on the next call to Scan.
+[packages.bufio.methods."(*Scanner).Bytes"]
+receiver = "ref"
+returns = [{ mode = "ref", borrows_from = "receiver" }]
+doc = "Returns a slice aliasing the scanner's internal token buffer."
+
+[packages.bufio.methods."(*Scanner).Text"]
+receiver = "ref"
+returns = ["copy"]
+
+# ==============================================================================
+# strings
+# ==============================================================================
+
+[packages.strings.types.Builder]
+mode = "owned"
+doc = "Efficiently builds a string using Write methods; must not be copied after first write."
+
+[packages.strings.functions.Clone]
+params = ["copy"]
+returns = ["copy"]
+
+[packages.strings.methods."(*Builder).Write"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy", "copy"]
+
+[packages.strings.methods."(*Builder).WriteString"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy", "copy"]
+
+[packages.strings.methods."(*Builder).String"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages.strings.methods."(*Builder).Len"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages.strings.methods."(*Builder).Reset"]
+receiver = "mut"
+
+# ==============================================================================
+# fmt
+# ==============================================================================
+# Variadic arguments are immutably borrowed (ref) so printing an owned value
+# never moves or invalidates it.
+
+[packages.fmt.functions.Print]
+params = [{ mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+[packages.fmt.functions.Println]
+params = [{ mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+[packages.fmt.functions.Printf]
+params = ["copy", { mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+[packages.fmt.functions.Sprint]
+params = [{ mode = "ref", variadic = true }]
+returns = ["copy"]
+
+[packages.fmt.functions.Sprintf]
+params = ["copy", { mode = "ref", variadic = true }]
+returns = ["copy"]
+
+[packages.fmt.functions.Sprintln]
+params = [{ mode = "ref", variadic = true }]
+returns = ["copy"]
+
+[packages.fmt.functions.Fprint]
+params = ["mut", { mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+[packages.fmt.functions.Fprintf]
+params = ["mut", "copy", { mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+[packages.fmt.functions.Fprintln]
+params = ["mut", { mode = "ref", variadic = true }]
+returns = ["copy", "copy"]
+
+# ==============================================================================
+# encoding/json
+# ==============================================================================
+
+[packages."encoding/json".types.Encoder]
+mode = "owned"
+
+[packages."encoding/json".types.Decoder]
+mode = "owned"
+
+[packages."encoding/json".functions.Marshal]
+params = ["ref"]
+returns = ["owned", "copy"]
+
+[packages."encoding/json".functions.Unmarshal]
+params = ["ref", "mut"]
+returns = ["copy"]
+
+[packages."encoding/json".functions.NewEncoder]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/json".functions.NewDecoder]
+params = ["mut"]
+returns = ["owned"]
+
+[packages."encoding/json".methods."(*Encoder).Encode"]
+receiver = "mut"
+params = ["ref"]
+returns = ["copy"]
+
+[packages."encoding/json".methods."(*Decoder).Decode"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy"]
+
+# ==============================================================================
+# net/http
+# ==============================================================================
+
+[packages."net/http".types.Response]
+mode = "owned"
+
+[packages."net/http".types.Client]
+mode = "shared"
+doc = "Safe for concurrent use by multiple goroutines."
+
+[packages."net/http".types.Request]
+mode = "owned"
+
+[packages."net/http".functions.Get]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."net/http".functions.Post]
+params = ["copy", "copy", "mut"]
+returns = ["owned", "copy"]
+
+[packages."net/http".functions.NewRequest]
+params = ["copy", "copy", "mut"]
+returns = ["owned", "copy"]
+
+[packages."net/http".methods."(*Client).Do"]
+receiver = "ref"
+params = ["ref"]
+returns = ["owned", "copy"]
+
+# ==============================================================================
+# sync
+# ==============================================================================
+# Synchronization primitives must not be copied after first use.
+
+[packages.sync.types.Mutex]
+mode = "owned"
+doc = "Mutual exclusion lock; must not be copied after first use."
+
+[packages.sync.types.RWMutex]
+mode = "owned"
+doc = "Reader/writer mutual exclusion lock; must not be copied after first use."
+
+[packages.sync.types.WaitGroup]
+mode = "owned"
+doc = "Waits for a collection of goroutines to finish; must not be copied after first use."
+
+[packages.sync.methods."(*Mutex).Lock"]
+receiver = "mut"
+
+[packages.sync.methods."(*Mutex).Unlock"]
+receiver = "mut"
+
+[packages.sync.methods."(*RWMutex).RLock"]
+receiver = "ref"
+
+[packages.sync.methods."(*RWMutex).RUnlock"]
+receiver = "ref"
+
+[packages.sync.methods."(*RWMutex).Lock"]
+receiver = "mut"
+
+[packages.sync.methods."(*RWMutex).Unlock"]
+receiver = "mut"
+
+# ==============================================================================
+# slices
+# ==============================================================================
+
+[packages.slices.functions.Clone]
+params = ["ref"]
+returns = ["owned"]
+
+[packages.slices.functions.Sort]
+params = ["mut"]
+
+[packages.slices.functions.SortFunc]
+params = ["mut", "ref"]
+
+[packages.slices.functions.Contains]
+params = ["ref", "ref"]
+returns = ["copy"]
+
+[packages.slices.functions.Index]
+params = ["ref", "ref"]
+returns = ["copy"]
+
+[packages.slices.functions.Equal]
+params = ["ref", "ref"]
+returns = ["copy"]
+
+[packages.slices.functions.Reverse]
+params = ["mut"]
+
+# Compact modifies the slice in place and returns a subslice aliasing param 0.
+[packages.slices.functions.Compact]
+params = ["mut"]
+returns = [{ mode = "mut", borrows_from = "param:0" }]
+
+# ==============================================================================
+# maps
+# ==============================================================================
+
+[packages.maps.functions.Clone]
+params = ["ref"]
+returns = ["owned"]
+
+[packages.maps.functions.Copy]
+params = ["mut", "ref"]
+
+[packages.maps.functions.Keys]
+params = ["ref"]
+returns = ["owned"]
+
+[packages.maps.functions.Values]
+params = ["ref"]
+returns = ["owned"]
+
+[packages.maps.functions.Equal]
+params = ["ref", "ref"]
+returns = ["copy"]
+
+[packages.maps.functions.DeleteFunc]
+params = ["mut", "ref"]
+
+# ==============================================================================
+# context
+# ==============================================================================
+
+[packages.context.types.Context]
+mode = "shared"
+doc = "Immutable, goroutine-safe context handle."
+
+[packages.context.functions.Background]
+returns = ["shared"]
+
+[packages.context.functions.TODO]
+returns = ["shared"]
+
+[packages.context.functions.WithCancel]
+params = ["shared"]
+returns = ["shared", "copy"]
+
+[packages.context.functions.WithTimeout]
+params = ["shared", "copy"]
+returns = ["shared", "copy"]
+
+[packages.context.functions.WithDeadline]
+params = ["shared", "copy"]
+returns = ["shared", "copy"]
+
+[packages.context.functions.WithValue]
+params = ["shared", "ref", "ref"]
+returns = ["shared"]
+
+# ==============================================================================
+# database/sql
+# ==============================================================================
+
+[packages."database/sql".types.DB]
+mode = "shared"
+doc = "Database handle representing a pool of connections; safe for concurrent use."
+
+[packages."database/sql".types.Rows]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Result of a query; must be closed to release the underlying connection."
+
+[packages."database/sql".types.Tx]
+mode = "owned"
+must_drop = true
+drop_methods = ["Commit", "Rollback"]
+doc = "In-progress database transaction; must be committed or rolled back."
+
+[packages."database/sql".functions.Open]
+params = ["copy", "copy"]
+returns = ["shared", "copy"]
+
+[packages."database/sql".methods."(*DB).Close"]
+receiver = "move"
+returns = ["copy"]
+
+[packages."database/sql".methods."(*DB).Query"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*Rows).Next"]
+receiver = "mut"
+returns = ["copy"]
+
+[packages."database/sql".methods."(*Rows).Scan"]
+receiver = "mut"
+params = [{ mode = "mut", variadic = true }]
+returns = ["copy"]
+
+# Closing Rows releases the connection back to the pool and invalidates the handle.
+[packages."database/sql".methods."(*Rows).Close"]
+receiver = "move"
+returns = ["copy"]
+
+# Committing or rolling back a transaction consumes it; further use is invalid.
+[packages."database/sql".methods."(*Tx).Commit"]
+receiver = "move"
+returns = ["copy"]
+
+[packages."database/sql".methods."(*Tx).Rollback"]
+receiver = "move"
+returns = ["copy"]
+
+# ==============================================================================
+# time
+# ==============================================================================
+
+[packages.time.types.Time]
+mode = "copy"
+doc = "Immutable instant in time; freely copyable."
+
+[packages.time.types.Duration]
+mode = "copy"
+doc = "Elapsed time in nanoseconds; freely copyable."
+
+[packages.time.types.Timer]
+mode = "owned"
+must_drop = true
+drop_methods = ["Stop"]
+doc = "Single-event timer; stop to release resources."
+
+[packages.time.types.Ticker]
+mode = "owned"
+must_drop = true
+drop_methods = ["Stop"]
+doc = "Periodic ticker; stop to release resources."
+
+[packages.time.methods."(*Timer).Stop"]
+receiver = "move"
+returns = ["copy"]
+
+[packages.time.methods."(*Ticker).Stop"]
+receiver = "move"
+returns = ["copy"]

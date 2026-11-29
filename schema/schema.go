@@ -1,14 +1,14 @@
 // Package schema defines retroactive ownership and borrowing specifications
 // for Go standard library and third-party packages.
 //
-// Users can author .borrow.json files to describe ownership modes, borrow
-// lifetimes, and resource drop requirements for external packages without
-// modifying their source code.
+// Users can author .borrow.toml or .borrow.yaml/.borrow.yml files to describe
+// ownership modes, borrow lifetimes, and resource drop requirements for
+// external packages without modifying their source code.
 package schema
 
 import (
 	_ "embed"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,8 +17,8 @@ import (
 	"strings"
 )
 
-//go:embed stdlib.borrow.json
-var stdlibSchemaJSON []byte
+//go:embed stdlib.borrow.toml
+var stdlibSchemaTOML []byte
 
 // Mode describes the ownership or borrowing semantics of a type, parameter,
 // receiver, or return value.
@@ -51,106 +51,51 @@ func (m Mode) IsValid() bool {
 
 // TypeSpec describes ownership semantics for a named type.
 type TypeSpec struct {
-	Mode        Mode     `json:"mode"`
-	MustDrop    bool     `json:"must_drop,omitempty"`
-	DropMethods []string `json:"drop_methods,omitempty"`
-	Doc         string   `json:"doc,omitempty"`
+	Mode        Mode
+	MustDrop    bool
+	DropMethods []string
+	Doc         string
 }
 
 // ParamSpec describes ownership and borrowing semantics for a function or
-// method parameter. In JSON it may be represented either as a shorthand mode
-// string (e.g. "ref") or as an object with additional fields.
+// method parameter. In TOML it may be represented either as a shorthand mode
+// string (e.g. "ref") or as an inline table with additional fields.
 type ParamSpec struct {
-	Mode     Mode   `json:"mode"`
-	Lifetime string `json:"lifetime,omitempty"`
-	Escapes  bool   `json:"escapes,omitempty"`
-	Variadic bool   `json:"variadic,omitempty"`
-}
-
-// UnmarshalJSON decodes a ParamSpec from either a shorthand mode string or a
-// full JSON object.
-func (p *ParamSpec) UnmarshalJSON(data []byte) error {
-	var shorthand string
-	if err := json.Unmarshal(data, &shorthand); err == nil {
-		*p = ParamSpec{Mode: Mode(shorthand)}
-		return nil
-	}
-	type alias ParamSpec
-	var full alias
-	if err := json.Unmarshal(data, &full); err != nil {
-		return fmt.Errorf("param spec must be a mode string or object: %w", err)
-	}
-	*p = ParamSpec(full)
-	return nil
-}
-
-// MarshalJSON encodes a ParamSpec as a shorthand string when only Mode is set,
-// or as a full JSON object otherwise.
-func (p ParamSpec) MarshalJSON() ([]byte, error) {
-	if p.Lifetime == "" && !p.Escapes && !p.Variadic {
-		return json.Marshal(string(p.Mode))
-	}
-	type alias ParamSpec
-	return json.Marshal(alias(p))
+	Mode     Mode
+	Lifetime string
+	Escapes  bool
+	Variadic bool
 }
 
 // ReturnSpec describes ownership and borrowing semantics for a function or
-// method return value. In JSON it may be represented either as a shorthand
-// mode string (e.g. "owned") or as an object specifying borrows_from.
+// method return value. In TOML it may be represented either as a shorthand
+// mode string (e.g. "owned") or as an inline table specifying borrows_from.
 type ReturnSpec struct {
-	Mode        Mode   `json:"mode"`
-	BorrowsFrom string `json:"borrows_from,omitempty"`
-}
-
-// UnmarshalJSON decodes a ReturnSpec from either a shorthand mode string or a
-// full JSON object.
-func (r *ReturnSpec) UnmarshalJSON(data []byte) error {
-	var shorthand string
-	if err := json.Unmarshal(data, &shorthand); err == nil {
-		*r = ReturnSpec{Mode: Mode(shorthand)}
-		return nil
-	}
-	type alias ReturnSpec
-	var full alias
-	if err := json.Unmarshal(data, &full); err != nil {
-		return fmt.Errorf("return spec must be a mode string or object: %w", err)
-	}
-	*r = ReturnSpec(full)
-	return nil
-}
-
-// MarshalJSON encodes a ReturnSpec as a shorthand string when BorrowsFrom is
-// empty, or as a full JSON object otherwise.
-func (r ReturnSpec) MarshalJSON() ([]byte, error) {
-	if r.BorrowsFrom == "" {
-		return json.Marshal(string(r.Mode))
-	}
-	type alias ReturnSpec
-	return json.Marshal(alias(r))
+	Mode        Mode
+	BorrowsFrom string
 }
 
 // FuncSpec describes ownership and borrowing semantics for a package function
 // or a method on a type.
 type FuncSpec struct {
-	Receiver Mode         `json:"receiver,omitempty"`
-	Params   []ParamSpec  `json:"params,omitempty"`
-	Returns  []ReturnSpec `json:"returns,omitempty"`
-	Doc      string       `json:"doc,omitempty"`
+	Receiver Mode
+	Params   []ParamSpec
+	Returns  []ReturnSpec
+	Doc      string
 }
 
 // PackageSpec holds ownership specifications for all annotated symbols in a
 // single Go package.
 type PackageSpec struct {
-	Types     map[string]TypeSpec `json:"types,omitempty"`
-	Functions map[string]FuncSpec `json:"functions,omitempty"`
-	Methods   map[string]FuncSpec `json:"methods,omitempty"`
+	Types     map[string]TypeSpec
+	Functions map[string]FuncSpec
+	Methods   map[string]FuncSpec
 }
 
-// File represents a top-level .borrow.json schema document.
+// File represents a top-level .borrow.toml schema document.
 type File struct {
-	Schema   string                 `json:"$schema,omitempty"`
-	Version  string                 `json:"version"`
-	Packages map[string]PackageSpec `json:"packages"`
+	Version  string
+	Packages map[string]PackageSpec
 }
 
 // Registry stores merged ownership specifications across packages.
@@ -170,41 +115,113 @@ func NewRegistry() *Registry {
 // library ownership specifications.
 func DefaultRegistry() (*Registry, error) {
 	reg := NewRegistry()
-	if err := reg.LoadBytes(stdlibSchemaJSON); err != nil {
+	if err := reg.LoadTOMLBytes(stdlibSchemaTOML); err != nil {
 		return nil, fmt.Errorf("loading embedded stdlib schema: %w", err)
 	}
 	return reg, nil
 }
 
-// LoadBytes parses, validates, and merges a .borrow.json document into r.
+// LoadTOMLBytes parses, validates, and merges a TOML schema document into r.
 // Symbols defined in data override previously registered specs for the same
 // package and symbol name.
-func (r *Registry) LoadBytes(data []byte) error {
-	var f File
-	if err := json.Unmarshal(data, &f); err != nil {
-		return fmt.Errorf("parsing schema JSON: %w", err)
+func (r *Registry) LoadTOMLBytes(data []byte) error {
+	raw, err := parseTOML(data)
+	if err != nil {
+		return fmt.Errorf("parsing schema TOML: %w", err)
 	}
-	if err := Validate(&f); err != nil {
+	return r.decodeAndMerge(raw, "TOML")
+}
+
+// LoadYAMLBytes parses, validates, and merges a YAML schema document into r.
+// Symbols defined in data override previously registered specs for the same
+// package and symbol name.
+func (r *Registry) LoadYAMLBytes(data []byte) error {
+	raw, err := parseYAML(data)
+	if err != nil {
+		return fmt.Errorf("parsing schema YAML: %w", err)
+	}
+	return r.decodeAndMerge(raw, "YAML")
+}
+
+// LoadBytes parses, validates, and merges a schema document (TOML or YAML)
+// into r, auto-detecting the format from the content and defaulting to TOML.
+func (r *Registry) LoadBytes(data []byte) error {
+	if looksLikeYAML(data) {
+		return r.LoadYAMLBytes(data)
+	}
+	return r.LoadTOMLBytes(data)
+}
+
+func looksLikeYAML(data []byte) bool {
+	s := strings.TrimPrefix(string(data), "\uFEFF")
+	for _, rawLine := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if line == "---" {
+			return true
+		}
+		if strings.HasPrefix(line, "[") {
+			return false
+		}
+		eqIdx := strings.IndexByte(line, '=')
+		colonIdx := strings.IndexByte(line, ':')
+		if colonIdx >= 0 && (eqIdx < 0 || colonIdx < eqIdx) {
+			return true
+		}
+		return false
+	}
+	return false
+}
+
+func (r *Registry) decodeAndMerge(raw map[string]any, format string) error {
+	f, err := decodeFile(raw)
+	if err != nil {
+		return fmt.Errorf("decoding schema %s: %w", format, err)
+	}
+	if err := Validate(f); err != nil {
 		return err
 	}
-	r.merge(&f)
+	r.merge(f)
 	return nil
 }
 
-// LoadFile reads, validates, and merges a .borrow.json file from disk into r.
+// LoadFile reads, validates, and merges a .borrow.toml, .borrow.yaml, or
+// .borrow.yml file from disk into r, dispatching by file extension.
 func (r *Registry) LoadFile(path string) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading schema file %q: %w", path, err)
 	}
-	if err := r.LoadBytes(data); err != nil {
-		return fmt.Errorf("loading schema file %q: %w", path, err)
+	var loadErr error
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".yaml", ".yml":
+		loadErr = r.LoadYAMLBytes(data)
+	case ".toml":
+		loadErr = r.LoadTOMLBytes(data)
+	default:
+		loadErr = r.LoadBytes(data)
+	}
+	if loadErr != nil {
+		return fmt.Errorf("loading schema file %q: %w", path, loadErr)
 	}
 	return nil
 }
 
-// LoadDir loads all *.borrow.json files directly inside dir in lexicographical
-// order, merging each into r.
+func isSchemaFileName(name string) bool {
+	switch name {
+	case "borrow.toml", "borrow.yaml", "borrow.yml":
+		return true
+	}
+	return strings.HasSuffix(name, ".borrow.toml") ||
+		strings.HasSuffix(name, ".borrow.yaml") ||
+		strings.HasSuffix(name, ".borrow.yml")
+}
+
+// LoadDir loads all matching schema files (borrow.toml, borrow.yaml,
+// borrow.yml, *.borrow.toml, *.borrow.yaml, *.borrow.yml) directly inside dir
+// in deterministic sorted order, merging each into r.
 func (r *Registry) LoadDir(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -215,7 +232,7 @@ func (r *Registry) LoadDir(dir string) error {
 		if entry.IsDir() {
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".borrow.json") {
+		if isSchemaFileName(entry.Name()) {
 			paths = append(paths, filepath.Join(dir, entry.Name()))
 		}
 	}
@@ -226,6 +243,271 @@ func (r *Registry) LoadDir(dir string) error {
 		}
 	}
 	return nil
+}
+
+// DiscoverDir loads any schema files present in dir using the same matching
+// rules as LoadDir, silently returning nil if dir does not exist.
+func (r *Registry) DiscoverDir(dir string) error {
+	err := r.LoadDir(dir)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+func decodeFile(raw map[string]any) (*File, error) {
+	f := &File{
+		Packages: make(map[string]PackageSpec),
+	}
+	for k, v := range raw {
+		switch k {
+		case "version":
+			switch tv := v.(type) {
+			case string:
+				f.Version = tv
+			case int64:
+				f.Version = strconv.FormatInt(tv, 10)
+			default:
+				return nil, fmt.Errorf("version must be a string")
+			}
+		case "packages":
+			pkgsMap, ok := v.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("packages must be a table")
+			}
+			for pkgPath, pv := range pkgsMap {
+				pkgTbl, ok := pv.(map[string]any)
+				if !ok {
+					return nil, fmt.Errorf("package %q must be a table", pkgPath)
+				}
+				ps, err := decodePackageSpec(pkgPath, pkgTbl)
+				if err != nil {
+					return nil, err
+				}
+				f.Packages[pkgPath] = ps
+			}
+		default:
+			return nil, fmt.Errorf("unknown top-level key %q", k)
+		}
+	}
+	return f, nil
+}
+
+func decodePackageSpec(pkgPath string, raw map[string]any) (PackageSpec, error) {
+	ps := PackageSpec{}
+	for k, v := range raw {
+		sub, ok := v.(map[string]any)
+		if !ok {
+			return ps, fmt.Errorf("package %q.%s must be a table", pkgPath, k)
+		}
+		switch k {
+		case "types":
+			ps.Types = make(map[string]TypeSpec, len(sub))
+			for name, tv := range sub {
+				tbl, ok := tv.(map[string]any)
+				if !ok {
+					return ps, fmt.Errorf("package %q type %q must be a table", pkgPath, name)
+				}
+				ts, err := decodeTypeSpec(pkgPath, name, tbl)
+				if err != nil {
+					return ps, err
+				}
+				ps.Types[name] = ts
+			}
+		case "functions":
+			ps.Functions = make(map[string]FuncSpec, len(sub))
+			for name, fv := range sub {
+				tbl, ok := fv.(map[string]any)
+				if !ok {
+					return ps, fmt.Errorf("package %q func %q must be a table", pkgPath, name)
+				}
+				fs, err := decodeFuncSpec(pkgPath, "func "+name, tbl)
+				if err != nil {
+					return ps, err
+				}
+				ps.Functions[name] = fs
+			}
+		case "methods":
+			ps.Methods = make(map[string]FuncSpec, len(sub))
+			for name, mv := range sub {
+				tbl, ok := mv.(map[string]any)
+				if !ok {
+					return ps, fmt.Errorf("package %q method %q must be a table", pkgPath, name)
+				}
+				ms, err := decodeFuncSpec(pkgPath, "method "+name, tbl)
+				if err != nil {
+					return ps, err
+				}
+				ps.Methods[name] = ms
+			}
+		default:
+			return ps, fmt.Errorf("package %q: unknown section %q", pkgPath, k)
+		}
+	}
+	return ps, nil
+}
+
+func decodeTypeSpec(pkgPath, name string, raw map[string]any) (TypeSpec, error) {
+	var ts TypeSpec
+	for k, v := range raw {
+		switch k {
+		case "mode":
+			s, ok := v.(string)
+			if !ok {
+				return ts, fmt.Errorf("package %q type %q: mode must be a string", pkgPath, name)
+			}
+			ts.Mode = Mode(s)
+		case "must_drop":
+			b, ok := v.(bool)
+			if !ok {
+				return ts, fmt.Errorf("package %q type %q: must_drop must be a boolean", pkgPath, name)
+			}
+			ts.MustDrop = b
+		case "drop_methods":
+			arr, ok := v.([]any)
+			if !ok {
+				return ts, fmt.Errorf("package %q type %q: drop_methods must be an array", pkgPath, name)
+			}
+			ts.DropMethods = make([]string, len(arr))
+			for i, elem := range arr {
+				s, ok := elem.(string)
+				if !ok {
+					return ts, fmt.Errorf("package %q type %q: drop_methods[%d] must be a string", pkgPath, name, i)
+				}
+				ts.DropMethods[i] = s
+			}
+		case "doc":
+			s, ok := v.(string)
+			if !ok {
+				return ts, fmt.Errorf("package %q type %q: doc must be a string", pkgPath, name)
+			}
+			ts.Doc = s
+		default:
+			return ts, fmt.Errorf("package %q type %q: unknown field %q", pkgPath, name, k)
+		}
+	}
+	return ts, nil
+}
+
+func decodeFuncSpec(pkgPath, label string, raw map[string]any) (FuncSpec, error) {
+	var fs FuncSpec
+	for k, v := range raw {
+		switch k {
+		case "receiver":
+			s, ok := v.(string)
+			if !ok {
+				return fs, fmt.Errorf("package %q %s: receiver must be a string", pkgPath, label)
+			}
+			fs.Receiver = Mode(s)
+		case "params":
+			arr, ok := v.([]any)
+			if !ok {
+				return fs, fmt.Errorf("package %q %s: params must be an array", pkgPath, label)
+			}
+			fs.Params = make([]ParamSpec, len(arr))
+			for i, elem := range arr {
+				ps, err := decodeParamSpec(pkgPath, label, i, elem)
+				if err != nil {
+					return fs, err
+				}
+				fs.Params[i] = ps
+			}
+		case "returns":
+			arr, ok := v.([]any)
+			if !ok {
+				return fs, fmt.Errorf("package %q %s: returns must be an array", pkgPath, label)
+			}
+			fs.Returns = make([]ReturnSpec, len(arr))
+			for i, elem := range arr {
+				rs, err := decodeReturnSpec(pkgPath, label, i, elem)
+				if err != nil {
+					return fs, err
+				}
+				fs.Returns[i] = rs
+			}
+		case "doc":
+			s, ok := v.(string)
+			if !ok {
+				return fs, fmt.Errorf("package %q %s: doc must be a string", pkgPath, label)
+			}
+			fs.Doc = s
+		default:
+			return fs, fmt.Errorf("package %q %s: unknown field %q", pkgPath, label, k)
+		}
+	}
+	return fs, nil
+}
+
+func decodeParamSpec(pkgPath, label string, idx int, v any) (ParamSpec, error) {
+	switch val := v.(type) {
+	case string:
+		return ParamSpec{Mode: Mode(val)}, nil
+	case map[string]any:
+		var ps ParamSpec
+		for k, fv := range val {
+			switch k {
+			case "mode":
+				s, ok := fv.(string)
+				if !ok {
+					return ps, fmt.Errorf("package %q %s param[%d]: mode must be a string", pkgPath, label, idx)
+				}
+				ps.Mode = Mode(s)
+			case "lifetime":
+				s, ok := fv.(string)
+				if !ok {
+					return ps, fmt.Errorf("package %q %s param[%d]: lifetime must be a string", pkgPath, label, idx)
+				}
+				ps.Lifetime = s
+			case "escapes":
+				b, ok := fv.(bool)
+				if !ok {
+					return ps, fmt.Errorf("package %q %s param[%d]: escapes must be a boolean", pkgPath, label, idx)
+				}
+				ps.Escapes = b
+			case "variadic":
+				b, ok := fv.(bool)
+				if !ok {
+					return ps, fmt.Errorf("package %q %s param[%d]: variadic must be a boolean", pkgPath, label, idx)
+				}
+				ps.Variadic = b
+			default:
+				return ps, fmt.Errorf("package %q %s param[%d]: unknown field %q", pkgPath, label, idx, k)
+			}
+		}
+		return ps, nil
+	default:
+		return ParamSpec{}, fmt.Errorf("package %q %s param[%d]: must be a mode string or inline table", pkgPath, label, idx)
+	}
+}
+
+func decodeReturnSpec(pkgPath, label string, idx int, v any) (ReturnSpec, error) {
+	switch val := v.(type) {
+	case string:
+		return ReturnSpec{Mode: Mode(val)}, nil
+	case map[string]any:
+		var rs ReturnSpec
+		for k, fv := range val {
+			switch k {
+			case "mode":
+				s, ok := fv.(string)
+				if !ok {
+					return rs, fmt.Errorf("package %q %s return[%d]: mode must be a string", pkgPath, label, idx)
+				}
+				rs.Mode = Mode(s)
+			case "borrows_from":
+				s, ok := fv.(string)
+				if !ok {
+					return rs, fmt.Errorf("package %q %s return[%d]: borrows_from must be a string", pkgPath, label, idx)
+				}
+				rs.BorrowsFrom = s
+			default:
+				return rs, fmt.Errorf("package %q %s return[%d]: unknown field %q", pkgPath, label, idx, k)
+			}
+		}
+		return rs, nil
+	default:
+		return ReturnSpec{}, fmt.Errorf("package %q %s return[%d]: must be a mode string or inline table", pkgPath, label, idx)
+	}
 }
 
 func (r *Registry) merge(f *File) {

@@ -26,6 +26,7 @@ type LoadedPackage struct {
 	ImportPath string
 	Name       string
 	Dir        string
+	ImportDirs []string
 	Fset       *token.FileSet
 	Files      []*ast.File
 	Pkg        *types.Package
@@ -99,6 +100,7 @@ func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
 		if err != nil {
 			return nil, err
 		}
+		lp.ImportDirs = imp.importedDirs(lp.Dir)
 		loaded = append(loaded, lp)
 	}
 	return loaded, nil
@@ -146,11 +148,33 @@ func LoadSource(fset *token.FileSet, pkgName, filename, src string, workspaceDir
 		ImportPath: pkgName,
 		Name:       pkg.Name(),
 		Dir:        absDir,
+		ImportDirs: imp.importedDirs(absDir),
 		Fset:       fset,
 		Files:      []*ast.File{file},
 		Pkg:        pkg,
 		Info:       info,
 	}, nil
+}
+
+func (w *workspaceImporter) importedDirs(excludeDir string) []string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	seen := make(map[string]struct{})
+	if excludeDir != "" {
+		seen[excludeDir] = struct{}{}
+	}
+	var dirs []string
+	for _, lp := range w.loaded {
+		if lp.Dir == "" {
+			continue
+		}
+		if _, ok := seen[lp.Dir]; ok {
+			continue
+		}
+		seen[lp.Dir] = struct{}{}
+		dirs = append(dirs, lp.Dir)
+	}
+	return dirs
 }
 
 // workspaceImporter implements types.Importer and types.ImporterFrom.

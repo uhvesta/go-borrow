@@ -1,13 +1,134 @@
 package schema
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestParseTOML(t *testing.T) {
+	input := `
+# Top-level comment
+title = "hello\n\"world\"\t\u0041"
+raw = 'C:\no\escapes'
+enabled = true
+disabled = false
+count = 42
+negative = -1_000
+dotted.key = "nested"
+
+[packages."encoding/json".functions.Unmarshal]
+params = [
+  "ref", # comment inside array
+  "mut", # trailing comma allowed
+]
+returns = ["copy"]
+
+[packages.os.methods.'(*File).Read']
+receiver = "mut"
+params = ["mut"]
+returns = [{ mode = "copy" }, { mode = "copy" }]
+
+[inline]
+empty = {}
+nested = { a = 1, b = { c = "ok" } }
+arr = [
+  { mode = "ref", borrows_from = "receiver", variadic = false },
+]
+`
+	doc, err := parseTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("parseTOML failed: %v", err)
+	}
+
+	if got := doc["title"]; got != "hello\n\"world\"\tA" {
+		t.Errorf("title = %q, want %q", got, "hello\n\"world\"\tA")
+	}
+	if got := doc["raw"]; got != `C:\no\escapes` {
+		t.Errorf("raw = %q, want %q", got, `C:\no\escapes`)
+	}
+	if got := doc["enabled"]; got != true {
+		t.Errorf("enabled = %v, want true", got)
+	}
+	if got := doc["disabled"]; got != false {
+		t.Errorf("disabled = %v, want false", got)
+	}
+	if got := doc["count"]; got != int64(42) {
+		t.Errorf("count = %v (%T), want int64(42)", got, got)
+	}
+	if got := doc["negative"]; got != int64(-1000) {
+		t.Errorf("negative = %v, want -1000", got)
+	}
+
+	dotted := doc["dotted"].(map[string]any)
+	if dotted["key"] != "nested" {
+		t.Errorf("dotted.key = %v, want nested", dotted["key"])
+	}
+
+	pkgs := doc["packages"].(map[string]any)
+	jsonPkg := pkgs["encoding/json"].(map[string]any)
+	unmarshal := jsonPkg["functions"].(map[string]any)["Unmarshal"].(map[string]any)
+	if !reflect.DeepEqual(unmarshal["params"], []any{"ref", "mut"}) {
+		t.Errorf("Unmarshal params = %#v", unmarshal["params"])
+	}
+
+	osPkg := pkgs["os"].(map[string]any)
+	readMethod := osPkg["methods"].(map[string]any)["(*File).Read"].(map[string]any)
+	if readMethod["receiver"] != "mut" {
+		t.Errorf("(*File).Read receiver = %v, want mut", readMethod["receiver"])
+	}
+
+	inline := doc["inline"].(map[string]any)
+	if len(inline["empty"].(map[string]any)) != 0 {
+		t.Errorf("expected empty inline table, got %#v", inline["empty"])
+	}
+	nested := inline["nested"].(map[string]any)
+	if nested["b"].(map[string]any)["c"] != "ok" {
+		t.Errorf("unexpected nested inline table: %#v", nested)
+	}
+}
+
+func TestParseTOMLCRLF(t *testing.T) {
+	input := "version = \"1\"\r\n[packages.foo.types.Bar]\r\nmode = \"owned\"\r\n"
+	doc, err := parseTOML([]byte(input))
+	if err != nil {
+		t.Fatalf("parseTOML CRLF failed: %v", err)
+	}
+	if doc["version"] != "1" {
+		t.Errorf("version = %v, want 1", doc["version"])
+	}
+}
+
+func TestParseTOMLErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"unterminated string", `a = "hello`},
+		{"newline in basic string", "a = \"hello\nworld\""},
+		{"invalid escape", `a = "\q"`},
+		{"unterminated literal string", `a = 'hello`},
+		{"missing equals", `a "hello"`},
+		{"duplicate key", "a = 1\na = 2\n"},
+		{"duplicate table header", "[a]\nx = 1\n[a]\ny = 2\n"},
+		{"unterminated table header", "[a.b\nx = 1\n"},
+		{"unterminated array", "a = [1, 2"},
+		{"missing comma in array", "a = [1 2]"},
+		{"unterminated inline table", "a = { x = 1"},
+		{"bad integer underscore", "a = 1__0"},
+		{"trailing garbage", "a = 1 foo"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseTOML([]byte(tc.input)); err == nil {
+				t.Errorf("expected error for %q, got nil", tc.input)
+			}
+		})
+	}
+}
 
 func TestDefaultRegistryLoadsAndValidates(t *testing.T) {
 	reg, err := DefaultRegistry()
@@ -138,122 +259,102 @@ func TestStdlibSpecs(t *testing.T) {
 	}
 }
 
-func TestParamAndReturnSpecJSON(t *testing.T) {
-	t.Run("ParamSpec shorthand and object", func(t *testing.T) {
-		raw := `["ref", {"mode": "mut", "lifetime": "a", "escapes": true, "variadic": true}]`
-		var params []ParamSpec
-		if err := json.Unmarshal([]byte(raw), &params); err != nil {
-			t.Fatalf("Unmarshal failed: %v", err)
-		}
-		want := []ParamSpec{
-			{Mode: ModeRef},
-			{Mode: ModeMut, Lifetime: "a", Escapes: true, Variadic: true},
-		}
-		if !reflect.DeepEqual(params, want) {
-			t.Errorf("got %+v, want %+v", params, want)
-		}
-
-		// Round-trip marshal/unmarshal
-		encoded, err := json.Marshal(params)
-		if err != nil {
-			t.Fatalf("Marshal failed: %v", err)
-		}
-		var decoded []ParamSpec
-		if err := json.Unmarshal(encoded, &decoded); err != nil {
-			t.Fatalf("round-trip Unmarshal failed: %v", err)
-		}
-		if !reflect.DeepEqual(decoded, want) {
-			t.Errorf("round-trip got %+v, want %+v", decoded, want)
-		}
-	})
-
-	t.Run("ReturnSpec shorthand and object", func(t *testing.T) {
-		raw := `["owned", {"mode": "ref", "borrows_from": "receiver"}, {"mode": "mut", "borrows_from": "param:0"}]`
-		var rets []ReturnSpec
-		if err := json.Unmarshal([]byte(raw), &rets); err != nil {
-			t.Fatalf("Unmarshal failed: %v", err)
-		}
-		want := []ReturnSpec{
-			{Mode: ModeOwned},
-			{Mode: ModeRef, BorrowsFrom: "receiver"},
-			{Mode: ModeMut, BorrowsFrom: "param:0"},
-		}
-		if !reflect.DeepEqual(rets, want) {
-			t.Errorf("got %+v, want %+v", rets, want)
-		}
-
-		encoded, err := json.Marshal(rets)
-		if err != nil {
-			t.Fatalf("Marshal failed: %v", err)
-		}
-		var decoded []ReturnSpec
-		if err := json.Unmarshal(encoded, &decoded); err != nil {
-			t.Fatalf("round-trip Unmarshal failed: %v", err)
-		}
-		if !reflect.DeepEqual(decoded, want) {
-			t.Errorf("round-trip got %+v, want %+v", decoded, want)
-		}
-	})
-
-	t.Run("Invalid JSON types fail", func(t *testing.T) {
-		var p ParamSpec
-		if err := json.Unmarshal([]byte(`123`), &p); err == nil {
-			t.Error("expected error unmarshaling number into ParamSpec")
-		}
-		var r ReturnSpec
-		if err := json.Unmarshal([]byte(`[1,2]`), &r); err == nil {
-			t.Error("expected error unmarshaling array into ReturnSpec")
-		}
-	})
-}
-
-func TestLookupMethodFallback(t *testing.T) {
+func TestCustomThirdPartyTOML(t *testing.T) {
 	reg := NewRegistry()
-	err := reg.LoadBytes([]byte(`{
-		"version": "1",
-		"packages": {
-			"example.com/pkg": {
-				"methods": {
-					"(*Conn).Write": {"receiver": "mut", "params": ["ref"]},
-					"(Point).Norm": {"receiver": "ref", "returns": ["copy"]},
-					"(*Dual).Do": {"receiver": "mut"},
-					"(Dual).Do": {"receiver": "ref"}
-				}
-			}
-		}
-	}`))
+	err := reg.LoadBytes([]byte(`
+version = "1"
+
+[packages."github.com/acme/kv".types.Store]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+doc = "Embedded key-value store handle."
+
+[packages."github.com/acme/kv".functions.Open]
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."github.com/acme/kv".methods."(*Store).Get"]
+receiver = "ref"
+params = [
+  { mode = "ref", lifetime = "k", escapes = false },
+]
+returns = [
+  { mode = "ref", borrows_from = "receiver" },
+  "copy",
+]
+
+[packages."github.com/acme/kv".methods."(*Store).Close"]
+receiver = "move"
+returns = ["copy"]
+`))
 	if err != nil {
 		t.Fatalf("LoadBytes failed: %v", err)
 	}
 
-	// Exact pointer match
+	storeType, ok := reg.LookupType("github.com/acme/kv", "Store")
+	if !ok || storeType.Mode != ModeOwned || !storeType.MustDrop || storeType.Doc == "" {
+		t.Errorf("unexpected Store type: %+v (ok=%v)", storeType, ok)
+	}
+
+	getSpec, ok := reg.LookupMethod("github.com/acme/kv", "Store", true, "Get")
+	if !ok {
+		t.Fatal("expected (*Store).Get")
+	}
+	wantParams := []ParamSpec{{Mode: ModeRef, Lifetime: "k", Escapes: false}}
+	wantReturns := []ReturnSpec{{Mode: ModeRef, BorrowsFrom: "receiver"}, {Mode: ModeCopy}}
+	if !reflect.DeepEqual(getSpec.Params, wantParams) {
+		t.Errorf("Get params = %+v, want %+v", getSpec.Params, wantParams)
+	}
+	if !reflect.DeepEqual(getSpec.Returns, wantReturns) {
+		t.Errorf("Get returns = %+v, want %+v", getSpec.Returns, wantReturns)
+	}
+}
+
+func TestLookupMethodFallback(t *testing.T) {
+	reg := NewRegistry()
+	err := reg.LoadBytes([]byte(`
+version = "1"
+
+[packages."example.com/pkg".methods."(*Conn).Write"]
+receiver = "mut"
+params = ["ref"]
+
+[packages."example.com/pkg".methods."(Point).Norm"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages."example.com/pkg".methods."(*Dual).Do"]
+receiver = "mut"
+
+[packages."example.com/pkg".methods."(Dual).Do"]
+receiver = "ref"
+`))
+	if err != nil {
+		t.Fatalf("LoadBytes failed: %v", err)
+	}
+
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Conn", true, "Write"); !ok || ms.Receiver != ModeMut {
 		t.Errorf("exact ptr lookup failed: %+v, ok=%v", ms, ok)
 	}
-	// Value lookup falls back to pointer method
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Conn", false, "Write"); !ok || ms.Receiver != ModeMut {
 		t.Errorf("value->ptr fallback failed: %+v, ok=%v", ms, ok)
 	}
-	// Exact value match
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Point", false, "Norm"); !ok || ms.Receiver != ModeRef {
 		t.Errorf("exact value lookup failed: %+v, ok=%v", ms, ok)
 	}
-	// Pointer lookup falls back to value method
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Point", true, "Norm"); !ok || ms.Receiver != ModeRef {
 		t.Errorf("ptr->value fallback failed: %+v, ok=%v", ms, ok)
 	}
-	// Leading * in type name is normalized
 	if ms, ok := reg.LookupMethod("example.com/pkg", "*Conn", false, "Write"); !ok || ms.Receiver != ModeMut {
 		t.Errorf("leading * lookup failed: %+v, ok=%v", ms, ok)
 	}
-	// Exact match takes precedence when both forms exist
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", true, "Do"); !ok || ms.Receiver != ModeMut {
 		t.Errorf("expected (*Dual).Do to win for isPtr=true, got %+v", ms)
 	}
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", false, "Do"); !ok || ms.Receiver != ModeRef {
 		t.Errorf("expected (Dual).Do to win for isPtr=false, got %+v", ms)
 	}
-	// Missing lookups
 	if _, ok := reg.LookupMethod("example.com/pkg", "Conn", true, "Missing"); ok {
 		t.Error("expected missing method lookup to return false")
 	}
@@ -268,28 +369,17 @@ func TestOverrideAndDefensiveCopy(t *testing.T) {
 		t.Fatalf("DefaultRegistry() failed: %v", err)
 	}
 
-	// Override os.File without wiping out other os symbols
-	override := `{
-		"version": "1",
-		"packages": {
-			"os": {
-				"types": {
-					"File": {
-						"mode": "owned",
-						"must_drop": false
-					}
-				}
-			},
-			"github.com/custom/lib": {
-				"functions": {
-					"Consume": {
-						"params": ["move"],
-						"returns": ["copy"]
-					}
-				}
-			}
-		}
-	}`
+	override := `
+version = "1"
+
+[packages.os.types.File]
+mode = "owned"
+must_drop = false
+
+[packages."github.com/custom/lib".functions.Consume]
+params = ["move"]
+returns = ["copy"]
+`
 	if err := reg.LoadBytes([]byte(override)); err != nil {
 		t.Fatalf("LoadBytes override failed: %v", err)
 	}
@@ -302,12 +392,10 @@ func TestOverrideAndDefensiveCopy(t *testing.T) {
 		t.Error("expected os.File must_drop to be overridden to false")
 	}
 
-	// Existing untouched os symbol should still be present
 	if _, ok := reg.LookupFunc("os", "Open"); !ok {
 		t.Error("expected os.Open to remain registered after partial package override")
 	}
 
-	// New third-party package symbol should be present
 	consumeSpec, ok := reg.LookupFunc("github.com/custom/lib", "Consume")
 	if !ok || len(consumeSpec.Params) != 1 || consumeSpec.Params[0].Mode != ModeMove {
 		t.Errorf("unexpected custom Consume spec: %+v (ok=%v)", consumeSpec, ok)
@@ -324,33 +412,31 @@ func TestOverrideAndDefensiveCopy(t *testing.T) {
 func TestLoadFileAndLoadDir(t *testing.T) {
 	dir := t.TempDir()
 
-	file1 := filepath.Join(dir, "01-base.borrow.json")
-	file2 := filepath.Join(dir, "02-override.borrow.json")
-	ignored := filepath.Join(dir, "notes.json")
+	file1 := filepath.Join(dir, "01-base.borrow.toml")
+	file2 := filepath.Join(dir, "02-override.borrow.toml")
+	ignored := filepath.Join(dir, "notes.toml")
 
-	if err := os.WriteFile(file1, []byte(`{
-		"version": "1",
-		"packages": {
-			"example.com/a": {
-				"types": {"Handle": {"mode": "owned", "must_drop": true, "drop_methods": ["Close"]}}
-			}
-		}
-	}`), 0o600); err != nil {
+	if err := os.WriteFile(file1, []byte(`
+version = "1"
+
+[packages."example.com/a".types.Handle]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(file2, []byte(`{
-		"version": "1",
-		"packages": {
-			"example.com/a": {
-				"types": {"Handle": {"mode": "shared"}}
-			}
-		}
-	}`), 0o600); err != nil {
+	if err := os.WriteFile(file2, []byte(`
+version = "1"
+
+[packages."example.com/a".types.Handle]
+mode = "shared"
+`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := os.WriteFile(ignored, []byte(`not valid json`), 0o600); err != nil {
+	if err := os.WriteFile(ignored, []byte(`not valid toml ===`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -364,8 +450,50 @@ func TestLoadFileAndLoadDir(t *testing.T) {
 		t.Errorf("expected 02-override to win, got %+v (ok=%v)", ts, ok)
 	}
 
-	if err := reg.LoadFile(filepath.Join(dir, "does-not-exist.borrow.json")); err == nil {
+	if err := reg.LoadFile(filepath.Join(dir, "does-not-exist.borrow.toml")); err == nil {
 		t.Error("expected error loading nonexistent file")
+	}
+}
+
+func TestDecodeErrors(t *testing.T) {
+	cases := []struct {
+		name    string
+		toml    string
+		wantErr string
+	}{
+		{
+			name:    "unknown top-level key",
+			toml:    "version = \"1\"\nextra = true\n",
+			wantErr: "unknown top-level key",
+		},
+		{
+			name:    "unknown type field",
+			toml:    "version = \"1\"\n[packages.p.types.T]\nmode = \"owned\"\nfoo = 1\n",
+			wantErr: "unknown field",
+		},
+		{
+			name:    "wrong param type",
+			toml:    "version = \"1\"\n[packages.p.functions.F]\nparams = [123]\n",
+			wantErr: "must be a mode string or inline table",
+		},
+		{
+			name:    "wrong return type",
+			toml:    "version = \"1\"\n[packages.p.functions.F]\nreturns = [true]\n",
+			wantErr: "must be a mode string or inline table",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := NewRegistry()
+			err := reg.LoadBytes([]byte(tc.toml))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
 	}
 }
 
@@ -513,16 +641,261 @@ func TestValidateErrors(t *testing.T) {
 	}
 }
 
-func TestJSONSchemaFileIsValid(t *testing.T) {
-	data, err := os.ReadFile("schema.json")
+func TestParseYAML(t *testing.T) {
+	input := `
+# Full-line comment
+version: "1" # inline comment
+packages:
+  "encoding/json":
+    functions:
+      Unmarshal:
+        params: [ref, mut]
+        returns: [copy]
+  os:
+    types:
+      File:
+        mode: owned
+        must_drop: true
+        drop_methods: [Close]
+        doc: "Open file \"handle\"\nwith newline"
+    methods:
+      "(*File).Read":
+        receiver: mut
+        params:
+          - mut
+        returns:
+          - copy
+          - copy
+      '(*File).Slice':
+        receiver: ref
+        params:
+          - mode: ref
+            lifetime: a
+            escapes: false
+        returns:
+          - mode: ref
+            borrows_from: receiver
+          - {mode: mut, borrows_from: param:0}
+`
+	doc, err := parseYAML([]byte(input))
 	if err != nil {
-		t.Fatalf("reading schema.json: %v", err)
+		t.Fatalf("parseYAML failed: %v", err)
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(data, &doc); err != nil {
-		t.Fatalf("schema.json is not valid JSON: %v", err)
+	if doc["version"] != "1" {
+		t.Errorf("version = %v, want 1", doc["version"])
 	}
-	if got, _ := doc["$schema"].(string); got != "https://json-schema.org/draft/2020-12/schema" {
-		t.Errorf("schema.json $schema = %q, want Draft 2020-12", got)
+	pkgs := doc["packages"].(map[string]any)
+	jsonPkg := pkgs["encoding/json"].(map[string]any)
+	unmarshal := jsonPkg["functions"].(map[string]any)["Unmarshal"].(map[string]any)
+	if !reflect.DeepEqual(unmarshal["params"], []any{"ref", "mut"}) {
+		t.Errorf("Unmarshal params = %#v", unmarshal["params"])
+	}
+	osPkg := pkgs["os"].(map[string]any)
+	fileType := osPkg["types"].(map[string]any)["File"].(map[string]any)
+	if fileType["must_drop"] != true {
+		t.Errorf("File.must_drop = %v, want true", fileType["must_drop"])
+	}
+	if fileType["doc"] != "Open file \"handle\"\nwith newline" {
+		t.Errorf("File.doc = %q", fileType["doc"])
+	}
+	sliceMethod := osPkg["methods"].(map[string]any)["(*File).Slice"].(map[string]any)
+	rets := sliceMethod["returns"].([]any)
+	if len(rets) != 2 {
+		t.Fatalf("expected 2 returns, got %d", len(rets))
+	}
+	r0 := rets[0].(map[string]any)
+	r1 := rets[1].(map[string]any)
+	if r0["borrows_from"] != "receiver" || r1["borrows_from"] != "param:0" {
+		t.Errorf("unexpected returns: %#v, %#v", r0, r1)
 	}
 }
+
+func TestParseYAMLErrors(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{"tabs for indent", "a:\n\tb: 1\n"},
+		{"duplicate key", "a: 1\na: 2\n"},
+		{"unterminated double quote", "a: \"hello\n"},
+		{"unterminated single quote", "a: 'hello\n"},
+		{"unterminated flow seq", "a: [1, 2\n"},
+		{"unterminated flow map", "a: {x: 1\n"},
+		{"bad indent", "a:\n  b: 1\n c: 2\n"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseYAML([]byte(tc.input)); err == nil {
+				t.Errorf("expected error for %q, got nil", tc.input)
+			}
+		})
+	}
+}
+
+func TestLoadYAMLAndAutoDetect(t *testing.T) {
+	yamlDoc := `
+version: 1
+packages:
+  "github.com/acme/cache":
+    types:
+      Cache:
+        mode: owned
+        must_drop: true
+        drop_methods: [Close]
+    methods:
+      "(*Cache).Get":
+        receiver: ref
+        params: [ref]
+        returns:
+          - mode: ref
+            borrows_from: receiver
+          - copy
+      "(*Cache).Close":
+        receiver: move
+        returns: [copy]
+`
+	// Explicit LoadYAMLBytes
+	reg1 := NewRegistry()
+	if err := reg1.LoadYAMLBytes([]byte(yamlDoc)); err != nil {
+		t.Fatalf("LoadYAMLBytes failed: %v", err)
+	}
+	if ts, ok := reg1.LookupType("github.com/acme/cache", "Cache"); !ok || !ts.MustDrop {
+		t.Errorf("unexpected Cache type: %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg1.LookupMethod("github.com/acme/cache", "Cache", true, "Get"); !ok || len(ms.Returns) != 2 || ms.Returns[0].BorrowsFrom != "receiver" {
+		t.Errorf("unexpected (*Cache).Get: %+v (ok=%v)", ms, ok)
+	}
+
+	// Auto-detecting LoadBytes handles YAML
+	reg2 := NewRegistry()
+	if err := reg2.LoadBytes([]byte(yamlDoc)); err != nil {
+		t.Fatalf("LoadBytes(YAML) failed: %v", err)
+	}
+	if _, ok := reg2.LookupType("github.com/acme/cache", "Cache"); !ok {
+		t.Error("expected Cache type via LoadBytes auto-detect")
+	}
+
+	// Auto-detecting LoadBytes handles TOML
+	tomlDoc := "version = \"1\"\n[packages.\"github.com/acme/t\".types.Item]\nmode = \"copy\"\n"
+	if err := reg2.LoadBytes([]byte(tomlDoc)); err != nil {
+		t.Fatalf("LoadBytes(TOML) failed: %v", err)
+	}
+	if ts, ok := reg2.LookupType("github.com/acme/t", "Item"); !ok || ts.Mode != ModeCopy {
+		t.Errorf("unexpected Item type: %+v (ok=%v)", ts, ok)
+	}
+}
+
+func TestMixedTOMLAndYAMLLayering(t *testing.T) {
+	authorDir := t.TempDir()
+	consumerDir := t.TempDir()
+
+	// Library author ships borrow.toml inside their package directory.
+	if err := os.WriteFile(filepath.Join(authorDir, "borrow.toml"), []byte(`
+version = "1"
+
+[packages."github.com/acme/db".types.Conn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+
+[packages."github.com/acme/db".methods."(*Conn).Query"]
+receiver = "mut"
+params = ["copy"]
+returns = ["owned", "copy"]
+
+[packages."github.com/acme/db".methods."(*Conn).Close"]
+receiver = "move"
+returns = ["copy"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Consumer overrides (*Conn).Query in .borrow.yaml and adds a helper in .borrow.yml.
+	if err := os.WriteFile(filepath.Join(consumerDir, "override.borrow.yaml"), []byte(`
+version: "1"
+packages:
+  "github.com/acme/db":
+    methods:
+      "(*Conn).Query":
+        receiver: ref
+        params: [copy]
+        returns: [owned, copy]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(consumerDir, "extra.borrow.yml"), []byte(`
+version: "1"
+packages:
+  "github.com/acme/db":
+    functions:
+      Ping:
+        params: [ref]
+        returns: [copy]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg, err := DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry() failed: %v", err)
+	}
+	if err := reg.DiscoverDir(authorDir); err != nil {
+		t.Fatalf("DiscoverDir(authorDir) failed: %v", err)
+	}
+	if err := reg.DiscoverDir(consumerDir); err != nil {
+		t.Fatalf("DiscoverDir(consumerDir) failed: %v", err)
+	}
+
+	// Author's Conn type and Close method remain intact.
+	if ts, ok := reg.LookupType("github.com/acme/db", "Conn"); !ok || !ts.MustDrop {
+		t.Errorf("expected author's Conn type, got %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("github.com/acme/db", "Conn", true, "Close"); !ok || ms.Receiver != ModeMove {
+		t.Errorf("expected author's Close method, got %+v (ok=%v)", ms, ok)
+	}
+
+	// Consumer's YAML override wins for (*Conn).Query.
+	if ms, ok := reg.LookupMethod("github.com/acme/db", "Conn", true, "Query"); !ok || ms.Receiver != ModeRef {
+		t.Errorf("expected consumer override receiver=ref for Query, got %+v (ok=%v)", ms, ok)
+	}
+
+	// Consumer's .yml addition is loaded.
+	if fs, ok := reg.LookupFunc("github.com/acme/db", "Ping"); !ok || len(fs.Params) != 1 || fs.Params[0].Mode != ModeRef {
+		t.Errorf("expected consumer Ping func, got %+v (ok=%v)", fs, ok)
+	}
+}
+
+func TestDiscoverDir(t *testing.T) {
+	reg := NewRegistry()
+
+	// Non-existent directory is silently ignored.
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	if err := reg.DiscoverDir(missing); err != nil {
+		t.Fatalf("DiscoverDir on missing dir returned error: %v", err)
+	}
+
+	// Existing directory with borrow.yaml + non-schema files.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "borrow.yaml"), []byte(`
+version: "1"
+packages:
+  "example.com/lib":
+    types:
+      Token:
+        mode: copy
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# not a schema"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := reg.DiscoverDir(dir); err != nil {
+		t.Fatalf("DiscoverDir failed: %v", err)
+	}
+	if ts, ok := reg.LookupType("example.com/lib", "Token"); !ok || ts.Mode != ModeCopy {
+		t.Errorf("expected Token from borrow.yaml, got %+v (ok=%v)", ts, ok)
+	}
+}
+

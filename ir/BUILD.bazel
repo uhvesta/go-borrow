@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "ir",
+    srcs = [
+        "builder.go",
+        "ir.go",
+        "print.go",
+    ],
+    importpath = "github.com/uhvesta/go-borrow/ir",
+    visibility = ["//visibility:public"],
+    deps = ["//schema"],
+)
+
+go_test(
+    name = "ir_test",
+    srcs = ["builder_test.go"],
+    embed = [":ir"],
+    deps = [
+        "//loader",
+        "//schema",
+    ],
+)
