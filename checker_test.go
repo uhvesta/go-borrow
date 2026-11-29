@@ -2813,5 +2813,231 @@ func badTwoFilesPartialDefer() {
 			t.Errorf("expected E008 in badTwoFilesPartialDefer, got:%s", formatDiags(res))
 		}
 	})
+
+	t.Run("BodyContractEnforcementOwnNewAliasesGenericsControlFlowAndWrappers", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import (
+	"bufio"
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+//borrow:params=ref
+func badReadOnlyWrites(n *int) {
+	*n = 42
+}
+
+//borrow:params=move
+func badForgetMovedFile(f *os.File) {
+}
+
+func badOwnNewLeavesSliceWritable() int {
+	s := []int{1, 2, 3}
+	o := own.New(s)
+	r := o.Borrow()
+	s[0] = 2
+	return r.Deref()[0]
+}
+
+func badOwnNewPreExistingAlias() {
+	s := []int{1, 2, 3}
+	old := s
+	o := own.New(s)
+	old[0] = 99
+	_ = o
+}
+
+func dup[T any](x T) (T, T) { return x, x }
+func wrapDup[U any](u U) (U, U) { return dup(u) }
+func discardGeneric[T any](x T) {}
+
+func badGenericDupAndDiscard() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	a, b := dup(f)
+	_ = a.Close()
+	_ = b.Close()
+
+	f2, err := os.Open("b")
+	if err != nil {
+		return
+	}
+	c, d := wrapDup(f2)
+	_ = c.Close()
+	_ = d.Close()
+
+	f3, err := os.Open("c")
+	if err != nil {
+		return
+	}
+	discardGeneric(f3)
+}
+
+func badSelectDefaultLeak(ch chan *os.File) {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	select {
+	case ch <- f:
+	default:
+	}
+}
+
+func badShortCircuitLeak(cond bool) {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	_ = cond && f.Close() == nil
+}
+
+func badBufioReaderOutlivesFile() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	r := bufio.NewReader(f)
+	_ = f.Close()
+	_, _ = r.ReadString('\n')
+}
+
+func badIndexSideEffect(s []int) int {
+	x := own.New(0)
+	v := s[x.IntoInner()]
+	return v + x.Get()
+}
+
+func badForwardGotoHidesUse() int {
+	x := own.New(1)
+	goto done
+done:
+	x.Drop()
+	return x.Get()
+}
+
+func ignoreCallback(fn func() error) {}
+
+func badIgnoreCloseCallback() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	ignoreCallback(f.Close)
+}
+`
+		res := checkSource(t, srcBad, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			if byFn[d.FuncName] == nil {
+				byFn[d.FuncName] = make(map[string]int)
+			}
+			byFn[d.FuncName][d.Code]++
+		}
+		if byFn["badReadOnlyWrites"][borrowck.ErrMutateWhileBorrowed] == 0 {
+			t.Errorf("expected E004 in badReadOnlyWrites, got:%s", formatDiags(res))
+		}
+		if byFn["badForgetMovedFile"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badForgetMovedFile, got:%s", formatDiags(res))
+		}
+		if byFn["badOwnNewLeavesSliceWritable"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badOwnNewLeavesSliceWritable, got:%s", formatDiags(res))
+		}
+		if byFn["badOwnNewPreExistingAlias"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badOwnNewPreExistingAlias, got:%s", formatDiags(res))
+		}
+		if byFn["badGenericDupAndDiscard"][borrowck.ErrDoubleMove] < 2 ||
+			byFn["badGenericDupAndDiscard"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected >=2 E002 (dup + wrapDup) and E008 (discardGeneric) in badGenericDupAndDiscard, got:%s", formatDiags(res))
+		}
+		if byFn["badSelectDefaultLeak"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badSelectDefaultLeak, got:%s", formatDiags(res))
+		}
+		if byFn["badShortCircuitLeak"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badShortCircuitLeak, got:%s", formatDiags(res))
+		}
+		if byFn["badBufioReaderOutlivesFile"][borrowck.ErrMoveWhileBorrowed] == 0 {
+			t.Errorf("expected E006 in badBufioReaderOutlivesFile, got:%s", formatDiags(res))
+		}
+		if byFn["badIndexSideEffect"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badIndexSideEffect, got:%s", formatDiags(res))
+		}
+		if byFn["badForwardGotoHidesUse"][borrowck.ErrUseAfterMove] == 0 {
+			t.Errorf("expected E001 in badForwardGotoHidesUse, got:%s", formatDiags(res))
+		}
+		if byFn["badIgnoreCloseCallback"][borrowck.ErrMustDropLeak] == 0 {
+			t.Errorf("expected E008 in badIgnoreCloseCallback, got:%s", formatDiags(res))
+		}
+
+		// Valid counterparts must produce zero diagnostics.
+		srcValid := `package testpkg
+
+import (
+	"bufio"
+	"os"
+)
+
+func idGen[T any](x T) T           { return x }
+func dupCopy[T any](x T) (T, T)    { return x, x }
+func swapGen[T any](a, b T) (T, T) { return b, a }
+
+//borrow:params=ref
+func validReadOnly(n *int) int { return *n }
+
+//borrow:params=move
+func validConsumeFile(f *os.File) { _ = f.Close() }
+
+func validGenericCopyAndLinearMove() (int, int) {
+	a, b := dupCopy(42)
+	f, err := os.Open("a")
+	if err != nil {
+		return a, b
+	}
+	f2 := idGen(f)
+	_ = f2.Close()
+
+	f3, err := os.Open("b")
+	if err != nil {
+		return a, b
+	}
+	f4, err := os.Open("c")
+	if err != nil {
+		_ = f3.Close()
+		return a, b
+	}
+	x, y := swapGen(f3, f4)
+	_ = x.Close()
+	_ = y.Close()
+	return a, b
+}
+
+func validSelectCloseOnDefault(ch chan *os.File) {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	select {
+	case ch <- f:
+	default:
+		_ = f.Close()
+	}
+}
+
+func validBufioReaderNLL() {
+	f, err := os.Open("a")
+	if err != nil {
+		return
+	}
+	r := bufio.NewReader(f)
+	_, _ = r.ReadString('\n')
+	_ = f.Close()
+}
+`
+		assertNoDiags(t, checkSource(t, srcValid, borrowck.Options{StrictDrops: true}))
+	})
 }
 

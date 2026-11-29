@@ -270,15 +270,23 @@ mode = "owned"
 
 [packages.bufio.functions.NewReader]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
+
+[packages.bufio.functions.NewReaderSize]
+params = ["mut", "copy"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages.bufio.functions.NewWriter]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
+
+[packages.bufio.functions.NewWriterSize]
+params = ["mut", "copy"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages.bufio.functions.NewScanner]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages.bufio.methods."(*Reader).Read"]
 receiver = "mut"
@@ -419,11 +427,11 @@ returns = ["copy"]
 
 [packages."encoding/json".functions.NewEncoder]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/json".functions.NewDecoder]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/json".methods."(*Encoder).Encode"]
 receiver = "mut"
@@ -886,7 +894,7 @@ returns = ["owned", "copy"]
 
 [packages."archive/zip".functions.NewWriter]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."archive/zip".methods."(*ReadCloser).Close"]
 receiver = "move"
@@ -917,11 +925,11 @@ doc = "Sequential writer for a tar archive; must be closed to write trailer."
 
 [packages."archive/tar".functions.NewReader]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."archive/tar".functions.NewWriter]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."archive/tar".methods."(*Reader).Next"]
 receiver = "mut"
@@ -964,11 +972,11 @@ doc = "Gzip stream writer; must be closed to flush compressed footer."
 
 [packages."compress/gzip".functions.NewReader]
 params = ["mut"]
-returns = ["owned", "copy"]
+returns = [{ mode = "owned", borrows_from = "param:0" }, "copy"]
 
 [packages."compress/gzip".functions.NewWriter]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."compress/gzip".methods."(*Reader).Read"]
 receiver = "mut"
@@ -1046,11 +1054,11 @@ doc = "Buffered CSV record writer."
 
 [packages."encoding/csv".functions.NewReader]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/csv".functions.NewWriter]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/csv".methods."(*Reader).Read"]
 receiver = "mut"
@@ -1093,11 +1101,11 @@ returns = ["copy"]
 
 [packages."encoding/xml".functions.NewEncoder]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/xml".functions.NewDecoder]
 params = ["mut"]
-returns = ["owned"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
 
 [packages."encoding/xml".methods."(*Encoder).Encode"]
 receiver = "mut"

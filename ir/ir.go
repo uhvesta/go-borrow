@@ -368,6 +368,27 @@ type StmtRawPtrEscape struct {
 func (*StmtRawPtrEscape) stmtNode()           {}
 func (s *StmtRawPtrEscape) Position() token.Pos { return s.Pos }
 
+// GenericBoundKind classifies a violated ownership requirement at a generic instantiation.
+type GenericBoundKind uint8
+
+const (
+	GenericCopyRequired GenericBoundKind = iota // Generic body duplicates/copies type parameter
+	GenericMustDropLeak                         // Generic body drops/ignores must-drop type parameter
+)
+
+// StmtGenericBoundError records a generic instantiation whose concrete type argument
+// violates the copyability or drop requirement inferred from the generic function body.
+type StmtGenericBoundError struct {
+	Kind      GenericBoundKind
+	FuncName  string
+	TypeParam string
+	TypeArg   string
+	Pos       token.Pos
+}
+
+func (*StmtGenericBoundError) stmtNode()           {}
+func (s *StmtGenericBoundError) Position() token.Pos { return s.Pos }
+
 // Terminator ends a BasicBlock and specifies control-flow successors.
 type Terminator interface {
 	termNode()
