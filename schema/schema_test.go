@@ -899,3 +899,136 @@ packages:
 	}
 }
 
+func TestSplitLibraryIncludesAndGlobs(t *testing.T) {
+	root := t.TempDir()
+	partsDir := filepath.Join(root, "parts")
+	if err := os.MkdirAll(partsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Split a single library ("example.com/db") across multiple TOML and YAML files.
+	if err := os.WriteFile(filepath.Join(partsDir, "01_types.borrow.toml"), []byte(`
+version = "1"
+
+[packages."example.com/db".types.Conn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Close"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(partsDir, "02_methods.borrow.yaml"), []byte(`
+version: "1"
+packages:
+  "example.com/db":
+    methods:
+      "(*Conn).Query":
+        receiver: ref
+        params: [copy]
+        returns: [owned, copy]
+      "(*Conn).Close":
+        receiver: move
+        returns: [copy]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Root index file composes parts via glob and overrides one method.
+	indexPath := filepath.Join(root, "borrow.toml")
+	if err := os.WriteFile(indexPath, []byte(`
+version = "1"
+includes = ["parts/*.borrow.*"]
+
+[packages."example.com/db".methods."(*Conn).Query"]
+receiver = "mut"
+params = ["copy"]
+returns = ["owned", "copy"]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry()
+	if err := reg.LoadFile(indexPath); err != nil {
+		t.Fatalf("LoadFile with includes failed: %v", err)
+	}
+
+	if ts, ok := reg.LookupType("example.com/db", "Conn"); !ok || !ts.MustDrop {
+		t.Errorf("expected Conn from 01_types.borrow.toml, got %+v (ok=%v)", ts, ok)
+	}
+	if ms, ok := reg.LookupMethod("example.com/db", "Conn", true, "Close"); !ok || ms.Receiver != ModeMove {
+		t.Errorf("expected (*Conn).Close from 02_methods.borrow.yaml, got %+v (ok=%v)", ms, ok)
+	}
+	// Parent file overrides included (*Conn).Query receiver from ref -> mut.
+	if ms, ok := reg.LookupMethod("example.com/db", "Conn", true, "Query"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("expected parent override (*Conn).Query receiver=mut, got %+v (ok=%v)", ms, ok)
+	}
+
+	// Verify include cycle detection.
+	cycA := filepath.Join(root, "a.borrow.toml")
+	cycB := filepath.Join(root, "b.borrow.toml")
+	_ = os.WriteFile(cycA, []byte("version = \"1\"\nincludes = [\"b.borrow.toml\"]\n"), 0o600)
+	_ = os.WriteFile(cycB, []byte("version = \"1\"\nincludes = [\"a.borrow.toml\"]\n"), 0o600)
+	if err := NewRegistry().LoadFile(cycA); err == nil || !strings.Contains(err.Error(), "cycle") {
+		t.Errorf("expected include cycle error, got %v", err)
+	}
+}
+
+func TestLoadDirRecursive(t *testing.T) {
+	root := t.TempDir()
+	subA := filepath.Join(root, "thirdparty", "db")
+	subB := filepath.Join(root, "thirdparty", "cache")
+	if err := os.MkdirAll(subA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(subA, "conn.borrow.toml"), []byte(`
+version = "1"
+[packages."example.com/db".types.Conn]
+mode = "owned"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subA, "tx.borrow.yaml"), []byte(`
+version: "1"
+packages:
+  "example.com/db":
+    types:
+      Tx:
+        mode: owned
+        must_drop: true
+        drop_methods: [Commit, Rollback]
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subB, "cache.borrow.toml"), []byte(`
+version = "1"
+[packages."example.com/cache".types.Client]
+mode = "shared"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry()
+	if err := reg.DiscoverDirRecursive(filepath.Join(root, "does-not-exist")); err != nil {
+		t.Fatalf("DiscoverDirRecursive on missing dir failed: %v", err)
+	}
+	if err := reg.LoadDirRecursive(root); err != nil {
+		t.Fatalf("LoadDirRecursive failed: %v", err)
+	}
+
+	if ts, ok := reg.LookupType("example.com/db", "Conn"); !ok || ts.Mode != ModeOwned {
+		t.Errorf("expected db.Conn, got %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("example.com/db", "Tx"); !ok || !ts.MustDrop {
+		t.Errorf("expected db.Tx, got %+v (ok=%v)", ts, ok)
+	}
+	if ts, ok := reg.LookupType("example.com/cache", "Client"); !ok || ts.Mode != ModeShared {
+		t.Errorf("expected cache.Client, got %+v (ok=%v)", ts, ok)
+	}
+}
+
+

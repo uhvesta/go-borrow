@@ -92,9 +92,10 @@ type PackageSpec struct {
 	Methods   map[string]FuncSpec
 }
 
-// File represents a top-level .borrow.toml schema document.
+// File represents a top-level .borrow.toml or .borrow.yaml schema document.
 type File struct {
 	Version  string
+	Includes []string
 	Packages map[string]PackageSpec
 }
 
@@ -189,24 +190,87 @@ func (r *Registry) decodeAndMerge(raw map[string]any, format string) error {
 
 // LoadFile reads, validates, and merges a .borrow.toml, .borrow.yaml, or
 // .borrow.yml file from disk into r, dispatching by file extension.
+// If the file specifies `includes`, each referenced file (or glob pattern,
+// resolved relative to the file's directory) is loaded first in sorted order
+// with cycle protection, and the parent file's entries merge on top.
 func (r *Registry) LoadFile(path string) error {
+	return r.loadFileWithVisited(path, make(map[string]bool))
+}
+
+func (r *Registry) loadFileWithVisited(path string, active map[string]bool) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		absPath = filepath.Clean(path)
+	}
+	if active[absPath] {
+		return fmt.Errorf("loading schema file %q: include cycle detected", path)
+	}
+	active[absPath] = true
+	defer delete(active, absPath)
+
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("reading schema file %q: %w", path, err)
 	}
-	var loadErr error
+	var raw map[string]any
+	var format string
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".yaml", ".yml":
-		loadErr = r.LoadYAMLBytes(data)
+		format = "YAML"
+		raw, err = parseYAML(data)
 	case ".toml":
-		loadErr = r.LoadTOMLBytes(data)
+		format = "TOML"
+		raw, err = parseTOML(data)
 	default:
-		loadErr = r.LoadBytes(data)
+		if looksLikeYAML(data) {
+			format = "YAML"
+			raw, err = parseYAML(data)
+		} else {
+			format = "TOML"
+			raw, err = parseTOML(data)
+		}
 	}
-	if loadErr != nil {
-		return fmt.Errorf("loading schema file %q: %w", path, loadErr)
+	if err != nil {
+		return fmt.Errorf("loading schema file %q: parsing schema %s: %w", path, format, err)
 	}
+	f, err := decodeFile(raw)
+	if err != nil {
+		return fmt.Errorf("loading schema file %q: decoding schema %s: %w", path, format, err)
+	}
+	if err := Validate(f); err != nil {
+		return fmt.Errorf("loading schema file %q: %w", path, err)
+	}
+
+	baseDir := filepath.Dir(path)
+	for _, inc := range f.Includes {
+		pattern := inc
+		if !filepath.IsAbs(pattern) {
+			pattern = filepath.Join(baseDir, pattern)
+		}
+		if hasGlobMeta(pattern) {
+			matches, globErr := filepath.Glob(pattern)
+			if globErr != nil {
+				return fmt.Errorf("loading schema file %q: invalid include glob %q: %w", path, inc, globErr)
+			}
+			sort.Strings(matches)
+			for _, m := range matches {
+				if err := r.loadFileWithVisited(m, active); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if err := r.loadFileWithVisited(pattern, active); err != nil {
+			return err
+		}
+	}
+
+	r.merge(f)
 	return nil
+}
+
+func hasGlobMeta(p string) bool {
+	return strings.ContainsAny(p, "*?[")
 }
 
 func isSchemaFileName(name string) bool {
@@ -245,10 +309,48 @@ func (r *Registry) LoadDir(dir string) error {
 	return nil
 }
 
+// LoadDirRecursive walks dir and all nested subdirectories, loading every
+// matching schema file in deterministic sorted path order and merging each into r.
+func (r *Registry) LoadDirRecursive(dir string) error {
+	var paths []string
+	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if isSchemaFileName(d.Name()) {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("walking schema directory %q: %w", dir, err)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		if err := r.LoadFile(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // DiscoverDir loads any schema files present in dir using the same matching
 // rules as LoadDir, silently returning nil if dir does not exist.
 func (r *Registry) DiscoverDir(dir string) error {
 	err := r.LoadDir(dir)
+	if err != nil && errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+// DiscoverDirRecursive loads any schema files present anywhere under dir
+// (including subdirectories), silently returning nil if dir does not exist.
+func (r *Registry) DiscoverDirRecursive(dir string) error {
+	err := r.LoadDirRecursive(dir)
 	if err != nil && errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
@@ -269,6 +371,19 @@ func decodeFile(raw map[string]any) (*File, error) {
 				f.Version = strconv.FormatInt(tv, 10)
 			default:
 				return nil, fmt.Errorf("version must be a string")
+			}
+		case "includes":
+			arr, ok := v.([]any)
+			if !ok {
+				return nil, fmt.Errorf("includes must be an array of strings")
+			}
+			f.Includes = make([]string, 0, len(arr))
+			for i, item := range arr {
+				s, ok := item.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return nil, fmt.Errorf("includes[%d] must be a non-empty string", i)
+				}
+				f.Includes = append(f.Includes, s)
 			}
 		case "packages":
 			pkgsMap, ok := v.(map[string]any)

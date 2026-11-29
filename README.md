@@ -231,6 +231,22 @@ packages:
         returns: [copy]
 ```
 
+### Splitting Schemas Across Multiple Files
+
+Library authors and consumers can split ownership definitions for one or more libraries across as many `.borrow.toml` / `.borrow.yaml` files as they like — entries for the same package are deep-merged per symbol:
+
+1. **Multiple files in a directory**: Drop `conn.borrow.toml`, `tx.borrow.yaml`, etc. in the package directory or under `.borrow/` (nested subdirectories under `.borrow/` and `-schema <dir>` are loaded recursively in sorted path order).
+2. **`includes` in a schema file**: Compose split files explicitly (with relative paths or globs; parent entries override included entries, with cycle detection):
+   ```toml
+   version = "1"
+   includes = [
+     "schemas/conn.borrow.toml",
+     "schemas/tx.borrow.yaml",
+     "schemas/extra/*.borrow.*",
+   ]
+   ```
+3. **Repeatable `-schema` CLI flags**: Pass `-schema a.borrow.toml -schema b.borrow.yaml -schema ./custom-schemas/`.
+
 ### 4-Tier Schema Precedence
 
 Schemas are merged per symbol in four layers, where later layers override earlier ones:

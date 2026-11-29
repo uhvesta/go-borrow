@@ -120,12 +120,12 @@ func main() {
 				os.Exit(2)
 			}
 		}
-		// Consumer workspace schemas.
+		// Consumer workspace schemas (including nested files under .borrow/).
 		if err := discover(absWorkDir); err != nil {
 			fmt.Fprintf(os.Stderr, "go-borrow: load workspace schema in %q: %v\n", absWorkDir, err)
 			os.Exit(2)
 		}
-		if err := discover(filepath.Join(absWorkDir, ".borrow")); err != nil {
+		if err := reg.DiscoverDirRecursive(filepath.Join(absWorkDir, ".borrow")); err != nil {
 			fmt.Fprintf(os.Stderr, "go-borrow: load .borrow schema dir: %v\n", err)
 			os.Exit(2)
 		}
@@ -138,7 +138,7 @@ func main() {
 			os.Exit(2)
 		}
 		if info.IsDir() {
-			if err := reg.LoadDir(sp); err != nil {
+			if err := reg.LoadDirRecursive(sp); err != nil {
 				fmt.Fprintf(os.Stderr, "go-borrow: load schema dir %q: %v\n", sp, err)
 				os.Exit(2)
 			}
