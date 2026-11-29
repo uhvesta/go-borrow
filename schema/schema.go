@@ -131,6 +131,12 @@ type LoadOptions struct {
 	// module.
 	OtherModules []string
 
+	// SkipOutOfModule, when true alongside AllowedModule or AllowedPackage,
+	// silently skips package sections outside the allowed scope instead of
+	// returning an error. Used when extracting in-module producer contracts
+	// from a directory that also hosts consumer workspace files.
+	SkipOutOfModule bool
+
 	// IgnorePolicies, when true, ignores any [[policies]] rules declared in the
 	// loaded schema and any files it includes.
 	IgnorePolicies bool
@@ -209,7 +215,60 @@ func (r *Registry) LockExisting() {
 }
 
 func lockedSymbolKey(kind, pkgPath, name string) string {
+	if kind == "method" {
+		name = canonicalMethodName(name)
+	}
 	return kind + ":" + pkgPath + ":" + name
+}
+
+func canonicalMethodName(name string) string {
+	if !strings.HasPrefix(name, "(") {
+		return name
+	}
+	closeIdx := strings.Index(name, ").")
+	if closeIdx <= 1 || closeIdx+2 >= len(name) {
+		return name
+	}
+	recv := strings.TrimPrefix(name[1:closeIdx], "*")
+	method := name[closeIdx+2:]
+	if recv == "" || method == "" {
+		return name
+	}
+	return recv + "." + method
+}
+
+func alternateMethodSpelling(name string) (string, bool) {
+	if !strings.HasPrefix(name, "(") {
+		return "", false
+	}
+	closeIdx := strings.Index(name, ").")
+	if closeIdx <= 1 || closeIdx+2 >= len(name) {
+		return "", false
+	}
+	recv := name[1:closeIdx]
+	method := name[closeIdx+2:]
+	if recv == "" || method == "" {
+		return "", false
+	}
+	if strings.HasPrefix(recv, "*") {
+		return "(" + strings.TrimPrefix(recv, "*") + ")." + method, true
+	}
+	return "(*" + recv + ")." + method, true
+}
+
+func sameSchemaSource(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil && errB == nil {
+		return filepath.Clean(absA) == filepath.Clean(absB)
+	}
+	return false
 }
 
 // DefaultRegistry returns a Registry preloaded with the embedded Go standard
@@ -418,7 +477,7 @@ func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, 
 }
 
 func validateScope(source string, f *File, opts LoadOptions) error {
-	if f == nil || (opts.AllowedModule == "" && opts.AllowedPackage == "") {
+	if f == nil || opts.SkipOutOfModule || (opts.AllowedModule == "" && opts.AllowedPackage == "") {
 		return nil
 	}
 	pkgPaths := make([]string, 0, len(f.Packages))
@@ -473,7 +532,7 @@ func (r *Registry) validateNoLockedOverride(source string, f *File, opts LoadOpt
 			}
 			sort.Strings(names)
 			for _, name := range names {
-				if loc, locked := r.locked[lockedSymbolKey("type", pkgPath, name)]; locked {
+				if loc, locked := r.locked[lockedSymbolKey("type", pkgPath, name)]; locked && !sameSchemaSource(loc, source) {
 					return formatErr("type", pkgPath, name, loc)
 				}
 			}
@@ -485,7 +544,7 @@ func (r *Registry) validateNoLockedOverride(source string, f *File, opts LoadOpt
 			}
 			sort.Strings(names)
 			for _, name := range names {
-				if loc, locked := r.locked[lockedSymbolKey("func", pkgPath, name)]; locked {
+				if loc, locked := r.locked[lockedSymbolKey("func", pkgPath, name)]; locked && !sameSchemaSource(loc, source) {
 					return formatErr("func", pkgPath, name, loc)
 				}
 			}
@@ -497,7 +556,7 @@ func (r *Registry) validateNoLockedOverride(source string, f *File, opts LoadOpt
 			}
 			sort.Strings(names)
 			for _, name := range names {
-				if loc, locked := r.locked[lockedSymbolKey("method", pkgPath, name)]; locked {
+				if loc, locked := r.locked[lockedSymbolKey("method", pkgPath, name)]; locked && !sameSchemaSource(loc, source) {
 					return formatErr("method", pkgPath, name, loc)
 				}
 			}
@@ -978,6 +1037,9 @@ func (r *Registry) merge(f *File, source string, opts LoadOptions) {
 		r.origins = make(map[string]string)
 	}
 	for pkgPath, pkgSpec := range f.Packages {
+		if opts.SkipOutOfModule && !opts.allowsPackage(pkgPath) {
+			continue
+		}
 		dst, ok := r.packages[pkgPath]
 		if !ok {
 			dst = &PackageSpec{
@@ -988,21 +1050,42 @@ func (r *Registry) merge(f *File, source string, opts LoadOptions) {
 			r.packages[pkgPath] = dst
 		}
 		for name, ts := range pkgSpec.Types {
+			k := lockedSymbolKey("type", pkgPath, name)
+			if opts.ForbidOverrideLocked {
+				if _, locked := r.locked[k]; locked {
+					continue
+				}
+			}
 			dst.Types[name] = cloneTypeSpec(ts)
 			if source != "" {
-				r.origins[lockedSymbolKey("type", pkgPath, name)] = source
+				r.origins[k] = source
 			}
 		}
 		for name, fs := range pkgSpec.Functions {
+			k := lockedSymbolKey("func", pkgPath, name)
+			if opts.ForbidOverrideLocked {
+				if _, locked := r.locked[k]; locked {
+					continue
+				}
+			}
 			dst.Functions[name] = cloneFuncSpec(fs)
 			if source != "" {
-				r.origins[lockedSymbolKey("func", pkgPath, name)] = source
+				r.origins[k] = source
 			}
 		}
 		for name, ms := range pkgSpec.Methods {
+			k := lockedSymbolKey("method", pkgPath, name)
+			if opts.ForbidOverrideLocked {
+				if _, locked := r.locked[k]; locked {
+					continue
+				}
+			}
+			if alt, ok := alternateMethodSpelling(name); ok {
+				delete(dst.Methods, alt)
+			}
 			dst.Methods[name] = cloneFuncSpec(ms)
 			if source != "" {
-				r.origins[lockedSymbolKey("method", pkgPath, name)] = source
+				r.origins[k] = source
 			}
 		}
 	}
@@ -1102,9 +1185,15 @@ func (r *Registry) MergeFileIfAbsent(f *File) {
 			}
 		}
 		for name, ms := range pkgSpec.Methods {
-			if _, exists := dst.Methods[name]; !exists {
-				dst.Methods[name] = cloneFuncSpec(ms)
+			if _, exists := dst.Methods[name]; exists {
+				continue
 			}
+			if alt, ok := alternateMethodSpelling(name); ok {
+				if _, exists := dst.Methods[alt]; exists {
+					continue
+				}
+			}
+			dst.Methods[name] = cloneFuncSpec(ms)
 		}
 	}
 }
@@ -1243,10 +1332,22 @@ func Validate(f *File) error {
 				return err
 			}
 		}
-		for methodKey, ms := range pkg.Methods {
+		seenCanonicalMethods := make(map[string]string, len(pkg.Methods))
+		methodKeys := make([]string, 0, len(pkg.Methods))
+		for methodKey := range pkg.Methods {
+			methodKeys = append(methodKeys, methodKey)
+		}
+		sort.Strings(methodKeys)
+		for _, methodKey := range methodKeys {
+			ms := pkg.Methods[methodKey]
 			if strings.TrimSpace(methodKey) == "" {
 				return fmt.Errorf("package %q: method key must not be empty", pkgPath)
 			}
+			canon := canonicalMethodName(methodKey)
+			if prev, dup := seenCanonicalMethods[canon]; dup {
+				return fmt.Errorf("package %q: duplicate method %q (same receiver/method identity as %q)", pkgPath, methodKey, prev)
+			}
+			seenCanonicalMethods[canon] = methodKey
 			if ms.Receiver != "" && !ms.Receiver.IsValid() {
 				return fmt.Errorf("package %q method %q: invalid receiver mode %q", pkgPath, methodKey, ms.Receiver)
 			}

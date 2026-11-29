@@ -237,7 +237,8 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 		return nil, err
 	}
 
-	// Collect all reachable *types.Package instances (targets + transitive imports).
+	// Collect all reachable package paths (targets + transitive imports).
+	targetTypes := make(map[string]*types.Package, len(pkgs))
 	byPath := make(map[string]*types.Package)
 	var visit func(tp *types.Package)
 	visit = func(tp *types.Package) {
@@ -253,22 +254,44 @@ func CheckSchemas(workDir string, patterns []string, cfg Config) ([]PackageResul
 		}
 	}
 	for _, lp := range pkgs {
-		if lp != nil {
+		if lp != nil && lp.Pkg != nil {
+			targetTypes[lp.Pkg.Path()] = lp.Pkg
 			visit(lp.Pkg)
 		}
 	}
 
 	paths := make([]string, 0, len(byPath))
+	var needDirect []string
 	for p := range byPath {
 		if reg.HasPackage(p) {
 			paths = append(paths, p)
+			if _, isTarget := targetTypes[p]; !isTarget {
+				needDirect = append(needDirect, p)
+			}
 		}
 	}
 	sort.Strings(paths)
 
+	// Load each non-target package directly so validation inspects the package's
+	// complete declaration scope instead of partial transitive gc export stubs.
+	var directTypes map[string]*types.Package
+	if len(needDirect) > 0 {
+		directTypes, err = loader.LoadPackageTypes(absWorkDir, needDirect)
+		if err != nil {
+			return nil, fmt.Errorf("analyzer: load packages for schema check: %w", err)
+		}
+	}
+
 	var results []PackageResult
 	for _, p := range paths {
-		issues := ValidatePackageSchema(byPath[p], reg)
+		tp := targetTypes[p]
+		if tp == nil {
+			tp = directTypes[p]
+		}
+		if tp == nil {
+			tp = byPath[p]
+		}
+		issues := ValidatePackageSchema(tp, reg)
 		if len(issues) == 0 {
 			continue
 		}

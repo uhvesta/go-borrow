@@ -1192,3 +1192,207 @@ params = []
 	}
 }
 
+func TestProducerMethodLockCanonicalizesReceiverSpelling(t *testing.T) {
+	tmpRoot := t.TempDir()
+	depDir := filepath.Join(tmpRoot, "dep")
+	appDir := filepath.Join(tmpRoot, "app")
+	borrowDir := filepath.Join(appDir, ".borrow")
+	for _, d := range []string{depDir, appDir, borrowDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.org/dep\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte(`package dep
+
+type Handle struct{}
+
+func (h *Handle) End() {}
+func (h *Handle) Use() {}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Producer declares (*Handle).End as consuming (receiver = "move").
+	if err := os.WriteFile(filepath.Join(depDir, "borrow.toml"), []byte(`version = "1"
+
+[packages."example.org/dep".types.Handle]
+mode = "owned"
+
+[packages."example.org/dep".methods."(*Handle).End"]
+receiver = "move"
+
+[packages."example.org/dep".methods."(*Handle).Use"]
+receiver = "ref"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.21\n\nrequire example.org/dep v0.0.0\n\nreplace example.org/dep => ../dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import "example.org/dep"
+
+func Bad() {
+	var h dep.Handle
+	h.End()
+	h.Use()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Consumer tries to override using value-receiver spelling "(Handle).End".
+	if err := os.WriteFile(filepath.Join(borrowDir, "override.borrow.toml"), []byte(`version = "1"
+
+[packages."example.org/dep".methods."(Handle).End"]
+receiver = "ref"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := analyzer.CheckPackages(appDir, []string{"."}, analyzer.Config{})
+	if err == nil {
+		t.Fatal("expected configuration error when consumer overrides producer (*Handle).End via (Handle).End")
+	}
+	if !strings.Contains(err.Error(), "override.borrow.toml") || !strings.Contains(err.Error(), "borrow.toml") {
+		t.Errorf("expected error pointing to both consumer and producer schema files, got: %v", err)
+	}
+}
+
+func TestInvocationDirectoryPreservesProducerAndWorkspaceEnforcement(t *testing.T) {
+	// Part 1: Checking ./producer from parent vs checking . from inside producer
+	// with -no-auto-schema must both enforce producer/borrow.toml.
+	root1 := t.TempDir()
+	prodDir := filepath.Join(root1, "producer")
+	if err := os.MkdirAll(prodDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root1, "go.mod"), []byte("module example.org/mono\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "producer.go"), []byte(`package producer
+
+type Token struct{}
+
+func New() *Token { return &Token{} }
+func (t *Token) End() {}
+func (t *Token) Use() {}
+
+func Bad() {
+	tok := New()
+	tok.End()
+	tok.Use()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(prodDir, "borrow.toml"), []byte(`version = "1"
+
+[packages."example.org/mono/producer".types.Token]
+mode = "owned"
+
+[packages."example.org/mono/producer".functions.New]
+returns = ["owned"]
+
+[packages."example.org/mono/producer".methods."(*Token).End"]
+receiver = "move"
+
+[packages."example.org/mono/producer".methods."(*Token).Use"]
+receiver = "ref"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hasE001 := func(results []analyzer.PackageResult) bool {
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrUseAfterMove {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	fromParent, err := analyzer.CheckPackages(root1, []string{"./producer"}, analyzer.Config{NoAutoSchema: true})
+	if err != nil {
+		t.Fatalf("CheckPackages from parent: %v", err)
+	}
+	if !hasE001(fromParent) {
+		t.Fatalf("expected E001 checking ./producer from parent with -no-auto-schema, got %+v", fromParent)
+	}
+
+	fromInside, err := analyzer.CheckPackages(prodDir, []string{"."}, analyzer.Config{NoAutoSchema: true})
+	if err != nil {
+		t.Fatalf("CheckPackages from inside producer: %v", err)
+	}
+	if !hasE001(fromInside) {
+		t.Fatalf("expected E001 checking . from inside producer with -no-auto-schema, got %+v", fromInside)
+	}
+
+	// Part 2: Running from a child directory must still discover the module root's .borrow/ strict policy.
+	root2 := t.TempDir()
+	subDir := filepath.Join(root2, "sub")
+	rootBorrow := filepath.Join(root2, ".borrow")
+	for _, d := range []string{subDir, rootBorrow} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root2, "go.mod"), []byte("module example.org/ws\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(rootBorrow, "policy.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["example.org/ws/**"]
+mode = "strict"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "sub.go"), []byte(`package sub
+
+import "unsafe"
+
+func Bad() unsafe.Pointer { return unsafe.Pointer(nil) }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	fromChild, err := analyzer.CheckPackages(subDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages from child dir: %v", err)
+	}
+	foundE012 := false
+	for _, r := range fromChild {
+		for _, d := range r.Diagnostics {
+			if d.Code == borrowck.ErrForbiddenUnsafe {
+				foundE012 = true
+			}
+		}
+	}
+	if !foundE012 {
+		t.Fatalf("expected E012 from module root .borrow/ strict policy when invoked from child dir, got %+v", fromChild)
+	}
+}
+
+func TestCheckSchemasRepoStdlibNoFalseUnresolved(t *testing.T) {
+	// Validates transitive stdlib packages (such as bufio.Scanner, net.Dial)
+	// directly rather than via partial transitive gc export stubs.
+	results, err := analyzer.CheckSchemas("..", []string{"./examples/webapi/..."}, analyzer.Config{
+		SchemaPaths: []string{"../examples/webapi/.borrow"},
+	})
+	if err != nil {
+		t.Fatalf("CheckSchemas failed: %v", err)
+	}
+	for _, res := range results {
+		for _, d := range res.Diagnostics {
+			t.Errorf("unexpected schema validation error in %q: %s", res.ImportPath, d.Message)
+		}
+	}
+}
+

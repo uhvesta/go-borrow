@@ -311,10 +311,12 @@ type StmtMove struct {
 func (*StmtMove) stmtNode()           {}
 func (s *StmtMove) Position() token.Pos { return s.Pos }
 
-// StmtSpawn represents a `go` statement that captures places into a new goroutine.
+// StmtSpawn represents a `go` statement (or channel send when ViaChannel is true)
+// that escapes places to another goroutine.
 type StmtSpawn struct {
-	Captured []Place
-	Pos      token.Pos
+	Captured   []Place
+	ViaChannel bool
+	Pos        token.Pos
 }
 
 func (*StmtSpawn) stmtNode()           {}
@@ -412,13 +414,14 @@ type BasicBlock struct {
 
 // Function is the CFG IR representation of a single Go function or method.
 type Function struct {
-	Name   string
-	Pos    token.Pos
-	Fset   *token.FileSet
-	Locals []Local
-	Blocks []*BasicBlock
-	Loans  []Loan
-	Entry  BlockID
+	Name                  string
+	Pos                   token.Pos
+	Fset                  *token.FileSet
+	Locals                []Local
+	Blocks                []*BasicBlock
+	Loans                 []Loan
+	Entry                 BlockID
+	DeclaredReturnOrigins map[int]LocalID // return index -> declared borrows_from receiver/param LocalID
 }
 
 // NewFunction initializes a Function with an entry basic block.

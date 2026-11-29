@@ -194,6 +194,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		}
 		absWorkDir = filepath.Clean(absWorkDir)
 	}
+	workspaceRoot := resolveWorkspaceRoot(absWorkDir, pkgs)
 
 	seenDirs := make(map[string]struct{})
 	discoverWithOpts := func(dir, importPath string, opts schema.LoadOptions) error {
@@ -231,9 +232,6 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 				continue
 			}
 			clean := filepath.Clean(dep.Dir)
-			if absWorkDir != "" && clean == absWorkDir {
-				continue
-			}
 			if _, exists := depDirMap[clean]; exists {
 				continue
 			}
@@ -246,6 +244,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 					AllowedPackage:   dep.ImportPath,
 					PackageModule:    lookupPkgModule,
 					OtherModules:     otherModules,
+					SkipOutOfModule:  workspaceRoot != "" && clean == workspaceRoot,
 					IgnorePolicies:   true,
 				},
 			}
@@ -257,7 +256,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 				continue
 			}
 			clean := filepath.Clean(impDir)
-			if absWorkDir != "" && clean == absWorkDir {
+			if workspaceRoot != "" && clean == workspaceRoot {
 				continue
 			}
 			if _, exists := depDirMap[clean]; exists {
@@ -283,22 +282,22 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		}
 	}
 
-	// Tier 3b: Author-shipped schemas in target package directories
-	// (excluding absWorkDir, which is loaded with workspace privileges in Tier 4).
+	// Tier 3b: Author-shipped schemas in target package directories.
+	// Even when invoked from inside a package directory (including at the
+	// module root), producer annotations scoped to the package's own module
+	// always load and are locked before Tier 4 consumer workspace discovery.
 	for _, pkg := range pkgs {
 		if pkg == nil || pkg.Dir == "" {
 			continue
 		}
 		clean := filepath.Clean(pkg.Dir)
-		if absWorkDir != "" && clean == absWorkDir {
-			continue
-		}
 		opts := schema.LoadOptions{
 			AllowedModule:    pkg.ModulePath,
 			AllowedModuleDir: pkg.ModuleDir,
 			AllowedPackage:   pkg.ImportPath,
 			PackageModule:    lookupPkgModule,
 			OtherModules:     otherModules,
+			SkipOutOfModule:  workspaceRoot != "" && clean == workspaceRoot,
 			IgnorePolicies:   true,
 		}
 		if err := discoverWithOpts(clean, pkg.ImportPath, opts); err != nil {
@@ -318,12 +317,19 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	}
 
 	if !cfg.NoAutoSchema {
-		// Tier 4: Consumer workspace schemas (workDir and workDir/.borrow/ recursively).
+		// Tier 4: Consumer workspace schemas discovered from the stable module
+		// root (workspaceRoot and workspaceRoot/.borrow/ recursively), plus any
+		// invocation-local absWorkDir/.borrow/ when invoked from a child directory.
 		// Workspace schemas may annotate any unannotated package/symbol and set [[policies]].
-		if absWorkDir != "" {
-			if err := reg.DiscoverDirWithOptions(absWorkDir, consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", absWorkDir, err)
+		if workspaceRoot != "" {
+			if err := reg.DiscoverDirWithOptions(workspaceRoot, consumerOpts); err != nil {
+				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", workspaceRoot, err)
 			}
+			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(workspaceRoot, ".borrow"), consumerOpts); err != nil {
+				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
+			}
+		}
+		if absWorkDir != "" && absWorkDir != workspaceRoot {
 			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(absWorkDir, ".borrow"), consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
 			}
@@ -452,4 +458,43 @@ func discoverDirExcluding(reg *schema.Registry, dir, excludeName string, opts sc
 		}
 	}
 	return nil
+}
+
+func resolveWorkspaceRoot(absWorkDir string, pkgs []*loader.LoadedPackage) string {
+	if absWorkDir == "" {
+		return ""
+	}
+	cleanWork := filepath.Clean(absWorkDir)
+	for _, pkg := range pkgs {
+		if pkg == nil || !pkg.ModuleMain || pkg.ModuleDir == "" {
+			continue
+		}
+		modDir := filepath.Clean(pkg.ModuleDir)
+		if isDirAncestorOrEqual(modDir, cleanWork) {
+			return modDir
+		}
+	}
+	cur := cleanWork
+	for {
+		if info, err := os.Stat(filepath.Join(cur, "go.mod")); err == nil && !info.IsDir() {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return cleanWork
+}
+
+func isDirAncestorOrEqual(ancestor, child string) bool {
+	if ancestor == child {
+		return true
+	}
+	rel, err := filepath.Rel(ancestor, child)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }

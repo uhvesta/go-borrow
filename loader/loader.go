@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -203,6 +204,83 @@ func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
 		loaded = append(loaded, lp)
 	}
 	return loaded, nil
+}
+
+// LoadPackageTypes directly loads full *types.Package instances (with complete
+// package scopes, never partial transitive gc export stubs) for the requested
+// Go package import paths resolved relative to dir.
+func LoadPackageTypes(dir string, importPaths []string) (map[string]*types.Package, error) {
+	if len(importPaths) == 0 {
+		return map[string]*types.Package{}, nil
+	}
+	if dir == "" {
+		dir = "."
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("loader: resolve directory %q: %w", dir, err)
+	}
+
+	seen := make(map[string]struct{}, len(importPaths))
+	uniq := make([]string, 0, len(importPaths))
+	for _, p := range importPaths {
+		if p == "" || p == "unsafe" || p == "C" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		uniq = append(uniq, p)
+	}
+	sort.Strings(uniq)
+	if len(uniq) == 0 {
+		return map[string]*types.Package{}, nil
+	}
+
+	allMeta, err := runGoListDeps(absDir, true, uniq)
+	if err != nil {
+		allMeta, err = runGoListDeps(absDir, false, uniq)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	fset := token.NewFileSet()
+	imp := newWorkspaceImporter(fset, absDir, false)
+	var workspaceMeta []*goListPackage
+	for _, meta := range allMeta {
+		if (meta.Module != nil && meta.Module.Main) || (meta.Module == nil && !meta.Standard) {
+			workspaceMeta = append(workspaceMeta, meta)
+		}
+	}
+	imp.registerAllMetadata(allMeta)
+	imp.registerMetadata(workspaceMeta)
+	imp.registerExports(allMeta, true)
+
+	out := make(map[string]*types.Package, len(uniq))
+	for _, p := range uniq {
+		// Workspace packages are type-checked from source and always have complete scopes.
+		imp.mu.Lock()
+		meta, isWorkspace := imp.metaByPath[p]
+		imp.mu.Unlock()
+		if isWorkspace && meta != nil && len(meta.GoFiles) > 0 {
+			lp, loadErr := imp.loadFromMeta(meta)
+			if loadErr == nil && lp != nil && lp.Pkg != nil {
+				out[p] = lp.Pkg
+				continue
+			}
+		}
+
+		// For compiled packages (stdlib and external dependencies), use a fresh
+		// gc export-data importer per requested package so an earlier package's
+		// transitive export stub cannot shadow p's own full export scope.
+		freshGC := importer.ForCompiler(fset, "gc", imp.lookupExport)
+		if tp, impErr := freshGC.Import(p); impErr == nil && tp != nil {
+			out[p] = tp
+		}
+	}
+	return out, nil
 }
 
 // LoadSource parses and type-checks a single in-memory Go source file with
@@ -799,24 +877,67 @@ func (w *workspaceImporter) loadFromMeta(meta *goListPackage) (*LoadedPackage, e
 	return lp, nil
 }
 
+var (
+	resolvedGoBinMu    sync.Mutex
+	resolvedGoBinCache = make(map[string]string)
+)
+
 // goBinary returns the path to the go tool, honoring GO_BORROW_GO_BIN when set
 // (used by hermetic Bazel test targets to point at the Bazel-managed Go SDK).
 func goBinary() string {
-	if p := os.Getenv("GO_BORROW_GO_BIN"); p != "" {
-		if !filepath.IsAbs(p) {
-			if srcdir := os.Getenv("TEST_SRCDIR"); srcdir != "" {
-				cand := filepath.Clean(filepath.Join(srcdir, "_main", p))
-				if _, err := os.Stat(cand); err == nil {
-					return cand
-				}
+	p := os.Getenv("GO_BORROW_GO_BIN")
+	if p == "" {
+		return "go"
+	}
+
+	resolvedGoBinMu.Lock()
+	if cached, ok := resolvedGoBinCache[p]; ok {
+		resolvedGoBinMu.Unlock()
+		return cached
+	}
+	resolvedGoBinMu.Unlock()
+
+	resolved := p
+	if !filepath.IsAbs(resolved) {
+		if srcdir := os.Getenv("TEST_SRCDIR"); srcdir != "" {
+			cand := filepath.Clean(filepath.Join(srcdir, "_main", resolved))
+			if _, err := os.Stat(cand); err == nil {
+				resolved = cand
 			}
 		}
-		if abs, err := filepath.Abs(p); err == nil {
-			return abs
-		}
-		return p
 	}
-	return "go"
+	if abs, err := filepath.Abs(resolved); err == nil {
+		resolved = abs
+	}
+
+	// If GO_BORROW_GO_BIN points to a runner wrapper (such as Bazel's
+	// @rules_go//go binary, which expects a go.mod in cwd), resolve the
+	// underlying GOROOT/bin/go executable once so invocations from child
+	// directories without a local go.mod work cleanly.
+	cmd := exec.Command(resolved, "env", "GOROOT")
+	if srcdir := os.Getenv("TEST_SRCDIR"); srcdir != "" {
+		mainDir := filepath.Join(srcdir, "_main")
+		if info, err := os.Stat(mainDir); err == nil && info.IsDir() {
+			cmd.Dir = mainDir
+		}
+	}
+	if out, err := cmd.Output(); err == nil {
+		goroot := strings.TrimSpace(string(out))
+		if goroot != "" {
+			realGo := filepath.Join(goroot, "bin", "go")
+			if runtime.GOOS == "windows" {
+				realGo += ".exe"
+			}
+			if info, err := os.Stat(realGo); err == nil && !info.IsDir() {
+				resolved = realGo
+			}
+		}
+	}
+
+	resolvedGoBinMu.Lock()
+	resolvedGoBinCache[p] = resolved
+	resolvedGoBinMu.Unlock()
+	return resolved
 }
 
 // runGoList executes `go list -json` (optionally with `-export`) in dir for

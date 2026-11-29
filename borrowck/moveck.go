@@ -402,6 +402,32 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 		}}
 	}
 
+	checkOverwriteMustDrop := func(cur moveState, target ir.Place, pos token.Pos) {
+		if !opts.StrictDrops || len(target.Projections) > 0 {
+			return
+		}
+		if int(target.Base) < 0 || int(target.Base) >= len(fn.Locals) {
+			return
+		}
+		l := fn.Locals[target.Base]
+		if !l.MustDrop || l.IsParam || l.IsTemp {
+			return
+		}
+		if isLocalMayBeLive(cur, l.ID) && !cur.deferredDrop[l.ID] {
+			name := l.Name
+			if name == "" {
+				name = fmt.Sprintf("_%d", l.ID)
+			}
+			emit(Diagnostic{
+				Code:     ErrMustDropLeak,
+				Severity: "error",
+				Pos:      pos,
+				FuncName: fn.Name,
+				Message:  fmt.Sprintf("cannot overwrite unclosed resource %q before closing, dropping, moving, or returning it", name),
+			})
+		}
+	}
+
 	for _, b := range fn.Blocks {
 		if !visited[b.ID] {
 			continue
@@ -410,6 +436,8 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 
 		for _, stmt := range b.Stmts {
 			switch st := stmt.(type) {
+			case *ir.StmtInit:
+				checkOverwriteMustDrop(cur, st.Target, st.Pos)
 			case *ir.StmtAssign:
 				if !st.InitOnly {
 					if ps, moved := findMovedConflict(cur, st.Source); moved {
@@ -432,6 +460,9 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 								Notes:    makeMoveNote(ps),
 							})
 						}
+					}
+					if !(len(st.Source.Projections) == 0 && st.Source.Base == st.Target.Base) {
+						checkOverwriteMustDrop(cur, st.Target, st.Pos)
 					}
 				}
 			case *ir.StmtMove:

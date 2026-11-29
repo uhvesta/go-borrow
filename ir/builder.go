@@ -116,15 +116,18 @@ func buildFuncWithClosures(fset *token.FileSet, decl *ast.FuncDecl, info *types.
 	}
 
 	// Register receiver, parameters, and named result variables.
+	var recvSlots []LocalID
+	var paramSlots []LocalID
 	if decl.Recv != nil {
-		b.registerFieldList(decl.Recv, true)
+		recvSlots = b.registerParamSlots(decl.Recv)
 	}
 	if decl.Type.Params != nil {
-		b.registerFieldList(decl.Type.Params, true)
+		paramSlots = b.registerParamSlots(decl.Type.Params)
 	}
 	if decl.Type.Results != nil {
 		b.namedResults = b.registerFieldList(decl.Type.Results, false)
 	}
+	b.populateDeclaredReturnOrigins(decl, recvSlots, paramSlots)
 
 	// Lower function body.
 	b.lowerBlockStmt(decl.Body)
@@ -354,6 +357,72 @@ func (b *builder) registerFieldList(fl *ast.FieldList, isParam bool) []LocalID {
 	return ids
 }
 
+func (b *builder) registerParamSlots(fl *ast.FieldList) []LocalID {
+	var slots []LocalID
+	for _, field := range fl.List {
+		if len(field.Names) == 0 {
+			slots = append(slots, LocalID(-1))
+			continue
+		}
+		for _, ident := range field.Names {
+			if ident.Name == "_" {
+				slots = append(slots, LocalID(-1))
+				continue
+			}
+			if obj, ok := b.info.Defs[ident].(*types.Var); ok {
+				id := b.ensureVar(obj, ident.Pos(), true)
+				slots = append(slots, id)
+			} else {
+				slots = append(slots, LocalID(-1))
+			}
+		}
+	}
+	return slots
+}
+
+func (b *builder) populateDeclaredReturnOrigins(decl *ast.FuncDecl, recvSlots, paramSlots []LocalID) {
+	if b.reg == nil || b.info == nil || decl == nil || decl.Name == nil {
+		return
+	}
+	fnObj, ok := b.info.Defs[decl.Name].(*types.Func)
+	if !ok || fnObj == nil || fnObj.Pkg() == nil {
+		return
+	}
+	var spec schema.FuncSpec
+	var found bool
+	if decl.Recv == nil {
+		spec, found = b.reg.LookupFunc(fnObj.Pkg().Path(), fnObj.Name())
+	} else if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Recv() != nil {
+		if pkgPath, typeName, isPtr := namedTypeInfo(sig.Recv().Type()); pkgPath != "" {
+			spec, found = b.reg.LookupMethod(pkgPath, typeName, isPtr, fnObj.Name())
+		}
+	}
+	if !found || len(spec.Returns) == 0 {
+		return
+	}
+	for retIdx, retSpec := range spec.Returns {
+		if retSpec.BorrowsFrom == "" {
+			continue
+		}
+		var expected LocalID = -1
+		if retSpec.BorrowsFrom == "receiver" {
+			if len(recvSlots) > 0 {
+				expected = recvSlots[0]
+			}
+		} else if strings.HasPrefix(retSpec.BorrowsFrom, "param:") {
+			if pIdx, err := strconv.Atoi(strings.TrimPrefix(retSpec.BorrowsFrom, "param:")); err == nil && pIdx >= 0 && pIdx < len(paramSlots) {
+				expected = paramSlots[pIdx]
+			}
+		}
+		if expected >= 0 {
+			if b.fn.DeclaredReturnOrigins == nil {
+				b.fn.DeclaredReturnOrigins = make(map[int]LocalID)
+			}
+			b.fn.DeclaredReturnOrigins[retIdx] = expected
+		}
+	}
+}
+
 func (b *builder) ensureVar(v *types.Var, pos token.Pos, isParam bool) LocalID {
 	if id, ok := b.vars[v]; ok {
 		return id
@@ -557,6 +626,13 @@ func (b *builder) writeTargetPlaceOf(expr ast.Expr) (Place, bool) {
 				}
 			}
 		}
+		if fnObj, _ := b.calleeFunc(e.Fun); fnObj != nil && fnObj.Pkg() != nil && isOwnPkgPath(fnObj.Pkg().Path()) && fnObj.Name() == "With" {
+			if len(e.Args) >= 1 {
+				if srcPlace, ok := b.placeOf(e.Args[0]); ok {
+					return srcPlace.WithDeref(), true
+				}
+			}
+		}
 	}
 	return Place{}, false
 }
@@ -662,11 +738,55 @@ func (b *builder) lowerStmt(stmt ast.Stmt, label string) {
 	case *ast.LabeledStmt:
 		b.lowerStmt(s.Stmt, s.Label.Name)
 	case *ast.SendStmt:
-		b.lowerExpr(s.Chan)
-		b.lowerValueArg(s.Value, "chan<-")
+		b.lowerSendStmt(s)
 	case *ast.EmptyStmt:
 		// no-op
 	}
+}
+
+func (b *builder) lowerSendStmt(s *ast.SendStmt) {
+	b.lowerExpr(s.Chan)
+	valType := b.info.TypeOf(s.Value)
+	valKind, _, _ := classifyType(valType, b.reg)
+	if p, ok := b.placeOf(s.Value); ok {
+		locKind := b.fn.Locals[p.Base].Kind
+		if locKind == KindRef || locKind == KindMut || valKind == KindRef || valKind == KindMut {
+			if locKind != KindRef && locKind != KindMut {
+				b.fn.Locals[p.Base].Kind = valKind
+			}
+			b.emit(&StmtSpawn{Captured: []Place{p}, ViaChannel: true, Pos: s.Pos()})
+			b.emit(&StmtRead{Place: p, Pos: s.Value.Pos()})
+			return
+		}
+		if locKind == KindOwned {
+			b.emit(&StmtMove{Place: p, Reason: "chan<-", Pos: s.Value.Pos()})
+			return
+		}
+		b.emit(&StmtRead{Place: p, Pos: s.Value.Pos()})
+		return
+	}
+	if valKind == KindRef || valKind == KindMut {
+		if p, ok := b.resolveOrMaterializePlace(s.Value); ok {
+			b.emit(&StmtSpawn{Captured: []Place{p}, ViaChannel: true, Pos: s.Pos()})
+			b.emit(&StmtRead{Place: p, Pos: s.Value.Pos()})
+			return
+		}
+	}
+	b.lowerValueArg(s.Value, "chan<-")
+}
+
+func isNilableMustDrop(l Local) bool {
+	if !l.MustDrop || l.Type == nil {
+		return false
+	}
+	u := types.Unalias(l.Type)
+	if _, ok := u.(*types.Pointer); ok {
+		return true
+	}
+	if _, ok := u.Underlying().(*types.Interface); ok {
+		return true
+	}
+	return false
 }
 
 func (b *builder) lowerDeclStmt(s *ast.DeclStmt) {
@@ -686,7 +806,7 @@ func (b *builder) lowerDeclStmt(s *ast.DeclStmt) {
 				}
 				if v, ok := b.info.Defs[ident].(*types.Var); ok {
 					id := b.ensureVar(v, ident.Pos(), false)
-					if b.fn.Locals[id].Kind == KindOwned {
+					if b.fn.Locals[id].Kind == KindOwned && !isNilableMustDrop(b.fn.Locals[id]) {
 						b.emit(&StmtInit{Target: LocalPlace(id), Pos: ident.Pos()})
 					}
 				}
@@ -2015,9 +2135,27 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 	}
 
 	switch funcName {
-	case "New", "NewShared":
+	case "New":
 		for _, arg := range call.Args {
-			b.lowerValueArg(arg, "own."+funcName+"()")
+			b.lowerValueArg(arg, "own.New()")
+		}
+		if firstTarget != nil {
+			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+		}
+		return true
+
+	case "NewShared":
+		for _, arg := range call.Args {
+			if p, ok := b.placeOf(arg); ok {
+				argType := b.info.TypeOf(arg)
+				if b.fn.Locals[p.Base].Kind == KindOwned || ContainsRefType(argType) {
+					b.emit(&StmtMove{Place: p, Reason: "own.NewShared()", Pos: arg.Pos()})
+					continue
+				}
+				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+				continue
+			}
+			b.lowerValueArg(arg, "own.NewShared()")
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -2091,6 +2229,7 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		}
 		if hasSrc {
 			b.emit(&StmtRead{Place: srcPlace, Pos: call.Pos()})
+			b.maybeEmitShallowCopy(call, srcPlace, firstTarget)
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -2357,13 +2496,21 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		}
 	}
 
-	// Resolve and apply argument modes.
+	// Resolve and apply argument modes. Keep borrow arguments live until after
+	// all call arguments are evaluated so conflicting borrows in one call are caught.
+	type deferredArgRead struct {
+		place Place
+		pos   token.Pos
+	}
+	var deferredTempReads []deferredArgRead
+	var deferredBaseReads []deferredArgRead
 	argPlaces := make([]Place, len(call.Args))
 	hasArgPlace := make([]bool, len(call.Args))
 	for i, arg := range call.Args {
 		ps := paramSpecAt(spec.Params, i)
 		p, ok := b.argPlaceUnwrappingAddr(arg)
-		if !ok && retBorrowsParam[i] {
+		argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
+		if !ok && (retBorrowsParam[i] || argKind == KindRef || argKind == KindMut) {
 			p, ok = b.resolveOrMaterializePlace(arg)
 		}
 		argPlaces[i] = p
@@ -2376,6 +2523,12 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 			continue
 		}
 
+		if b.fn.Locals[p.Base].Kind == KindMut && ps.Mode != schema.ModeMove {
+			tmp := b.newTemp(b.info.TypeOf(arg), KindMut, arg.Pos())
+			b.addBorrow(tmp, p, BorrowMut, arg.Pos())
+			deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
+		}
+
 		switch ps.Mode {
 		case schema.ModeMove:
 			b.emit(&StmtMove{Place: p, Reason: calleeName, Pos: arg.Pos()})
@@ -2385,11 +2538,21 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 			}
 		case schema.ModeRef:
 			if !retBorrowsParam[i] {
-				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
 			}
 		default:
-			b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+			if b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut {
+				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+			} else {
+				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+			}
 		}
+	}
+	for _, dr := range deferredTempReads {
+		b.emit(&StmtRead{Place: dr.place, Pos: dr.pos})
+	}
+	for _, dr := range deferredBaseReads {
+		b.emit(&StmtRead{Place: dr.place, Pos: dr.pos})
 	}
 
 	// Apply return specs to LHS targets.
@@ -2514,7 +2677,16 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		}
 	}
 
-	// Lower arguments using signature parameter types.
+	// Lower arguments using signature parameter types. Defer borrow-argument
+	// reads until after all arguments are evaluated so overlapping exclusive
+	// borrows within a single call (e.g. use(x.BorrowMut(), x.BorrowMut()) or
+	// use(m, m)) remain live simultaneously and conflict with E003.
+	type deferredArgRead struct {
+		place Place
+		pos   token.Pos
+	}
+	var deferredTempReads []deferredArgRead
+	var deferredBaseReads []deferredArgRead
 	var borrowCandidates []LocalID
 	for i, arg := range call.Args {
 		var paramType types.Type
@@ -2541,28 +2713,51 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		}
 
 		paramKind, _, _ := classifyType(paramType, b.reg)
+		argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
 		if argPlace, ok := b.placeOf(arg); ok {
+			locKind := b.fn.Locals[argPlace.Base].Kind
 			switch paramKind {
 			case KindOwned:
 				b.emit(&StmtMove{Place: argPlace, Reason: calleeName, Pos: arg.Pos()})
-			case KindRef, KindMut:
-				b.emit(&StmtRead{Place: argPlace, Pos: arg.Pos()})
+			case KindMut:
+				tmp := b.newTemp(paramType, KindMut, arg.Pos())
+				b.addBorrow(tmp, argPlace, BorrowMut, arg.Pos())
+				deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
+				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
+				borrowCandidates = append(borrowCandidates, argPlace.Base)
+			case KindRef:
+				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
 				borrowCandidates = append(borrowCandidates, argPlace.Base)
 			default:
-				if b.fn.Locals[argPlace.Base].Kind == KindOwned && paramType == nil {
+				if locKind == KindMut {
+					tmp := b.newTemp(b.info.TypeOf(arg), KindMut, arg.Pos())
+					b.addBorrow(tmp, argPlace, BorrowMut, arg.Pos())
+					deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
+				} else if locKind == KindRef {
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
+				} else if locKind == KindOwned && paramType == nil {
 					b.emit(&StmtMove{Place: argPlace, Reason: calleeName, Pos: arg.Pos()})
 				} else {
 					b.emit(&StmtRead{Place: argPlace, Pos: arg.Pos()})
 				}
 			}
-		} else if paramKind == KindRef || paramKind == KindMut {
+		} else if paramKind == KindRef || paramKind == KindMut || argKind == KindRef || argKind == KindMut {
 			if p, ok := b.resolveOrMaterializePlace(arg); ok {
-				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
-				borrowCandidates = append(borrowCandidates, p.Base)
+				deferredTempReads = append(deferredTempReads, deferredArgRead{place: p, pos: arg.Pos()})
+				if paramKind == KindRef || paramKind == KindMut {
+					borrowCandidates = append(borrowCandidates, p.Base)
+				}
 			}
 		} else if !b.tryLowerMutPtrEscape(arg) {
 			b.lowerExpr(arg)
 		}
+	}
+	for _, dr := range deferredTempReads {
+		b.emit(&StmtRead{Place: dr.place, Pos: dr.pos})
+	}
+	for _, dr := range deferredBaseReads {
+		b.emit(&StmtRead{Place: dr.place, Pos: dr.pos})
 	}
 
 	// Bind return targets.

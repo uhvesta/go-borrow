@@ -345,9 +345,6 @@ returns = ["copy"]
 
 [packages."example.com/pkg".methods."(*Dual).Do"]
 receiver = "mut"
-
-[packages."example.com/pkg".methods."(Dual).Do"]
-receiver = "ref"
 `))
 	if err != nil {
 		t.Fatalf("LoadBytes failed: %v", err)
@@ -369,10 +366,39 @@ receiver = "ref"
 		t.Errorf("leading * lookup failed: %+v, ok=%v", ms, ok)
 	}
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", true, "Do"); !ok || ms.Receiver != ModeMut {
-		t.Errorf("expected (*Dual).Do to win for isPtr=true, got %+v", ms)
+		t.Errorf("expected (*Dual).Do for isPtr=true, got %+v", ms)
+	}
+	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", false, "Do"); !ok || ms.Receiver != ModeMut {
+		t.Errorf("expected (*Dual).Do for isPtr=false, got %+v", ms)
+	}
+
+	// Same-file conflicting receiver spellings for the same Go method must be rejected.
+	if dupErr := NewRegistry().LoadBytes([]byte(`
+version = "1"
+
+[packages."example.com/pkg".methods."(*Dual).Do"]
+receiver = "mut"
+
+[packages."example.com/pkg".methods."(Dual).Do"]
+receiver = "ref"
+`)); dupErr == nil {
+		t.Errorf("expected error when single schema defines both (*Dual).Do and (Dual).Do")
+	}
+
+	// A later unlocked load using alternate receiver spelling replaces the canonical entry for both lookups.
+	if err := reg.LoadBytes([]byte(`
+version = "1"
+
+[packages."example.com/pkg".methods."(Dual).Do"]
+receiver = "ref"
+`)); err != nil {
+		t.Fatalf("LoadBytes override failed: %v", err)
+	}
+	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", true, "Do"); !ok || ms.Receiver != ModeRef {
+		t.Errorf("expected canonical override (Dual).Do for isPtr=true, got %+v", ms)
 	}
 	if ms, ok := reg.LookupMethod("example.com/pkg", "Dual", false, "Do"); !ok || ms.Receiver != ModeRef {
-		t.Errorf("expected (Dual).Do to win for isPtr=false, got %+v", ms)
+		t.Errorf("expected canonical override (Dual).Do for isPtr=false, got %+v", ms)
 	}
 	if _, ok := reg.LookupMethod("example.com/pkg", "Conn", true, "Missing"); ok {
 		t.Error("expected missing method lookup to return false")

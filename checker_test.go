@@ -1267,5 +1267,116 @@ func readDeferIfInit() {
 `
 		assertNoDiags(t, checkSource(t, srcDeferUncond, borrowck.Options{StrictDrops: true}))
 	})
+
+	t.Run("TwoExclusiveBorrowsInSingleCall", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func useTwo(a, b own.Mut[int]) {
+	a.Set(1)
+	b.Set(2)
+}
+
+func bad() {
+	x := own.New(0)
+	useTwo(x.BorrowMut(), x.BorrowMut())
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrBorrowConflict)
+	})
+
+	t.Run("DeclaredReturnOriginCheckedAgainstBody", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:params=ref,ref returns=ref:param:0
+func lies(a, b own.Ref[int]) own.Ref[int] {
+	return b
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("ReassignErasesLiveLoanOrOpenResource", func(t *testing.T) {
+		srcLoan := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func overwriteBorrowed() int {
+	x := own.New(1)
+	r := x.Borrow()
+	x = own.New(2)
+	return r.Deref()
+}
+`
+		assertHasCode(t, checkSource(t, srcLoan, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		srcDrop := `package testpkg
+
+import "os"
+
+func overwriteOpenFile() error {
+	f, err := os.Open("a")
+	if err != nil {
+		return err
+	}
+	f, err = os.Open("b")
+	if err != nil {
+		return err
+	}
+	return f.Close()
+}
+`
+		assertHasCode(t, checkSource(t, srcDrop, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+	})
+
+	t.Run("WithCallbackCannotReturnWritableSliceAlias", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func escapeSliceFromWith() {
+	x := own.New([]byte("hi"))
+	r := x.Borrow()
+	alias := own.With(r, func(p *[]byte) []byte {
+		return *p
+	})
+	alias[0] = 'X'
+	_ = r.Deref()
+}
+`
+		assertHasAnyCode(t, checkSource(t, src, borrowck.Options{}), borrowck.ErrShallowCopyAlias, borrowck.ErrMutateWhileBorrowed)
+	})
+
+	t.Run("ConcurrencyChannelSendBorrowAndNewSharedMapAlias", func(t *testing.T) {
+		srcChan := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func sendBorrow(ch chan own.Ref[int]) {
+	x := own.New(1)
+	ch <- x.Borrow()
+	x.Set(2)
+}
+`
+		assertHasCode(t, checkSource(t, srcChan, borrowck.Options{}), borrowck.ErrGoroutineBorrowEscape)
+
+		srcSharedMap := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func aliasSharedInput() {
+	m := map[string]int{"a": 1}
+	s := own.NewShared(m)
+	m["a"] = 2
+	_ = s.Deref()["a"]
+}
+`
+		assertHasCode(t, checkSource(t, srcSharedMap, borrowck.Options{}), borrowck.ErrUseAfterMove)
+	})
 }
 

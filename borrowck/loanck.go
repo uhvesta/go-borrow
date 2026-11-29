@@ -9,27 +9,33 @@ import (
 )
 
 type loanState struct {
-	origins     map[ir.LocalID]map[ir.LoanID]struct{}
-	issuedLoans map[ir.LoanID]struct{}
+	origins      map[ir.LocalID]map[ir.LoanID]struct{}
+	issuedLoans  map[ir.LoanID]struct{}
+	paramOrigins map[ir.LocalID]map[ir.LocalID]struct{}
 }
 
 func newLoanState() loanState {
 	return loanState{
-		origins:     make(map[ir.LocalID]map[ir.LoanID]struct{}),
-		issuedLoans: make(map[ir.LoanID]struct{}),
+		origins:      make(map[ir.LocalID]map[ir.LoanID]struct{}),
+		issuedLoans:  make(map[ir.LoanID]struct{}),
+		paramOrigins: make(map[ir.LocalID]map[ir.LocalID]struct{}),
 	}
 }
 
 func cloneLoanState(s loanState) loanState {
 	dst := loanState{
-		origins:     make(map[ir.LocalID]map[ir.LoanID]struct{}, len(s.origins)),
-		issuedLoans: make(map[ir.LoanID]struct{}, len(s.issuedLoans)),
+		origins:      make(map[ir.LocalID]map[ir.LoanID]struct{}, len(s.origins)),
+		issuedLoans:  make(map[ir.LoanID]struct{}, len(s.issuedLoans)),
+		paramOrigins: make(map[ir.LocalID]map[ir.LocalID]struct{}, len(s.paramOrigins)),
 	}
 	for local, loans := range s.origins {
 		dst.origins[local] = copyLoanSet(loans)
 	}
 	for id := range s.issuedLoans {
 		dst.issuedLoans[id] = struct{}{}
+	}
+	for local, params := range s.paramOrigins {
+		dst.paramOrigins[local] = copyLocalSet(params)
 	}
 	return dst
 }
@@ -58,12 +64,18 @@ func loanStateEqual(a, b loanState) bool {
 	if !loanSetEqual(a.issuedLoans, b.issuedLoans) {
 		return false
 	}
-	if len(a.origins) != len(b.origins) {
+	if len(a.origins) != len(b.origins) || len(a.paramOrigins) != len(b.paramOrigins) {
 		return false
 	}
 	for local, loansA := range a.origins {
 		loansB, ok := b.origins[local]
 		if !ok || !loanSetEqual(loansA, loansB) {
+			return false
+		}
+	}
+	for local, paramsA := range a.paramOrigins {
+		paramsB, ok := b.paramOrigins[local]
+		if !ok || !localSetEqual(paramsA, paramsB) {
 			return false
 		}
 	}
@@ -81,6 +93,15 @@ func joinLoanState(a, b loanState) loanState {
 		} else {
 			for id := range loansB {
 				res.origins[local][id] = struct{}{}
+			}
+		}
+	}
+	for local, paramsB := range b.paramOrigins {
+		if _, ok := res.paramOrigins[local]; !ok {
+			res.paramOrigins[local] = copyLocalSet(paramsB)
+		} else {
+			for id := range paramsB {
+				res.paramOrigins[local][id] = struct{}{}
 			}
 		}
 	}
@@ -102,6 +123,11 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 	case *ir.StmtBorrow:
 		st.origins[s.Target] = map[ir.LoanID]struct{}{s.LoanID: {}}
 		st.issuedLoans[s.LoanID] = struct{}{}
+		if srcPO := st.paramOrigins[s.Borrowed.Base]; len(srcPO) > 0 {
+			st.paramOrigins[s.Target] = copyLocalSet(srcPO)
+		} else {
+			delete(st.paramOrigins, s.Target)
+		}
 	case *ir.StmtReborrow:
 		var orig map[ir.LoanID]struct{}
 		if s.Merge && len(st.origins[s.Target]) > 0 {
@@ -115,6 +141,21 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		}
 		st.origins[s.Target] = orig
 		st.issuedLoans[s.LoanID] = struct{}{}
+
+		var po map[ir.LocalID]struct{}
+		if s.Merge && len(st.paramOrigins[s.Target]) > 0 {
+			po = copyLocalSet(st.paramOrigins[s.Target])
+		} else {
+			po = make(map[ir.LocalID]struct{})
+		}
+		for pid := range st.paramOrigins[s.Source] {
+			po[pid] = struct{}{}
+		}
+		if len(po) > 0 {
+			st.paramOrigins[s.Target] = po
+		} else {
+			delete(st.paramOrigins, s.Target)
+		}
 	case *ir.StmtAssign:
 		if !s.InitOnly {
 			if srcOrig := st.origins[s.Source.Base]; len(srcOrig) > 0 {
@@ -125,8 +166,17 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 			} else if len(s.Target.Projections) == 0 {
 				delete(st.origins, s.Target.Base)
 			}
+			if srcPO := st.paramOrigins[s.Source.Base]; len(srcPO) > 0 {
+				st.paramOrigins[s.Target.Base] = copyLocalSet(srcPO)
+				if s.IsMove && len(s.Source.Projections) == 0 && s.Source.Base != s.Target.Base {
+					delete(st.paramOrigins, s.Source.Base)
+				}
+			} else if len(s.Target.Projections) == 0 {
+				delete(st.paramOrigins, s.Target.Base)
+			}
 		} else if len(s.Target.Projections) == 0 {
 			delete(st.origins, s.Target.Base)
+			delete(st.paramOrigins, s.Target.Base)
 		}
 		if len(s.Target.Projections) == 0 {
 			killLoansOfBase(st, fn, s.Target.Base)
@@ -134,10 +184,12 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 	case *ir.StmtInit:
 		if len(s.Target.Projections) == 0 {
 			delete(st.origins, s.Target.Base)
+			delete(st.paramOrigins, s.Target.Base)
 			killLoansOfBase(st, fn, s.Target.Base)
 		}
 	case *ir.StmtStorageDead:
 		delete(st.origins, s.Local)
+		delete(st.paramOrigins, s.Local)
 		killLoansOfBase(st, fn, s.Local)
 	}
 }
@@ -234,6 +286,11 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 		var in loanState
 		if bid == fn.Entry {
 			in = newLoanState()
+			for _, l := range fn.Locals {
+				if l.IsParam {
+					in.paramOrigins[l.ID] = map[ir.LocalID]struct{}{l.ID: {}}
+				}
+			}
 			for _, pred := range b.Preds {
 				if visited[pred] {
 					in = joinLoanState(in, blockOut[pred])
@@ -433,6 +490,21 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 					}
 				}
 
+			case *ir.StmtInit:
+				for _, al := range active {
+					if ir.PlacesConflict(al.loan.Borrowed, s.Target) {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot assign to %q while it is borrowed", s.Target.Format(fn)),
+							Notes:    loanNotes(al, pt),
+						})
+						break
+					}
+				}
+
 			case *ir.StmtAssign:
 				if !s.InitOnly && s.IsMove {
 					for _, al := range active {
@@ -466,48 +538,80 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 				}
 
 			case *ir.StmtReturn:
-				for _, v := range s.Values {
+				for retIdx, v := range s.Values {
 					orig := cur.origins[v.Base]
-					if len(orig) == 0 {
-						continue
-					}
-					lids := make([]ir.LoanID, 0, len(orig))
-					for lid := range orig {
-						lids = append(lids, lid)
-					}
-					sort.Slice(lids, func(i, j int) bool { return lids[i] < lids[j] })
+					if len(orig) > 0 {
+						lids := make([]ir.LoanID, 0, len(orig))
+						for lid := range orig {
+							lids = append(lids, lid)
+						}
+						sort.Slice(lids, func(i, j int) bool { return lids[i] < lids[j] })
 
-					for _, lid := range lids {
-						if int(lid) < 0 || int(lid) >= len(fn.Loans) {
-							continue
-						}
-						loan := fn.Loans[lid]
-						if int(loan.Borrowed.Base) < 0 || int(loan.Borrowed.Base) >= len(fn.Locals) {
-							continue
-						}
-						borrowedLocal := fn.Locals[loan.Borrowed.Base]
-						// Reborrow loans targeting a reference local delegate to their
-						// underlying root loans (already propagated into cur.origins).
-						if reborrowLoans[lid] && (borrowedLocal.Kind == ir.KindRef || borrowedLocal.Kind == ir.KindMut) {
-							continue
-						}
-						if !borrowedLocal.IsParam {
-							var notes []Note
-							if loan.Pos.IsValid() {
-								notes = append(notes, Note{
-									Pos:     loan.Pos,
-									Message: "borrow created here",
-								})
+						for _, lid := range lids {
+							if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+								continue
 							}
-							emit(Diagnostic{
-								Code:     ErrDanglingBorrow,
-								Severity: "error",
-								Pos:      s.Pos,
-								FuncName: fn.Name,
-								Message:  fmt.Sprintf("cannot return borrow of local variable %q", loan.Borrowed.Format(fn)),
-								Notes:    notes,
-							})
-							break
+							loan := fn.Loans[lid]
+							if int(loan.Borrowed.Base) < 0 || int(loan.Borrowed.Base) >= len(fn.Locals) {
+								continue
+							}
+							borrowedLocal := fn.Locals[loan.Borrowed.Base]
+							// Reborrow loans targeting a reference local delegate to their
+							// underlying root loans (already propagated into cur.origins).
+							if reborrowLoans[lid] && (borrowedLocal.Kind == ir.KindRef || borrowedLocal.Kind == ir.KindMut) {
+								continue
+							}
+							if !borrowedLocal.IsParam {
+								var notes []Note
+								if loan.Pos.IsValid() {
+									notes = append(notes, Note{
+										Pos:     loan.Pos,
+										Message: "borrow created here",
+									})
+								}
+								emit(Diagnostic{
+									Code:     ErrDanglingBorrow,
+									Severity: "error",
+									Pos:      s.Pos,
+									FuncName: fn.Name,
+									Message:  fmt.Sprintf("cannot return borrow of local variable %q", loan.Borrowed.Format(fn)),
+									Notes:    notes,
+								})
+								break
+							}
+						}
+					}
+
+					// Verify return expression against any declared borrows_from origin
+					// (e.g. `//borrow:params=ref,ref returns=ref:param:0`).
+					if expectedParam, hasExpected := fn.DeclaredReturnOrigins[retIdx]; hasExpected {
+						actualParams := cur.paramOrigins[v.Base]
+						if len(actualParams) > 0 {
+							pids := make([]ir.LocalID, 0, len(actualParams))
+							for pid := range actualParams {
+								pids = append(pids, pid)
+							}
+							sort.Slice(pids, func(i, j int) bool { return pids[i] < pids[j] })
+							for _, pid := range pids {
+								if pid != expectedParam {
+									actualName := fmt.Sprintf("_%d", pid)
+									if int(pid) >= 0 && int(pid) < len(fn.Locals) && fn.Locals[pid].Name != "" {
+										actualName = fn.Locals[pid].Name
+									}
+									expectedName := fmt.Sprintf("_%d", expectedParam)
+									if int(expectedParam) >= 0 && int(expectedParam) < len(fn.Locals) && fn.Locals[expectedParam].Name != "" {
+										expectedName = fn.Locals[expectedParam].Name
+									}
+									emit(Diagnostic{
+										Code:     ErrDanglingBorrow,
+										Severity: "error",
+										Pos:      s.Pos,
+										FuncName: fn.Name,
+										Message:  fmt.Sprintf("returned borrow originates from parameter %q, violating declared borrows_from origin %q", actualName, expectedName),
+									})
+									break
+								}
+							}
 						}
 					}
 				}
@@ -520,12 +624,16 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 					local := fn.Locals[capPlace.Base]
 					switch local.Kind {
 					case ir.KindRef, ir.KindMut:
+						msg := fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn))
+						if s.ViaChannel {
+							msg = fmt.Sprintf("cannot send borrowed reference %q over channel", capPlace.Format(fn))
+						}
 						emit(Diagnostic{
 							Code:     ErrGoroutineBorrowEscape,
 							Severity: "error",
 							Pos:      s.Pos,
 							FuncName: fn.Name,
-							Message:  fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn)),
+							Message:  msg,
 						})
 					case ir.KindOwned:
 						for _, al := range active {

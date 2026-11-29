@@ -60,3 +60,20 @@ go_borrow_test(
     srcs = [":workspace_srcs"],
     strict_drops = True,
 )
+
+go_borrow_test(
+    name = "check_schema_test",
+    extra_args = ["-check-schema"],
+    packages = [
+        "./own/...",
+        "./schema/...",
+        "./ir/...",
+        "./borrowck/...",
+        "./loader/...",
+        "./analyzer/...",
+        "./cmd/...",
+        "./examples/...",
+    ],
+    schemas = ["//examples/webapi/.borrow:srcs"],
+    srcs = [":workspace_srcs"],
+)
