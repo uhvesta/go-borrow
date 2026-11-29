@@ -500,3 +500,219 @@ func caller() int {
 			hasMoveA, hasReborrowR2, FormatFunction(fn))
 	}
 }
+
+func TestContainsRefTypeAndShallowCopyRawPtrIR(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type Record struct {
+	Key     string
+	Value   string
+	Version int
+}
+
+type Holder struct {
+	Data map[string]Record
+}
+
+type Node struct {
+	Val  int
+	Next *Node
+}
+
+func consumePtr(p *Record) { _ = p }
+
+func testShallowAndRawPtr() []byte {
+	// Plain value struct: Deref() is copyable -> NO StmtShallowCopy.
+	rec := own.New(Record{Key: "k", Value: "v", Version: 1})
+	rr := rec.Borrow()
+	recCopy := rr.Deref()
+	_ = recCopy
+
+	// Slice: alias := rs.Deref() -> StmtShallowCopy; len(rs.Deref()) -> allowed.
+	bs := own.New([]byte("hello"))
+	rs := bs.Borrow()
+	_ = len(rs.Deref())
+	alias := rs.Deref()
+	_ = alias
+
+	// Struct containing map: immediate projection allowed, full copy -> StmtShallowCopy.
+	h := own.New(Holder{Data: map[string]Record{}})
+	rh := h.Borrow()
+	_ = rh.Deref().Data["k"]
+	hCopy := rh.Deref()
+	_ = hCopy
+
+	// Recursive pointer struct: ContainsRefType == true.
+	n := own.New(Node{Val: 1})
+	_ = n.Get()
+
+	// Mut.Ptr(): in-place field mutation allowed; assignment & arg escape -> StmtRawPtrEscape.
+	mr := rec.BorrowMut()
+	mr.Ptr().Version = 2
+	escaped := mr.Ptr()
+	_ = escaped
+	consumePtr(mr.Ptr())
+
+	// own.With / own.WithMut / own.WithMutDo
+	_ = own.With(bs.Borrow(), func(p *[]byte) int { return len(*p) })
+	_ = own.WithMut(bs.BorrowMut(), func(p *[]byte) int { return len(*p) })
+	own.WithMutDo(bs.BorrowMut(), func(p *[]byte) { *p = append(*p, '!') })
+
+	return rs.Deref()
+}
+`
+	funcs := buildTestPackage(t, src)
+	fn := findFunc(t, funcs, "testShallowAndRawPtr")
+
+	// Verify ContainsRefType directly on local inner types via recCopy, alias, hCopy.
+	if ContainsRefType(findLocal(t, fn, "recCopy").Type) {
+		t.Errorf("Record should NOT contain ref types")
+	}
+	if !ContainsRefType(findLocal(t, fn, "alias").Type) {
+		t.Errorf("[]byte SHOULD contain ref types")
+	}
+	if !ContainsRefType(findLocal(t, fn, "hCopy").Type) {
+		t.Errorf("Holder (with map field) SHOULD contain ref types")
+	}
+
+	var shallowCount, rawPtrCount int
+	for _, st := range allStmts(fn) {
+		switch st.(type) {
+		case *StmtShallowCopy:
+			shallowCount++
+		case *StmtRawPtrEscape:
+			rawPtrCount++
+		}
+	}
+	// Expect 3 StmtShallowCopy: `alias := rs.Deref()`, `hCopy := rh.Deref()`, and `return rs.Deref()`.
+	if shallowCount != 3 {
+		t.Errorf("expected 3 StmtShallowCopy statements, got %d\n%s", shallowCount, FormatFunction(fn))
+	}
+	// Expect 2 StmtRawPtrEscape: `escaped := mr.Ptr()` and `consumePtr(mr.Ptr())` (NOT `mr.Ptr().Version = 2`).
+	if rawPtrCount != 2 {
+		t.Errorf("expected 2 StmtRawPtrEscape statements, got %d\n%s", rawPtrCount, FormatFunction(fn))
+	}
+}
+
+func TestStructBorrowAndClosureDeferIR(t *testing.T) {
+	src := `package testpkg
+
+import (
+	"net"
+	"os"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type View struct {
+	Data own.Ref[int]
+}
+
+type MutView struct {
+	Data own.Mut[int]
+}
+
+func structAndClosure(path string, conn net.Conn) {
+	x := own.New(10)
+	v := View{Data: x.Borrow()}
+	_ = v.Data.Deref()
+
+	mv := MutView{Data: x.BorrowMut()}
+	mv.Data.Set(20)
+
+	r := x.Borrow()
+	cb := func() int { return r.Deref() }
+	_ = cb()
+
+	f, err := os.Open(path)
+	if err == nil {
+		defer func() {
+			_ = f.Close()
+		}()
+	}
+
+	_ = conn.Close()
+}
+`
+	funcs := buildTestPackage(t, src)
+	fn := findFunc(t, funcs, "structAndClosure")
+
+	if loc := findLocal(t, fn, "v"); loc.Kind != KindRef {
+		t.Errorf("View with Ref field should be KindRef, got %v", loc.Kind)
+	}
+	if loc := findLocal(t, fn, "mv"); loc.Kind != KindMut {
+		t.Errorf("MutView with Mut field should be KindMut, got %v", loc.Kind)
+	}
+	if loc := findLocal(t, fn, "conn"); loc.Kind != KindOwned || !loc.MustDrop {
+		t.Errorf("net.Conn should be KindOwned + MustDrop, got kind=%v mustDrop=%v", loc.Kind, loc.MustDrop)
+	}
+
+	var hasViewReborrow, hasCbReborrow, hasDeferFuncDrop, hasConnDrop bool
+	for _, st := range allStmts(fn) {
+		switch s := st.(type) {
+		case *StmtReborrow:
+			if fn.Locals[s.Target].Name == "v" {
+				hasViewReborrow = true
+			}
+			if fn.Locals[s.Target].Name == "cb" && fn.Locals[s.Source].Name == "r" {
+				hasCbReborrow = true
+			}
+		case *StmtDrop:
+			if s.Deferred && fn.Locals[s.Place.Base].Name == "f" {
+				hasDeferFuncDrop = true
+			}
+			if !s.Deferred && fn.Locals[s.Place.Base].Name == "conn" {
+				hasConnDrop = true
+			}
+		}
+	}
+	if !hasViewReborrow || !hasCbReborrow || !hasDeferFuncDrop || !hasConnDrop {
+		t.Fatalf("missing expected IR (viewReborrow=%v cbReborrow=%v deferFuncDrop=%v connDrop=%v)\n%s",
+			hasViewReborrow, hasCbReborrow, hasDeferFuncDrop, hasConnDrop, FormatFunction(fn))
+	}
+
+	// Verify nested closures were collected as standalone *Function entries.
+	var closureCount int
+	for _, f := range funcs {
+		if strings.HasPrefix(f.Name, "structAndClosure$closure") {
+			closureCount++
+		}
+	}
+	if closureCount != 2 {
+		t.Errorf("expected 2 collected closure functions, got %d", closureCount)
+	}
+}
+
+func TestIntraPackageBorrowDirectivesIR(t *testing.T) {
+	src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:params=ref,ref returns=ref:param:0
+func pickFirst(a own.Ref[int], b own.Ref[int]) own.Ref[int] {
+	_ = b.Deref()
+	return a.Reborrow()
+}
+
+func caller() int {
+	x := own.New(1)
+	y := own.New(2)
+	res := pickFirst(x.Borrow(), y.Borrow())
+	return res.Deref()
+}
+`
+	funcs := buildTestPackage(t, src)
+	fn := findFunc(t, funcs, "caller")
+
+	var hasResReborrow bool
+	for _, st := range allStmts(fn) {
+		if rb, ok := st.(*StmtReborrow); ok && fn.Locals[rb.Target].Name == "res" {
+			hasResReborrow = true
+		}
+	}
+	if !hasResReborrow {
+		t.Fatalf("expected StmtReborrow targeting res from //borrow: directive\n%s", FormatFunction(fn))
+	}
+}

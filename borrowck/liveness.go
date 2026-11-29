@@ -187,7 +187,9 @@ func stmtUseKill(stmt ir.Stmt) (uses []ir.LocalID, kills []ir.LocalID) {
 		kills = append(kills, s.Target)
 	case *ir.StmtReborrow:
 		uses = append(uses, s.Source)
-		kills = append(kills, s.Target)
+		if !s.Merge {
+			kills = append(kills, s.Target)
+		}
 	case *ir.StmtRead:
 		uses = append(uses, s.Place.Base)
 	case *ir.StmtWrite:
@@ -206,6 +208,10 @@ func stmtUseKill(stmt ir.Stmt) (uses []ir.LocalID, kills []ir.LocalID) {
 		}
 	case *ir.StmtStorageDead:
 		kills = append(kills, s.Local)
+	case *ir.StmtShallowCopy:
+		uses = append(uses, s.Place.Base)
+	case *ir.StmtRawPtrEscape:
+		uses = append(uses, s.Place.Base)
 	}
 	return uses, kills
 }

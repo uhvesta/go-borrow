@@ -103,7 +103,12 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		st.origins[s.Target] = map[ir.LoanID]struct{}{s.LoanID: {}}
 		st.issuedLoans[s.LoanID] = struct{}{}
 	case *ir.StmtReborrow:
-		orig := make(map[ir.LoanID]struct{})
+		var orig map[ir.LoanID]struct{}
+		if s.Merge && len(st.origins[s.Target]) > 0 {
+			orig = copyLoanSet(st.origins[s.Target])
+		} else {
+			orig = make(map[ir.LoanID]struct{})
+		}
 		orig[s.LoanID] = struct{}{}
 		for id := range st.origins[s.Source] {
 			orig[id] = struct{}{}
@@ -538,6 +543,24 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 						}
 					}
 				}
+
+			case *ir.StmtShallowCopy:
+				emit(Diagnostic{
+					Code:     ErrShallowCopyAlias,
+					Severity: "error",
+					Pos:      s.Pos,
+					FuncName: fn.Name,
+					Message:  fmt.Sprintf("cannot shallow-copy non-copyable inner type %q from %q; use own.With / own.WithMut or borrow a field instead", s.TypeName, s.Place.Format(fn)),
+				})
+
+			case *ir.StmtRawPtrEscape:
+				emit(Diagnostic{
+					Code:     ErrRawPointerEscape,
+					Severity: "error",
+					Pos:      s.Pos,
+					FuncName: fn.Name,
+					Message:  fmt.Sprintf("cannot escape raw pointer from %q; mutate fields in-place or use own.WithMut", s.Place.Format(fn)),
+				})
 			}
 
 			applyLoanStmt(&cur, fn, stmt)

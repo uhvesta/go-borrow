@@ -1,9 +1,11 @@
 load("@rules_go//go:def.bzl", "go_test")
+load("//bzl:go_borrow.bzl", "go_borrow_test")
 
 filegroup(
     name = "workspace_srcs",
     srcs = [
         "go.mod",
+        "//analyzer:srcs",
         "//borrowck:srcs",
         "//cmd/go-borrow:srcs",
         "//examples/demo:srcs",
@@ -33,4 +35,20 @@ go_test(
         "//loader",
         "//schema",
     ],
+)
+
+go_borrow_test(
+    name = "self_borrow_test",
+    packages = [
+        "./own/...",
+        "./schema/...",
+        "./ir/...",
+        "./borrowck/...",
+        "./loader/...",
+        "./analyzer/...",
+        "./cmd/...",
+        "./examples/...",
+    ],
+    srcs = [":workspace_srcs"],
+    strict_drops = True,
 )

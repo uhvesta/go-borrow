@@ -9,10 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/uhvesta/go-borrow/analyzer"
 	"github.com/uhvesta/go-borrow/borrowck"
 	"github.com/uhvesta/go-borrow/ir"
-	"github.com/uhvesta/go-borrow/loader"
-	"github.com/uhvesta/go-borrow/schema"
 )
 
 type stringList []string
@@ -74,105 +73,34 @@ func main() {
 		os.Exit(2)
 	}
 
-	pkgs, err := loader.LoadPackages(absWorkDir, patterns)
+	results, err := analyzer.CheckPackages(absWorkDir, patterns, analyzer.Config{
+		StrictDrops:  strictDrops,
+		SchemaPaths:  schemaPaths,
+		NoAutoSchema: noAuto,
+		DumpIR:       dumpIR,
+	})
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "go-borrow: load packages: %v\n", err)
+		fmt.Fprintf(os.Stderr, "go-borrow: %v\n", err)
 		os.Exit(2)
-	}
-
-	// Build layered ownership schema registry:
-	//   1. Built-in stdlib schema
-	//   2. Author-shipped schemas in imported & target package directories
-	//   3. Consumer workspace schemas (workDir and workDir/.borrow)
-	//   4. Explicit -schema CLI flags (highest precedence)
-	reg, err := schema.DefaultRegistry()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "go-borrow: load stdlib schema: %v\n", err)
-		os.Exit(2)
-	}
-
-	if !noAuto {
-		seenDirs := make(map[string]struct{})
-		discover := func(dir string) error {
-			if dir == "" {
-				return nil
-			}
-			clean := filepath.Clean(dir)
-			if _, ok := seenDirs[clean]; ok {
-				return nil
-			}
-			seenDirs[clean] = struct{}{}
-			return reg.DiscoverDir(clean)
-		}
-
-		// Author-shipped schemas in imported dependencies first, then target packages.
-		for _, pkg := range pkgs {
-			for _, impDir := range pkg.ImportDirs {
-				if err := discover(impDir); err != nil {
-					fmt.Fprintf(os.Stderr, "go-borrow: load author schema in %q: %v\n", impDir, err)
-					os.Exit(2)
-				}
-			}
-		}
-		for _, pkg := range pkgs {
-			if err := discover(pkg.Dir); err != nil {
-				fmt.Fprintf(os.Stderr, "go-borrow: load package schema in %q: %v\n", pkg.Dir, err)
-				os.Exit(2)
-			}
-		}
-		// Consumer workspace schemas (including nested files under .borrow/).
-		if err := discover(absWorkDir); err != nil {
-			fmt.Fprintf(os.Stderr, "go-borrow: load workspace schema in %q: %v\n", absWorkDir, err)
-			os.Exit(2)
-		}
-		if err := reg.DiscoverDirRecursive(filepath.Join(absWorkDir, ".borrow")); err != nil {
-			fmt.Fprintf(os.Stderr, "go-borrow: load .borrow schema dir: %v\n", err)
-			os.Exit(2)
-		}
-	}
-
-	for _, sp := range schemaPaths {
-		info, statErr := os.Stat(sp)
-		if statErr != nil {
-			fmt.Fprintf(os.Stderr, "go-borrow: stat schema %q: %v\n", sp, statErr)
-			os.Exit(2)
-		}
-		if info.IsDir() {
-			if err := reg.LoadDirRecursive(sp); err != nil {
-				fmt.Fprintf(os.Stderr, "go-borrow: load schema dir %q: %v\n", sp, err)
-				os.Exit(2)
-			}
-		} else {
-			if err := reg.LoadFile(sp); err != nil {
-				fmt.Fprintf(os.Stderr, "go-borrow: load schema file %q: %v\n", sp, err)
-				os.Exit(2)
-			}
-		}
-	}
-
-	opts := borrowck.Options{
-		StrictDrops: strictDrops,
 	}
 
 	var allJSON []jsonDiag
 	errorCount := 0
 
-	for _, pkg := range pkgs {
-		fns := ir.BuildPackage(pkg.Fset, pkg.Files, pkg.Info, reg)
-		for _, fn := range fns {
-			if dumpIR {
+	for _, res := range results {
+		if dumpIR {
+			for _, fn := range res.Functions {
 				fmt.Fprint(os.Stdout, ir.FormatFunction(fn))
 			}
-			diags := borrowck.CheckFunction(fn, opts)
-			for _, d := range diags {
-				if d.Severity == "" || d.Severity == "error" {
-					errorCount++
-				}
-				if jsonOut {
-					allJSON = append(allJSON, toJSONDiag(pkg.ImportPath, pkg.Fset, d))
-				} else {
-					fmt.Fprintln(os.Stderr, d.Format(pkg.Fset))
-				}
+		}
+		for _, d := range res.Diagnostics {
+			if d.Severity == "" || d.Severity == "error" {
+				errorCount++
+			}
+			if jsonOut {
+				allJSON = append(allJSON, toJSONDiag(res.ImportPath, res.Fset, d))
+			} else {
+				fmt.Fprintln(os.Stderr, d.Format(res.Fset))
 			}
 		}
 	}

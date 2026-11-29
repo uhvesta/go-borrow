@@ -1,0 +1,4 @@
+exports_files(
+    ["go_borrow.bzl"],
+    visibility = ["//visibility:public"],
+)

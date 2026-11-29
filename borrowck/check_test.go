@@ -506,3 +506,162 @@ func TestDiagnosticFormat(t *testing.T) {
 		t.Errorf("Format mismatch:\ngot:\n%s\nwant:\n%s", got, want)
 	}
 }
+
+func TestShallowCopyAliasE010(t *testing.T) {
+	fset, file, fn := newTestEnv("shallowCopy")
+
+	x := fn.NewLocal(ir.Local{Name: "x", Kind: ir.KindOwned, Pos: linePos(file, 2)})
+	r := fn.NewLocal(ir.Local{Name: "r", Kind: ir.KindRef, Pos: linePos(file, 3)})
+	l1 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(x), Target: r, Pos: linePos(file, 3)})
+
+	b := fn.Blocks[0]
+	b.Stmts = []ir.Stmt{
+		&ir.StmtInit{Target: ir.LocalPlace(x), Pos: linePos(file, 2)},
+		&ir.StmtBorrow{LoanID: l1, Target: r, Borrowed: ir.LocalPlace(x), Kind: ir.BorrowShared, Pos: linePos(file, 3)},
+		&ir.StmtShallowCopy{Place: ir.LocalPlace(r), TypeName: "[]byte", Pos: linePos(file, 4)},
+	}
+	b.Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset, ErrShallowCopyAlias)
+	if !strings.Contains(diags[0].Message, "[]byte") {
+		t.Errorf("expected type name in E010 message, got: %s", diags[0].Message)
+	}
+}
+
+func TestRawPointerEscapeE011(t *testing.T) {
+	fset, file, fn := newTestEnv("rawPtrEscape")
+
+	x := fn.NewLocal(ir.Local{Name: "x", Kind: ir.KindOwned, Pos: linePos(file, 2)})
+	m := fn.NewLocal(ir.Local{Name: "m", Kind: ir.KindMut, Pos: linePos(file, 3)})
+	l1 := fn.AddLoan(ir.Loan{Kind: ir.BorrowMut, Borrowed: ir.LocalPlace(x), Target: m, Pos: linePos(file, 3)})
+
+	b := fn.Blocks[0]
+	b.Stmts = []ir.Stmt{
+		&ir.StmtInit{Target: ir.LocalPlace(x), Pos: linePos(file, 2)},
+		&ir.StmtBorrow{LoanID: l1, Target: m, Borrowed: ir.LocalPlace(x), Kind: ir.BorrowMut, Pos: linePos(file, 3)},
+		&ir.StmtRawPtrEscape{Place: ir.LocalPlace(m), Pos: linePos(file, 4)},
+	}
+	b.Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset, ErrRawPointerEscape)
+}
+
+func TestMergeReborrowMultiFieldStruct(t *testing.T) {
+	fset, file, fn := newTestEnv("multiFieldStruct")
+
+	x := fn.NewLocal(ir.Local{Name: "x", Kind: ir.KindOwned, Pos: linePos(file, 2)})
+	y := fn.NewLocal(ir.Local{Name: "y", Kind: ir.KindOwned, Pos: linePos(file, 3)})
+	rx := fn.NewLocal(ir.Local{Name: "rx", Kind: ir.KindRef, Pos: linePos(file, 4)})
+	ry := fn.NewLocal(ir.Local{Name: "ry", Kind: ir.KindRef, Pos: linePos(file, 5)})
+	v := fn.NewLocal(ir.Local{Name: "v", Kind: ir.KindRef, Pos: linePos(file, 6)})
+
+	l1 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(x), Target: rx, Pos: linePos(file, 4)})
+	l2 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(y), Target: ry, Pos: linePos(file, 5)})
+	l3 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(rx), Target: v, Pos: linePos(file, 6)})
+	l4 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(ry), Target: v, Pos: linePos(file, 6)})
+
+	b := fn.Blocks[0]
+	b.Stmts = []ir.Stmt{
+		&ir.StmtInit{Target: ir.LocalPlace(x), Pos: linePos(file, 2)},
+		&ir.StmtInit{Target: ir.LocalPlace(y), Pos: linePos(file, 3)},
+		&ir.StmtBorrow{LoanID: l1, Target: rx, Borrowed: ir.LocalPlace(x), Kind: ir.BorrowShared, Pos: linePos(file, 4)},
+		&ir.StmtBorrow{LoanID: l2, Target: ry, Borrowed: ir.LocalPlace(y), Kind: ir.BorrowShared, Pos: linePos(file, 5)},
+		&ir.StmtReborrow{LoanID: l3, Target: v, Source: rx, Kind: ir.BorrowShared, Merge: false, Pos: linePos(file, 6)},
+		&ir.StmtReborrow{LoanID: l4, Target: v, Source: ry, Kind: ir.BorrowShared, Merge: true, Pos: linePos(file, 6)},
+		&ir.StmtWrite{Place: ir.LocalPlace(x), Pos: linePos(file, 7)}, // conflicts with merged loan l1 -> E004
+		&ir.StmtWrite{Place: ir.LocalPlace(y), Pos: linePos(file, 8)}, // conflicts with merged loan l2 -> E004
+		&ir.StmtRead{Place: ir.LocalPlace(v), Pos: linePos(file, 9)},
+	}
+	b.Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset, ErrMutateWhileBorrowed, ErrMutateWhileBorrowed)
+}
+
+func TestPathSensitiveGetOrInsertValid(t *testing.T) {
+	// Classic Polonius get_or_insert pattern:
+	//   if v, ok := get(m.Borrow()); ok { return v }
+	//   insert(m.BorrowMut())
+	//   return m.Borrow()
+	// Because v is only live in the early-return branch, m.BorrowMut() in the
+	// fallthrough branch must NOT conflict with the earlier shared borrow.
+	fset, file, fn := newTestEnv("getOrInsert")
+
+	m := fn.NewLocal(ir.Local{Name: "m", Kind: ir.KindOwned, IsParam: true, Pos: linePos(file, 1)})
+	t1 := fn.NewLocal(ir.Local{Name: "$t1", Kind: ir.KindRef, IsTemp: true, Pos: linePos(file, 2)})
+	v := fn.NewLocal(ir.Local{Name: "v", Kind: ir.KindRef, Pos: linePos(file, 2)})
+	t2 := fn.NewLocal(ir.Local{Name: "$t2", Kind: ir.KindMut, IsTemp: true, Pos: linePos(file, 5)})
+	t3 := fn.NewLocal(ir.Local{Name: "$t3", Kind: ir.KindRef, IsTemp: true, Pos: linePos(file, 6)})
+
+	l0 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(m), Target: t1, Pos: linePos(file, 2)})
+	l1 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(t1), Target: v, Pos: linePos(file, 2)})
+	l2 := fn.AddLoan(ir.Loan{Kind: ir.BorrowMut, Borrowed: ir.LocalPlace(m), Target: t2, Pos: linePos(file, 5)})
+	l3 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(m), Target: t3, Pos: linePos(file, 6)})
+
+	entry := fn.Blocks[0]
+	thenID := fn.NewBlock("if.then")
+	afterID := fn.NewBlock("if.after")
+
+	entry.Stmts = []ir.Stmt{
+		&ir.StmtBorrow{LoanID: l0, Target: t1, Borrowed: ir.LocalPlace(m), Kind: ir.BorrowShared, Pos: linePos(file, 2)},
+		&ir.StmtReborrow{LoanID: l1, Target: v, Source: t1, Kind: ir.BorrowShared, Pos: linePos(file, 2)},
+	}
+	entry.Term = &ir.TermBranch{True: thenID, False: afterID}
+
+	fn.Blocks[thenID].Stmts = []ir.Stmt{
+		&ir.StmtReturn{Values: []ir.Place{ir.LocalPlace(v)}, Pos: linePos(file, 3)},
+	}
+	fn.Blocks[thenID].Term = &ir.TermReturn{}
+
+	fn.Blocks[afterID].Stmts = []ir.Stmt{
+		&ir.StmtBorrow{LoanID: l2, Target: t2, Borrowed: ir.LocalPlace(m), Kind: ir.BorrowMut, Pos: linePos(file, 5)},
+		&ir.StmtWrite{Place: ir.LocalPlace(t2), Pos: linePos(file, 5)},
+		&ir.StmtBorrow{LoanID: l3, Target: t3, Borrowed: ir.LocalPlace(m), Kind: ir.BorrowShared, Pos: linePos(file, 6)},
+		&ir.StmtReturn{Values: []ir.Place{ir.LocalPlace(t3)}, Pos: linePos(file, 6)},
+	}
+	fn.Blocks[afterID].Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset)
+}
+
+func TestPathSensitiveGetOrInsertConflictE003(t *testing.T) {
+	// Same as get_or_insert, except v is ALSO used after m.BorrowMut() -> real E003 conflict.
+	fset, file, fn := newTestEnv("getOrInsertConflict")
+
+	m := fn.NewLocal(ir.Local{Name: "m", Kind: ir.KindOwned, IsParam: true, Pos: linePos(file, 1)})
+	t1 := fn.NewLocal(ir.Local{Name: "$t1", Kind: ir.KindRef, IsTemp: true, Pos: linePos(file, 2)})
+	v := fn.NewLocal(ir.Local{Name: "v", Kind: ir.KindRef, Pos: linePos(file, 2)})
+	t2 := fn.NewLocal(ir.Local{Name: "$t2", Kind: ir.KindMut, IsTemp: true, Pos: linePos(file, 5)})
+
+	l0 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(m), Target: t1, Pos: linePos(file, 2)})
+	l1 := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(t1), Target: v, Pos: linePos(file, 2)})
+	l2 := fn.AddLoan(ir.Loan{Kind: ir.BorrowMut, Borrowed: ir.LocalPlace(m), Target: t2, Pos: linePos(file, 5)})
+
+	entry := fn.Blocks[0]
+	thenID := fn.NewBlock("if.then")
+	afterID := fn.NewBlock("if.after")
+
+	entry.Stmts = []ir.Stmt{
+		&ir.StmtBorrow{LoanID: l0, Target: t1, Borrowed: ir.LocalPlace(m), Kind: ir.BorrowShared, Pos: linePos(file, 2)},
+		&ir.StmtReborrow{LoanID: l1, Target: v, Source: t1, Kind: ir.BorrowShared, Pos: linePos(file, 2)},
+	}
+	entry.Term = &ir.TermBranch{True: thenID, False: afterID}
+
+	fn.Blocks[thenID].Stmts = []ir.Stmt{
+		&ir.StmtReturn{Values: []ir.Place{ir.LocalPlace(v)}, Pos: linePos(file, 3)},
+	}
+	fn.Blocks[thenID].Term = &ir.TermReturn{}
+
+	fn.Blocks[afterID].Stmts = []ir.Stmt{
+		&ir.StmtBorrow{LoanID: l2, Target: t2, Borrowed: ir.LocalPlace(m), Kind: ir.BorrowMut, Pos: linePos(file, 5)}, // E003!
+		&ir.StmtWrite{Place: ir.LocalPlace(t2), Pos: linePos(file, 5)},
+		&ir.StmtReturn{Values: []ir.Place{ir.LocalPlace(v)}, Pos: linePos(file, 6)}, // keeps v live across l2!
+	}
+	fn.Blocks[afterID].Term = &ir.TermReturn{}
+
+	diags := CheckFunction(fn, Options{})
+	assertDiagCodes(t, diags, fset, ErrBorrowConflict)
+}

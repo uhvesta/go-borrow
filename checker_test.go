@@ -777,3 +777,311 @@ func materializeWorkspace(t *testing.T, srcRoot string) string {
 	return dstRoot
 }
 
+// -----------------------------------------------------------------------------
+// 5. Soundness (E010/E011), Struct Borrows, Closures, Interfaces, Directives, Polonius
+// -----------------------------------------------------------------------------
+
+func TestSoundnessAndAdvancedBorrowChecking(t *testing.T) {
+	t.Run("E010_ShallowCopySlice", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad() {
+	x := own.New([]byte("hi"))
+	r := x.Borrow()
+	alias := r.Deref()
+	_ = alias
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrShallowCopyAlias)
+	})
+
+	t.Run("E010_ShallowCopyReturn", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad(r own.Ref[map[string]int]) map[string]int {
+	return r.Deref()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrShallowCopyAlias)
+	})
+
+	t.Run("Valid_CopyableValueStructAndProjection", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type Record struct {
+	Key     string
+	Value   string
+	Version int
+}
+
+type Store struct {
+	data map[string]Record
+}
+
+func ok(r own.Ref[Store], rr own.Ref[Record], m own.Mut[Store]) (Record, int) {
+	rec := rr.Deref()
+	_ = r.Deref().data["k"]
+	n := len(r.Deref().data)
+	m.Ptr().data["k"] = rec
+	return rec, n
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertNoDiags(t, res)
+	})
+
+	t.Run("E011_RawPointerEscapeAssign", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad(m own.Mut[int]) {
+	p := m.Ptr()
+	*p = 42
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrRawPointerEscape)
+	})
+
+	t.Run("E011_RawPointerEscapeArg", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func take(p *int) { *p = 1 }
+
+func bad(m own.Mut[int]) {
+	take(m.Ptr())
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrRawPointerEscape)
+	})
+
+	t.Run("Valid_OwnWithAndWithMut", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func ok() int {
+	x := own.New([]int{1, 2, 3})
+	n := own.With(x.Borrow(), func(s *[]int) int {
+		return len(*s)
+	})
+	own.WithMutDo(x.BorrowMut(), func(s *[]int) {
+		*s = append(*s, 4)
+	})
+	return n
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertNoDiags(t, res)
+	})
+
+	t.Run("StructBorrow_E004_MutateWhileStoredInStruct", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type View struct {
+	Data own.Ref[int]
+}
+
+func bad() int {
+	x := own.New(1)
+	v := View{Data: x.Borrow()}
+	x.Set(2)
+	return v.Data.Deref()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrMutateWhileBorrowed)
+	})
+
+	t.Run("StructBorrow_E007_DanglingReturn", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+type View struct {
+	Data own.Ref[int]
+}
+
+func bad() View {
+	x := own.New(1)
+	return View{Data: x.Borrow()}
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("Closure_E004_MutateWhileCaptured", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad() int {
+	x := own.New(1)
+	r := x.Borrow()
+	cb := func() int { return r.Deref() }
+	x.Set(2)
+	return cb()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrMutateWhileBorrowed)
+	})
+
+	t.Run("Closure_E007_DanglingReturn", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad() func() int {
+	x := own.New(1)
+	r := x.Borrow()
+	return func() int { return r.Deref() }
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrDanglingBorrow)
+	})
+
+	t.Run("Closure_BodyCheckedForBorrowError", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func bad() {
+	x := own.New(1)
+	_ = own.With(x.Borrow(), func(_ *int) int {
+		a := own.New(10)
+		b := a
+		_ = b.Get()
+		return a.Get() // E001 inside closure!
+	})
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrUseAfterMove)
+	})
+
+	t.Run("DeferFunc_SatisfiesMustDrop", func(t *testing.T) {
+		src := `package testpkg
+
+import "os"
+
+func ok(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+	buf := make([]byte, 8)
+	_, err = f.Read(buf)
+	return err
+}
+`
+		res := checkSource(t, src, borrowck.Options{StrictDrops: true})
+		assertNoDiags(t, res)
+	})
+
+	t.Run("InterfaceDispatch_NetConnAndIoCloser", func(t *testing.T) {
+		src := `package testpkg
+
+import (
+	"io"
+	"net"
+)
+
+func badConn(c net.Conn) error {
+	_ = c.Close()
+	buf := make([]byte, 8)
+	_, err := c.Read(buf) // E001 use after close
+	return err
+}
+
+func badCloser(c io.Closer) error {
+	_ = c.Close()
+	return c.Close() // E002 double close
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrUseAfterMove)
+		assertHasCode(t, res, borrowck.ErrDoubleMove)
+	})
+
+	t.Run("IntraPackageBorrowDirective_NamedLifetime", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:params=ref,ref returns=ref:param:0
+func pickFirst(a own.Ref[int], b own.Ref[int]) own.Ref[int] {
+	_ = b.Deref()
+	return a.Reborrow()
+}
+
+func okMutateSecond() int {
+	x := own.New(1)
+	y := own.New(2)
+	res := pickFirst(x.Borrow(), y.Borrow())
+	y.Set(99) // allowed: res only borrows from param:0 (x)
+	return res.Deref()
+}
+
+func badMutateFirst() int {
+	x := own.New(1)
+	y := own.New(2)
+	res := pickFirst(x.Borrow(), y.Borrow())
+	x.Set(99) // E004: res borrows from param:0 (x)
+	return res.Deref()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		if len(res.diags) != 1 || res.diags[0].Code != borrowck.ErrMutateWhileBorrowed || res.diags[0].FuncName != "badMutateFirst" {
+			t.Fatalf("expected single E004 in badMutateFirst, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("Polonius_GetOrInsert_Valid", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func getVal(r own.Ref[int]) (own.Ref[int], bool) {
+	if r.Deref() > 0 {
+		return r.Reborrow(), true
+	}
+	return r.Reborrow(), false
+}
+
+func insertVal(m own.Mut[int]) {
+	m.Set(42)
+}
+
+func getOrInsert(m own.Own[int]) own.Ref[int] {
+	if v, ok := getVal(m.Borrow()); ok {
+		return v
+	}
+	insertVal(m.BorrowMut())
+	return m.Borrow()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertNoDiags(t, res)
+	})
+}
+

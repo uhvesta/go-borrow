@@ -1,0 +1,194 @@
+// Package analyzer provides a high-level, embeddable borrow-checking pipeline
+// built exclusively on the Go standard library and local go-borrow packages.
+package analyzer
+
+import (
+	"fmt"
+	"go/token"
+	"os"
+	"path/filepath"
+
+	"github.com/uhvesta/go-borrow/borrowck"
+	"github.com/uhvesta/go-borrow/ir"
+	"github.com/uhvesta/go-borrow/loader"
+	"github.com/uhvesta/go-borrow/schema"
+)
+
+// Config controls how CheckPackages and BuildRegistry discover schemas and
+// evaluate borrow-checking diagnostics.
+type Config struct {
+	// StrictDrops reports E008 errors when must_drop resources exit scope
+	// without being dropped.
+	StrictDrops bool
+
+	// SchemaPaths lists explicit .borrow.toml/.borrow.yaml/.borrow.yml files
+	// or directories (loaded recursively) applied with highest precedence.
+	SchemaPaths []string
+
+	// NoAutoSchema disables automatic discovery of author-shipped package
+	// schemas and consumer workspace schemas (tiers 3 and 4).
+	NoAutoSchema bool
+
+	// DumpIR records whether callers intend to inspect the lowered CFG IR
+	// returned in PackageResult.Functions.
+	DumpIR bool
+}
+
+// PackageResult holds the lowered IR functions and borrow-checking diagnostics
+// for a single analyzed Go package.
+type PackageResult struct {
+	ImportPath  string
+	Fset        *token.FileSet
+	Functions   []*ir.Function
+	Diagnostics []borrowck.Diagnostic
+}
+
+// BuildRegistry constructs the 5-tier layered ownership schema registry:
+//
+//  1. Built-in stdlib.borrow.toml
+//  2. Inline //borrow: directives extracted from loaded packages
+//  3. Author-shipped *.borrow.{toml,yaml,yml} in imported and target package directories
+//  4. Consumer workspace schemas (workDir and workDir/.borrow/ recursively)
+//  5. Explicit cfg.SchemaPaths (files or recursive directories)
+//
+// Later tiers override earlier tiers on a per-symbol basis. When
+// cfg.NoAutoSchema is true, tiers 3 and 4 are skipped.
+func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*schema.Registry, error) {
+	// Tier 1: Built-in standard library ownership schema.
+	reg, err := schema.DefaultRegistry()
+	if err != nil {
+		return nil, fmt.Errorf("analyzer: load stdlib schema: %w", err)
+	}
+
+	// Tier 2: Inline //borrow: directives from loaded packages.
+	for _, pkg := range pkgs {
+		if pkg == nil || len(pkg.Files) == 0 {
+			continue
+		}
+		if err := ir.ExtractDirectives(pkg.ImportPath, pkg.Files, reg); err != nil {
+			return nil, fmt.Errorf("analyzer: extract directives for %q: %w", pkg.ImportPath, err)
+		}
+	}
+
+	if !cfg.NoAutoSchema {
+		seenDirs := make(map[string]struct{})
+		discover := func(dir string) error {
+			if dir == "" {
+				return nil
+			}
+			clean := filepath.Clean(dir)
+			if _, ok := seenDirs[clean]; ok {
+				return nil
+			}
+			seenDirs[clean] = struct{}{}
+			return reg.DiscoverDir(clean)
+		}
+
+		// Tier 3: Author-shipped schemas in imported dependencies, then target packages.
+		for _, pkg := range pkgs {
+			if pkg == nil {
+				continue
+			}
+			for _, impDir := range pkg.ImportDirs {
+				if err := discover(impDir); err != nil {
+					return nil, fmt.Errorf("analyzer: load author schema in %q: %w", impDir, err)
+				}
+			}
+		}
+		for _, pkg := range pkgs {
+			if pkg == nil {
+				continue
+			}
+			if err := discover(pkg.Dir); err != nil {
+				return nil, fmt.Errorf("analyzer: load package schema in %q: %w", pkg.Dir, err)
+			}
+		}
+
+		// Tier 4: Consumer workspace schemas (workDir and workDir/.borrow/ recursively).
+		if workDir != "" {
+			absWorkDir, err := filepath.Abs(workDir)
+			if err != nil {
+				return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
+			}
+			if err := discover(absWorkDir); err != nil {
+				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", absWorkDir, err)
+			}
+			if err := reg.DiscoverDirRecursive(filepath.Join(absWorkDir, ".borrow")); err != nil {
+				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
+			}
+		}
+	}
+
+	// Tier 5: Explicit schema paths (files or recursive directories).
+	for _, sp := range cfg.SchemaPaths {
+		info, err := os.Stat(sp)
+		if err != nil {
+			return nil, fmt.Errorf("analyzer: stat schema %q: %w", sp, err)
+		}
+		if info.IsDir() {
+			if err := reg.LoadDirRecursive(sp); err != nil {
+				return nil, fmt.Errorf("analyzer: load schema dir %q: %w", sp, err)
+			}
+		} else {
+			if err := reg.LoadFile(sp); err != nil {
+				return nil, fmt.Errorf("analyzer: load schema file %q: %w", sp, err)
+			}
+		}
+	}
+
+	return reg, nil
+}
+
+// CheckPackage lowers a loaded Go package to CFG IR and runs the borrow checker
+// over every function in the package.
+func CheckPackage(pkg *loader.LoadedPackage, reg *schema.Registry, opts borrowck.Options) PackageResult {
+	if pkg == nil {
+		return PackageResult{}
+	}
+	fns := ir.BuildPackage(pkg.Fset, pkg.Files, pkg.Info, reg)
+	var diags []borrowck.Diagnostic
+	for _, fn := range fns {
+		diags = append(diags, borrowck.CheckFunction(fn, opts)...)
+	}
+	return PackageResult{
+		ImportPath:  pkg.ImportPath,
+		Fset:        pkg.Fset,
+		Functions:   fns,
+		Diagnostics: diags,
+	}
+}
+
+// CheckPackages loads the packages matching patterns relative to workDir,
+// builds the 5-tier schema registry, and borrow-checks each loaded package.
+func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResult, error) {
+	if workDir == "" {
+		workDir = "."
+	}
+	absWorkDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+
+	pkgs, err := loader.LoadPackages(absWorkDir, patterns)
+	if err != nil {
+		return nil, fmt.Errorf("analyzer: load packages: %w", err)
+	}
+
+	reg, err := BuildRegistry(absWorkDir, pkgs, cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := borrowck.Options{
+		StrictDrops: cfg.StrictDrops,
+	}
+
+	results := make([]PackageResult, 0, len(pkgs))
+	for _, pkg := range pkgs {
+		results = append(results, CheckPackage(pkg, reg, opts))
+	}
+	return results, nil
+}

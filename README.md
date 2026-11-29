@@ -247,41 +247,60 @@ Library authors and consumers can split ownership definitions for one or more li
    ```
 3. **Repeatable `-schema` CLI flags**: Pass `-schema a.borrow.toml -schema b.borrow.yaml -schema ./custom-schemas/`.
 
-### 4-Tier Schema Precedence
+### Inline `//borrow:` Doc Directives (Named Lifetimes)
 
-Schemas are merged per symbol in four layers, where later layers override earlier ones:
+Authors can also annotate types, functions, and methods directly in Go doc comments without a separate schema file — including disambiguating named lifetimes across multiple reference parameters:
+
+```go
+//borrow:owned must_drop drop=Close
+type Handle struct { /* ... */ }
+
+//borrow:params=ref,ref returns=ref:param:0
+func PickFirst(a, b own.Ref[string]) own.Ref[string] {
+    return a
+}
+```
+
+### 5-Tier Schema Precedence
+
+Schemas are merged per symbol in five layers, where later layers override earlier ones:
 
 1. **Built-in stdlib schema** (`schema/stdlib.borrow.toml`, embedded via `go:embed` in `schema.DefaultRegistry()`).
-2. **Author-shipped package schemas**: any `borrow.{toml,yaml,yml}` or `*.borrow.{toml,yaml,yml}` file located inside imported dependency package directories (first) and target package directories (second). See `examples/thirdparty/pool/pool.borrow.toml` for a working example.
-3. **Consumer workspace schemas**: schema files placed in the working directory (`-dir`) and `<dir>/.borrow/`.
-4. **Explicit `-schema` CLI flags** *(highest precedence)*: files or directories passed on the command line, loaded in the order specified.
+2. **Inline `//borrow:` doc directives** extracted directly from Go source declarations.
+3. **Author-shipped package schemas**: any `borrow.{toml,yaml,yml}` or `*.borrow.{toml,yaml,yml}` file located inside imported dependency package directories (first) and target package directories (second). See `examples/thirdparty/pool/pool.borrow.toml` for a working example.
+4. **Consumer workspace schemas**: schema files placed in the working directory (`-dir`) and recursively under `<dir>/.borrow/`.
+5. **Explicit `-schema` CLI flags** *(highest precedence)*: files or directories (loaded recursively) passed on the command line, in the order specified.
 
-Automatic discovery of tiers 2 and 3 can be disabled with `-no-auto-schema`.
+Automatic discovery of tiers 3 and 4 can be disabled with `-no-auto-schema`.
 
-### Built-in Standard Library Coverage (14 Packages)
+### Built-in Standard Library Coverage (30 Packages)
 
-`schema/stdlib.borrow.toml` ships with retroactive specifications for 14 Go standard library packages:
+`schema/stdlib.borrow.toml` ships with retroactive specifications for 30 Go standard library packages (including interface methods such as `io.Closer`, `io.ReadCloser`, `net.Conn`, `net.Listener`, and `hash.Hash`):
 
-| Package | Highlights |
-| :--- | :--- |
-| `bufio` | `Reader`, `Writer`, `Scanner` (`owned`); `(*Scanner).Bytes` borrows `ref` from `receiver` |
-| `bytes` | `Buffer` (`owned`); `NewBuffer` moves initial slice; `(*Buffer).Bytes` borrows `ref` from `receiver` |
-| `context` | `Context` (`shared`); `Background`, `TODO`, `WithCancel`, `WithTimeout`, `WithDeadline`, `WithValue` |
-| `database/sql` | `DB` (`shared`); `Rows` (`owned`, `must_drop`: `Close`); `Tx` (`owned`, `must_drop`: `Commit`/`Rollback`) |
-| `encoding/json` | `Encoder`, `Decoder` (`owned`); `Marshal` (`ref`), `Unmarshal` (`ref`, `mut`) |
-| `fmt` | `Print*`, `Sprint*`, `Fprint*` take variadic `ref` arguments so printing never moves owned values |
-| `io` | `Copy`, `ReadAll`, `WriteString`; `LimitReader` returns a `ref` borrowing from `param:0` |
-| `maps` | `Clone`, `Copy`, `Keys`, `Values`, `Equal`, `DeleteFunc` |
-| `net/http` | `Client` (`shared`); `Request`, `Response` (`owned`); `Get`, `Post`, `NewRequest`, `(*Client).Do` |
-| `os` | `File` (`owned`, `must_drop`: `Close`); `Open`, `Create`, `OpenFile`, `CreateTemp`, `ReadFile`, `WriteFile`, `(*File).Close` (`move`) |
-| `slices` | `Clone`, `Sort`, `SortFunc`, `Contains`, `Index`, `Equal`, `Reverse`; `Compact` returns `mut` borrowing from `param:0` |
-| `strings` | `Builder` (`owned`, non-copyable after write); `Clone`, `Write`, `WriteString`, `String`, `Len`, `Reset` |
-| `sync` | `Mutex`, `RWMutex`, `WaitGroup` (`shared`) with `Lock`/`Unlock`/`RLock`/`RUnlock` receiver modes |
-| `time` | `Time`, `Duration` (`copy`); `Timer`, `Ticker` (`owned`, `must_drop`: `Stop`) |
+`archive/tar`, `archive/zip`, `bufio`, `bytes`, `compress/gzip`, `context`, `crypto/tls`, `database/sql`, `encoding/csv`, `encoding/json`, `encoding/xml`, `fmt`, `hash`, `io`, `log/slog`, `maps`, `net`, `net/http`, `net/url`, `os`, `os/exec`, `path/filepath`, `regexp`, `slices`, `sort`, `strconv`, `strings`, `sync`, `sync/atomic`, `time`.
 
 ---
 
-## Diagnostics Reference (`E001`–`E009`)
+## Reusable Bazel Rule (`bzl/go_borrow.bzl`)
+
+Add hermetic borrow checking to any Bazel target in a few lines:
+
+```starlark
+load("//bzl:go_borrow.bzl", "go_borrow_test")
+
+go_borrow_test(
+    name = "my_borrow_test",
+    packages = ["./pkg/..."],
+    srcs = [":workspace_srcs"],
+    strict_drops = True,
+)
+```
+
+This repository runs `//:self_borrow_test` via `go_borrow_test` as part of `bazel test //...`.
+
+---
+
+## Diagnostics Reference (`E001`–`E011`)
 
 Every diagnostic includes the source position (`file:line:col`), a stable error code, a clear description, and contextual notes pointing to the originating move or active borrow.
 
@@ -290,12 +309,14 @@ Every diagnostic includes the source position (`file:line:col`), a stable error 
 | `E001` | Use after move | An owned binding was read, borrowed, or dereferenced after its ownership was moved or consumed (e.g., after `own.Move`, `IntoInner`, `Drop`, or `(*os.File).Close`). |
 | `E002` | Double move | An owned binding was moved or consumed more than once. |
 | `E003` | Borrow conflict | An exclusive mutable borrow (`Mut`) overlaps with another live shared (`Ref`) or mutable (`Mut`) borrow of the same place (or overlapping field/projection). |
-| `E004` | Mutate while borrowed | A place was written to or mutably accessed while an active borrow of that place is still live. |
+| `E004` | Mutate while borrowed | A place was written to or mutably accessed while an active borrow of that place is still live (including borrows stored inside structs or captured by closures). |
 | `E005` | Read while mutably borrowed | A place was read while an exclusive mutable borrow (`Mut`) of that place is still live. |
 | `E006` | Move while borrowed | An owned binding was moved or dropped while one or more borrows referencing it are still live. |
-| `E007` | Dangling borrow | A borrow escapes the lifetime of its owner (for example, returning a borrow of a local variable). |
-| `E008` | Must-drop resource leak | A `must_drop` resource (such as `*os.File`, `*sql.Rows`, `*sql.Tx`, `*time.Timer`, or a schema-annotated type) exits scope without being dropped, moved, returned, or deferred. Enabled via `-strict-drops`. |
-| `E009` | Goroutine borrow escape | A non-`Shared` borrow (`Ref` or `Mut`) is captured by a `go` statement, risking a data race or use-after-free across goroutines. |
+| `E007` | Dangling borrow | A borrow escapes the lifetime of its owner (for example, returning a borrow, a struct containing a borrow, or a closure capturing a borrow of a local variable). |
+| `E008` | Must-drop resource leak | A `must_drop` resource (such as `*os.File`, `net.Conn`, `io.Closer`, `*sql.Rows`, `*sql.Tx`, `*time.Timer`, or a schema-annotated type) exits scope without being dropped, moved, returned, or deferred (including `defer func() { f.Close() }()`). Enabled via `-strict-drops`. |
+| `E009` | Goroutine borrow escape | A non-`Shared` borrow (`Ref` or `Mut`) or still-used owned value is captured by a `go` statement, risking a data race across goroutines. |
+| `E010` | Shallow-copy alias | `Own.Get()`, `Ref.Deref()`, or `Mut.Deref()` was assigned/returned for a non-copyable inner type containing slices, maps, pointers, channels, funcs, or interfaces. Use `own.With` / `own.WithMut` or direct field projection instead. |
+| `E011` | Raw pointer escape | `Mut.Ptr()` was assigned, returned, or passed out instead of mutating fields in place. Use in-place field writes or `own.WithMut` / `own.WithMutDo`. |
 
 ---
 
@@ -303,15 +324,15 @@ Every diagnostic includes the source position (`file:line:col`), a stable error 
 
 ```mermaid
 flowchart LR
-    Src["Go Source Files\n(using own.* / stdlib / 3rd-party)"] --> Loader["loader/\nGo packages + go/types"]
-    Schemas["TOML / YAML Schemas\n(stdlib + author + workspace + -schema)"] --> SchemaReg["schema/\nRegistry (4-tier merge)"]
-    Loader --> IR["ir/\nCFG-IR Builder"]
+    Src["Go Source Files\n(own.* / //borrow: / stdlib / 3rd-party)"] --> Loader["loader/\nBatched go list + go/types"]
+    Schemas["TOML / YAML Schemas\n(5-tier merge + includes + recursive dirs)"] --> SchemaReg["schema/\nRegistry"]
+    Loader --> IR["ir/\nCFG-IR Builder + Directives"]
     SchemaReg --> IR
     IR --> Liveness["borrowck/liveness.go\nBackward NLL Liveness"]
     IR --> MoveCk["borrowck/moveck.go\nForward Move & Must-Drop"]
-    Liveness --> LoanCk["borrowck/loanck.go\nForward Origin & Loan Conflicts"]
+    Liveness --> LoanCk["borrowck/loanck.go\nForward Origin, Loan & Escape Checks"]
     IR --> LoanCk
-    MoveCk --> Diags["Diagnostics (E001–E009)\nText / JSON"]
+    MoveCk --> Diags["Diagnostics (E001–E011)\nText / JSON"]
     LoanCk --> Diags
 ```
 
@@ -319,10 +340,12 @@ flowchart LR
 
 | Package | Responsibility |
 | :--- | :--- |
-| `own/` | Standard-Go generic ownership and borrowing library (`Own[T]`, `Ref[T]`, `Mut[T]`, `Shared[T]`). |
-| `schema/` | Zero-dependency TOML and YAML parsers, schema validation, 4-tier `Registry`, and the embedded 14-package `stdlib.borrow.toml`. |
-| `ir/` | CFG-IR definitions (`Function`, `BasicBlock`, `Place`, `Projection`, `Stmt`, `Terminator`), AST+`go/types` lowering (`builder.go`), and IR pretty-printer (`print.go`). |
-| `borrowck/` | Dataflow borrow-checking passes (`liveness.go`, `moveck.go`, `loanck.go`), driver (`check.go`), and diagnostic formatting (`diag.go`). |
-| `loader/` | Go package loader using `go list -json` + `go/parser` + `go/types` with dependency directory discovery for author-shipped schemas. |
+| `own/` | Standard-Go generic ownership and borrowing library (`Own[T]`, `Ref[T]`, `Mut[T]`, `Shared[T]`, `With`, `WithMut`, `WithMutDo`). |
+| `schema/` | Zero-dependency TOML and YAML parsers (supporting multi-line strings, `[[array_of_tables]]`, block scalars, anchors/aliases, `includes`, globs, recursive dirs), validation, `Registry`, and the embedded 30-package `stdlib.borrow.toml`. |
+| `ir/` | CFG-IR definitions, AST+`go/types` lowering (`builder.go`, including struct borrows, closures, `defer func()`, interface dispatch), inline `//borrow:` directive extractor (`directives.go`), and IR pretty-printer (`print.go`). |
+| `borrowck/` | Dataflow borrow-checking passes (`liveness.go`, `moveck.go`, `loanck.go`), driver (`check.go`), and diagnostic formatting (`diag.go`, `E001`–`E011`). |
+| `loader/` | Batched Go package loader using `go list -deps -json -export` with process-wide stdlib export caching and dependency directory discovery. |
+| `analyzer/` | Programmatic package-checking API with 5-tier schema registry assembly for linters, custom drivers, and CI tools. |
+| `bzl/` | Reusable Bazel Starlark rule `go_borrow_test` (`bzl/go_borrow.bzl`) for hermetic borrow checking in Bazel builds. |
 | `cmd/go-borrow/` | Command-line interface supporting multi-package analysis, layered schema discovery, `-strict-drops`, `-dump-ir`, and `-json` output. |
 | `examples/` | End-to-end examples: `examples/kvstore` (owned key-value store with file persistence and snapshots), `examples/thirdparty/pool` (third-party library with author-shipped `pool.borrow.toml`), and `examples/demo` (runnable showcase). |

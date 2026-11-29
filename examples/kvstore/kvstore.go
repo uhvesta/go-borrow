@@ -35,25 +35,25 @@ func NewStore() own.Own[Store] {
 // Put inserts or updates key with val through an exclusive mutable borrow,
 // incrementing the record's Version on each write.
 func Put(s own.Mut[Store], key, val string) {
-	st := s.Ptr()
-	if st.data == nil {
-		st.data = make(map[string]Record)
-	}
-	nextVersion := 1
-	if existing, ok := st.data[key]; ok {
-		nextVersion = existing.Version + 1
-	}
-	st.data[key] = Record{
-		Key:     key,
-		Value:   val,
-		Version: nextVersion,
-	}
+	own.WithMutDo(s, func(st *Store) {
+		if st.data == nil {
+			st.data = make(map[string]Record)
+		}
+		nextVersion := 1
+		if existing, ok := st.data[key]; ok {
+			nextVersion = existing.Version + 1
+		}
+		st.data[key] = Record{
+			Key:     key,
+			Value:   val,
+			Version: nextVersion,
+		}
+	})
 }
 
 // Get retrieves the Record for key through an immutable shared borrow.
 func Get(s own.Ref[Store], key string) (Record, bool) {
-	st := s.Deref()
-	rec, ok := st.data[key]
+	rec, ok := s.Deref().data[key]
 	return rec, ok
 }
 

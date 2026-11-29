@@ -258,11 +258,13 @@ func (*StmtBorrow) stmtNode()           {}
 func (s *StmtBorrow) Position() token.Pos { return s.Pos }
 
 // StmtReborrow derives a new borrow Target from an existing borrow Source (e.g. r.Reborrow(), m.AsRef()).
+// When Merge is true, the derived loans are unioned into Target's existing origins rather than replacing them.
 type StmtReborrow struct {
 	LoanID LoanID
 	Target LocalID
 	Source LocalID
 	Kind   BorrowKind
+	Merge  bool
 	Pos    token.Pos
 }
 
@@ -335,6 +337,26 @@ type StmtStorageDead struct {
 
 func (*StmtStorageDead) stmtNode()           {}
 func (s *StmtStorageDead) Position() token.Pos { return s.Pos }
+
+// StmtShallowCopy records a shallow value copy of a non-copyable inner type
+// (containing a slice, map, pointer, chan, func, or interface) from an Own/Ref/Mut handle.
+type StmtShallowCopy struct {
+	Place    Place
+	TypeName string
+	Pos      token.Pos
+}
+
+func (*StmtShallowCopy) stmtNode()           {}
+func (s *StmtShallowCopy) Position() token.Pos { return s.Pos }
+
+// StmtRawPtrEscape records an escaping raw pointer extracted via Mut[T].Ptr().
+type StmtRawPtrEscape struct {
+	Place Place
+	Pos   token.Pos
+}
+
+func (*StmtRawPtrEscape) stmtNode()           {}
+func (s *StmtRawPtrEscape) Position() token.Pos { return s.Pos }
 
 // Terminator ends a BasicBlock and specifies control-flow successors.
 type Terminator interface {
@@ -449,5 +471,46 @@ func (f *Function) BuildPredecessors() {
 				f.Blocks[succ].Preds = append(f.Blocks[succ].Preds, b.ID)
 			}
 		}
+	}
+}
+
+// ContainsRefType reports whether t is or recursively contains a Go reference
+// type (slice, map, pointer, chan, func, interface, or unsafe.Pointer) whose
+// shallow value copy would create an untracked alias to shared mutable state.
+// Primitives (including string), type parameters, and structs/arrays composed
+// solely of value types return false.
+func ContainsRefType(t types.Type) bool {
+	return containsRefTypeVisited(t, make(map[types.Type]bool))
+}
+
+func containsRefTypeVisited(t types.Type, visited map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if _, isTP := t.(*types.TypeParam); isTP {
+		return false
+	}
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer, *types.Chan, *types.Signature, *types.Interface:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return containsRefTypeVisited(u.Elem(), visited)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if containsRefTypeVisited(u.Field(i).Type(), visited) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
 	}
 }

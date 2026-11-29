@@ -81,6 +81,10 @@ func FormatStmt(fn *Function, stmt Stmt) string {
 		return fmt.Sprintf("return (%s)", strings.Join(parts, ", "))
 	case *StmtStorageDead:
 		return fmt.Sprintf("storage_dead %s", LocalPlace(s.Local).Format(fn))
+	case *StmtShallowCopy:
+		return fmt.Sprintf("shallow_copy %s (%s)", s.Place.Format(fn), s.TypeName)
+	case *StmtRawPtrEscape:
+		return fmt.Sprintf("raw_ptr_escape %s", s.Place.Format(fn))
 	default:
 		return fmt.Sprintf("<%T>", stmt)
 	}

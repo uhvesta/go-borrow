@@ -17,6 +17,8 @@ const (
 	ErrDanglingBorrow        = "E007"
 	ErrMustDropLeak          = "E008"
 	ErrGoroutineBorrowEscape = "E009"
+	ErrShallowCopyAlias      = "E010"
+	ErrRawPointerEscape      = "E011"
 )
 
 // Options configures borrow checker behavior.
