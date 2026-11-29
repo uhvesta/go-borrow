@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/uhvesta/go-borrow/schema/schema.json",
+  "title": "go-borrow Ownership Schema",
+  "description": "Retroactive ownership and borrowing semantics for Go packages.",
+  "type": "object",
+  "required": ["version", "packages"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional reference to this JSON Schema."
+    },
+    "version": {
+      "type": "string",
+      "const": "1",
+      "description": "Schema format version."
+    },
+    "packages": {
+      "type": "object",
+      "description": "Map from Go package import path to its ownership specification.",
+      "additionalProperties": {
+        "$ref": "#/$defs/PackageSpec"
+      }
+    }
+  },
+  "$defs": {
+    "Mode": {
+      "type": "string",
+      "enum": ["copy", "owned", "ref", "mut", "move", "shared"],
+      "description": "Ownership or borrowing mode."
+    },
+    "TypeSpec": {
+      "type": "object",
+      "required": ["mode"],
+      "additionalProperties": false,
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/Mode"
+        },
+        "must_drop": {
+          "type": "boolean",
+          "description": "Whether values of this type must be explicitly closed or dropped before leaving scope."
+        },
+        "drop_methods": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Method names that release or consume this resource (e.g. Close, Stop, Commit)."
+        },
+        "doc": {
+          "type": "string",
+          "description": "Optional human-readable documentation."
+        }
+      }
+    },
+    "ParamSpec": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Mode"
+        },
+        {
+          "type": "object",
+          "required": ["mode"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/Mode"
+            },
+            "lifetime": {
+              "type": "string",
+              "description": "Optional lifetime identifier linking borrowed parameters and returns."
+            },
+            "escapes": {
+              "type": "boolean",
+              "description": "Whether the parameter may escape the call."
+            },
+            "variadic": {
+              "type": "boolean",
+              "description": "Whether this parameter is variadic (applies to remaining arguments)."
+            }
+          }
+        }
+      ]
+    },
+    "ReturnSpec": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Mode"
+        },
+        {
+          "type": "object",
+          "required": ["mode"],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "$ref": "#/$defs/Mode"
+            },
+            "borrows_from": {
+              "type": "string",
+              "pattern": "^(receiver|param:[0-9]+)$",
+              "description": "Origin of a borrowed return value: 'receiver' or 'param:<index>'."
+            }
+          }
+        }
+      ]
+    },
+    "FuncSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "receiver": {
+          "$ref": "#/$defs/Mode",
+          "description": "Ownership or borrowing mode of the method receiver."
+        },
+        "params": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ParamSpec"
+          },
+          "description": "Parameter ownership specifications in positional order."
+        },
+        "returns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ReturnSpec"
+          },
+          "description": "Return value ownership specifications in positional order."
+        },
+        "doc": {
+          "type": "string",
+          "description": "Optional human-readable documentation."
+        }
+      }
+    },
+    "PackageSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "types": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/TypeSpec"
+          }
+        },
+        "functions": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/FuncSpec"
+          }
+        },
+        "methods": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/FuncSpec"
+          },
+          "description": "Map from method key (e.g. '(*File).Read' or '(Buffer).Len') to FuncSpec."
+        }
+      }
+    }
+  }
+}

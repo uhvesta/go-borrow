@@ -1,0 +1,548 @@
+package borrowck
+
+import (
+	"fmt"
+	"go/token"
+	"sort"
+
+	"github.com/uhvesta/go-borrow/ir"
+)
+
+type loanState struct {
+	origins     map[ir.LocalID]map[ir.LoanID]struct{}
+	issuedLoans map[ir.LoanID]struct{}
+}
+
+func newLoanState() loanState {
+	return loanState{
+		origins:     make(map[ir.LocalID]map[ir.LoanID]struct{}),
+		issuedLoans: make(map[ir.LoanID]struct{}),
+	}
+}
+
+func cloneLoanState(s loanState) loanState {
+	dst := loanState{
+		origins:     make(map[ir.LocalID]map[ir.LoanID]struct{}, len(s.origins)),
+		issuedLoans: make(map[ir.LoanID]struct{}, len(s.issuedLoans)),
+	}
+	for local, loans := range s.origins {
+		dst.origins[local] = copyLoanSet(loans)
+	}
+	for id := range s.issuedLoans {
+		dst.issuedLoans[id] = struct{}{}
+	}
+	return dst
+}
+
+func copyLoanSet(src map[ir.LoanID]struct{}) map[ir.LoanID]struct{} {
+	dst := make(map[ir.LoanID]struct{}, len(src))
+	for k := range src {
+		dst[k] = struct{}{}
+	}
+	return dst
+}
+
+func loanSetEqual(a, b map[ir.LoanID]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func loanStateEqual(a, b loanState) bool {
+	if !loanSetEqual(a.issuedLoans, b.issuedLoans) {
+		return false
+	}
+	if len(a.origins) != len(b.origins) {
+		return false
+	}
+	for local, loansA := range a.origins {
+		loansB, ok := b.origins[local]
+		if !ok || !loanSetEqual(loansA, loansB) {
+			return false
+		}
+	}
+	return true
+}
+
+func joinLoanState(a, b loanState) loanState {
+	res := cloneLoanState(a)
+	for id := range b.issuedLoans {
+		res.issuedLoans[id] = struct{}{}
+	}
+	for local, loansB := range b.origins {
+		if _, ok := res.origins[local]; !ok {
+			res.origins[local] = copyLoanSet(loansB)
+		} else {
+			for id := range loansB {
+				res.origins[local][id] = struct{}{}
+			}
+		}
+	}
+	return res
+}
+
+func killLoansOfBase(st *loanState, fn *ir.Function, base ir.LocalID) {
+	for id := range st.issuedLoans {
+		if int(id) >= 0 && int(id) < len(fn.Loans) {
+			if fn.Loans[id].Borrowed.Base == base {
+				delete(st.issuedLoans, id)
+			}
+		}
+	}
+}
+
+func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
+	switch s := stmt.(type) {
+	case *ir.StmtBorrow:
+		st.origins[s.Target] = map[ir.LoanID]struct{}{s.LoanID: {}}
+		st.issuedLoans[s.LoanID] = struct{}{}
+	case *ir.StmtReborrow:
+		orig := make(map[ir.LoanID]struct{})
+		orig[s.LoanID] = struct{}{}
+		for id := range st.origins[s.Source] {
+			orig[id] = struct{}{}
+		}
+		st.origins[s.Target] = orig
+		st.issuedLoans[s.LoanID] = struct{}{}
+	case *ir.StmtAssign:
+		if !s.InitOnly {
+			if srcOrig := st.origins[s.Source.Base]; len(srcOrig) > 0 {
+				st.origins[s.Target.Base] = copyLoanSet(srcOrig)
+			} else if len(s.Target.Projections) == 0 {
+				delete(st.origins, s.Target.Base)
+			}
+		} else if len(s.Target.Projections) == 0 {
+			delete(st.origins, s.Target.Base)
+		}
+		if len(s.Target.Projections) == 0 {
+			killLoansOfBase(st, fn, s.Target.Base)
+		}
+	case *ir.StmtInit:
+		if len(s.Target.Projections) == 0 {
+			delete(st.origins, s.Target.Base)
+			killLoansOfBase(st, fn, s.Target.Base)
+		}
+	case *ir.StmtStorageDead:
+		delete(st.origins, s.Local)
+		killLoansOfBase(st, fn, s.Local)
+	}
+}
+
+type activeLoan struct {
+	loan   ir.Loan
+	holder ir.LocalID
+}
+
+// activeLoansAt returns all loans that are issued at point p and referenced by
+// at least one local live at entry to p. Results are sorted deterministically by LoanID.
+func activeLoansAt(fn *ir.Function, st loanState, live *LivenessResult, p ir.Point) []activeLoan {
+	liveSet := live.LiveIn[p]
+	if len(liveSet) == 0 || len(st.issuedLoans) == 0 {
+		return nil
+	}
+
+	// Collect live locals in deterministic order.
+	liveLocals := make([]ir.LocalID, 0, len(liveSet))
+	for id := range liveSet {
+		liveLocals = append(liveLocals, id)
+	}
+	sort.Slice(liveLocals, func(i, j int) bool { return liveLocals[i] < liveLocals[j] })
+
+	activeByID := make(map[ir.LoanID]ir.LocalID)
+	for _, v := range liveLocals {
+		for lid := range st.origins[v] {
+			if _, issued := st.issuedLoans[lid]; !issued {
+				continue
+			}
+			if _, exists := activeByID[lid]; !exists {
+				activeByID[lid] = v
+			}
+		}
+	}
+
+	if len(activeByID) == 0 {
+		return nil
+	}
+
+	ids := make([]ir.LoanID, 0, len(activeByID))
+	for lid := range activeByID {
+		ids = append(ids, lid)
+	}
+	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+
+	res := make([]activeLoan, 0, len(ids))
+	for _, lid := range ids {
+		if int(lid) >= 0 && int(lid) < len(fn.Loans) {
+			res = append(res, activeLoan{
+				loan:   fn.Loans[lid],
+				holder: activeByID[lid],
+			})
+		}
+	}
+	return res
+}
+
+// checkLoans runs Pass 3: origin propagation, loan conflict checking,
+// dangling borrow detection, and goroutine capture validation.
+func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+
+	// Track which LoanIDs were created by StmtReborrow.
+	reborrowLoans := make(map[ir.LoanID]bool)
+	for _, b := range fn.Blocks {
+		for _, stmt := range b.Stmts {
+			if rb, ok := stmt.(*ir.StmtReborrow); ok {
+				reborrowLoans[rb.LoanID] = true
+			}
+		}
+	}
+
+	blockIn := make(map[ir.BlockID]loanState, len(fn.Blocks))
+	blockOut := make(map[ir.BlockID]loanState, len(fn.Blocks))
+	visited := make(map[ir.BlockID]bool, len(fn.Blocks))
+
+	// Phase 1: Forward fixed-point iteration over reachable blocks.
+	worklist := []ir.BlockID{fn.Entry}
+	inQueue := map[ir.BlockID]bool{fn.Entry: true}
+
+	for len(worklist) > 0 {
+		bid := worklist[0]
+		worklist = worklist[1:]
+		delete(inQueue, bid)
+
+		if int(bid) < 0 || int(bid) >= len(fn.Blocks) {
+			continue
+		}
+		b := fn.Blocks[bid]
+
+		var in loanState
+		if bid == fn.Entry {
+			in = newLoanState()
+			for _, pred := range b.Preds {
+				if visited[pred] {
+					in = joinLoanState(in, blockOut[pred])
+				}
+			}
+		} else {
+			first := true
+			for _, pred := range b.Preds {
+				if !visited[pred] {
+					continue
+				}
+				if first {
+					in = cloneLoanState(blockOut[pred])
+					first = false
+				} else {
+					in = joinLoanState(in, blockOut[pred])
+				}
+			}
+			if first {
+				continue
+			}
+		}
+
+		if visited[bid] && loanStateEqual(blockIn[bid], in) {
+			continue
+		}
+
+		blockIn[bid] = in
+		cur := cloneLoanState(in)
+		for _, stmt := range b.Stmts {
+			applyLoanStmt(&cur, fn, stmt)
+		}
+		blockOut[bid] = cur
+		visited[bid] = true
+
+		if b.Term != nil {
+			for _, succ := range b.Term.Successors() {
+				if !inQueue[succ] {
+					worklist = append(worklist, succ)
+					inQueue[succ] = true
+				}
+			}
+		}
+	}
+
+	// Phase 2: Single checking pass after fixed-point convergence.
+	type diagKey struct {
+		code string
+		pos  token.Pos
+	}
+	seen := make(map[diagKey]bool)
+	var diags []Diagnostic
+
+	emit := func(d Diagnostic) {
+		k := diagKey{code: d.Code, pos: d.Pos}
+		if d.Pos.IsValid() && seen[k] {
+			return
+		}
+		if d.Pos.IsValid() {
+			seen[k] = true
+		}
+		diags = append(diags, d)
+	}
+
+	loanNotes := func(al activeLoan, pt ir.Point) []Note {
+		var notes []Note
+		if al.loan.Pos.IsValid() {
+			kindWord := "immutable"
+			if al.loan.Kind == ir.BorrowMut {
+				kindWord = "mutable"
+			}
+			notes = append(notes, Note{
+				Pos:     al.loan.Pos,
+				Message: fmt.Sprintf("%s borrow created here", kindWord),
+			})
+		}
+		if usePos := live.NextUsePos(fn, pt, al.holder); usePos.IsValid() {
+			notes = append(notes, Note{
+				Pos:     usePos,
+				Message: "borrow later used here",
+			})
+		}
+		return notes
+	}
+
+	for _, b := range fn.Blocks {
+		if !visited[b.ID] {
+			continue
+		}
+		cur := cloneLoanState(blockIn[b.ID])
+
+		for idx, stmt := range b.Stmts {
+			pt := ir.Point{Block: b.ID, StmtIdx: idx}
+			active := activeLoansAt(fn, cur, live, pt)
+
+			switch s := stmt.(type) {
+			case *ir.StmtBorrow:
+				for _, al := range active {
+					if !ir.PlacesConflict(al.loan.Borrowed, s.Borrowed) {
+						continue
+					}
+					if s.Kind == ir.BorrowMut || al.loan.Kind == ir.BorrowMut {
+						var msg string
+						switch {
+						case s.Kind == ir.BorrowMut && al.loan.Kind == ir.BorrowMut:
+							msg = fmt.Sprintf("cannot borrow %q as mutable more than once at a time", s.Borrowed.Format(fn))
+						case s.Kind == ir.BorrowMut:
+							msg = fmt.Sprintf("cannot borrow %q as mutable because it is also borrowed as immutable", s.Borrowed.Format(fn))
+						default:
+							msg = fmt.Sprintf("cannot borrow %q as immutable because it is also borrowed as mutable", s.Borrowed.Format(fn))
+						}
+						emit(Diagnostic{
+							Code:     ErrBorrowConflict,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  msg,
+							Notes:    loanNotes(al, pt),
+						})
+						break
+					}
+				}
+
+			case *ir.StmtWrite:
+				for _, al := range active {
+					if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot mutate %q while it is borrowed", s.Place.Format(fn)),
+							Notes:    loanNotes(al, pt),
+						})
+						break
+					}
+				}
+
+			case *ir.StmtRead:
+				for _, al := range active {
+					if al.loan.Kind == ir.BorrowMut && ir.PlacesConflict(al.loan.Borrowed, s.Place) {
+						emit(Diagnostic{
+							Code:     ErrReadWhileMutBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot read %q while it is mutably borrowed", s.Place.Format(fn)),
+							Notes:    loanNotes(al, pt),
+						})
+						break
+					}
+				}
+
+			case *ir.StmtMove:
+				for _, al := range active {
+					if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
+						emit(Diagnostic{
+							Code:     ErrMoveWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot move %q while it is borrowed", s.Place.Format(fn)),
+							Notes:    loanNotes(al, pt),
+						})
+						break
+					}
+				}
+
+			case *ir.StmtDrop:
+				if !s.Deferred {
+					for _, al := range active {
+						if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
+							emit(Diagnostic{
+								Code:     ErrMoveWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot drop %q while it is borrowed", s.Place.Format(fn)),
+								Notes:    loanNotes(al, pt),
+							})
+							break
+						}
+					}
+				}
+
+			case *ir.StmtAssign:
+				if !s.InitOnly && s.IsMove {
+					for _, al := range active {
+						if ir.PlacesConflict(al.loan.Borrowed, s.Source) {
+							emit(Diagnostic{
+								Code:     ErrMoveWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot move %q while it is borrowed", s.Source.Format(fn)),
+								Notes:    loanNotes(al, pt),
+							})
+							break
+						}
+					}
+				}
+				if !s.InitOnly {
+					for _, al := range active {
+						if ir.PlacesConflict(al.loan.Borrowed, s.Target) {
+							emit(Diagnostic{
+								Code:     ErrMutateWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot assign to %q while it is borrowed", s.Target.Format(fn)),
+								Notes:    loanNotes(al, pt),
+							})
+							break
+						}
+					}
+				}
+
+			case *ir.StmtReturn:
+				for _, v := range s.Values {
+					orig := cur.origins[v.Base]
+					if len(orig) == 0 {
+						continue
+					}
+					lids := make([]ir.LoanID, 0, len(orig))
+					for lid := range orig {
+						lids = append(lids, lid)
+					}
+					sort.Slice(lids, func(i, j int) bool { return lids[i] < lids[j] })
+
+					for _, lid := range lids {
+						if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+							continue
+						}
+						loan := fn.Loans[lid]
+						if int(loan.Borrowed.Base) < 0 || int(loan.Borrowed.Base) >= len(fn.Locals) {
+							continue
+						}
+						borrowedLocal := fn.Locals[loan.Borrowed.Base]
+						// Reborrow loans targeting a reference local delegate to their
+						// underlying root loans (already propagated into cur.origins).
+						if reborrowLoans[lid] && (borrowedLocal.Kind == ir.KindRef || borrowedLocal.Kind == ir.KindMut) {
+							continue
+						}
+						if !borrowedLocal.IsParam {
+							var notes []Note
+							if loan.Pos.IsValid() {
+								notes = append(notes, Note{
+									Pos:     loan.Pos,
+									Message: "borrow created here",
+								})
+							}
+							emit(Diagnostic{
+								Code:     ErrDanglingBorrow,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot return borrow of local variable %q", loan.Borrowed.Format(fn)),
+								Notes:    notes,
+							})
+							break
+						}
+					}
+				}
+
+			case *ir.StmtSpawn:
+				for _, capPlace := range s.Captured {
+					if int(capPlace.Base) < 0 || int(capPlace.Base) >= len(fn.Locals) {
+						continue
+					}
+					local := fn.Locals[capPlace.Base]
+					switch local.Kind {
+					case ir.KindRef, ir.KindMut:
+						emit(Diagnostic{
+							Code:     ErrGoroutineBorrowEscape,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn)),
+						})
+					case ir.KindOwned:
+						for _, al := range active {
+							if ir.PlacesConflict(al.loan.Borrowed, capPlace) {
+								emit(Diagnostic{
+									Code:     ErrMoveWhileBorrowed,
+									Severity: "error",
+									Pos:      s.Pos,
+									FuncName: fn.Name,
+									Message:  fmt.Sprintf("cannot move %q into goroutine while it is borrowed", capPlace.Format(fn)),
+									Notes:    loanNotes(al, pt),
+								})
+								break
+							}
+						}
+						if live.IsLiveOut(pt, capPlace.Base) {
+							var notes []Note
+							if usePos := live.NextUsePos(fn, pt, capPlace.Base); usePos.IsValid() {
+								notes = append(notes, Note{
+									Pos:     usePos,
+									Message: "value later used here",
+								})
+							}
+							emit(Diagnostic{
+								Code:     ErrGoroutineBorrowEscape,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot share owned value %q across goroutines; still used after spawn", capPlace.Format(fn)),
+								Notes:    notes,
+							})
+						}
+					}
+				}
+			}
+
+			applyLoanStmt(&cur, fn, stmt)
+		}
+	}
+
+	return diags
+}

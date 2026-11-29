@@ -1,0 +1,443 @@
+// Package loader loads and type-checks Go packages using only the Go standard
+// library. It supports Go generics, local workspace dependencies, and standard
+// library imports without external tooling dependencies.
+package loader
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/importer"
+	"go/parser"
+	"go/token"
+	"go/types"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// LoadedPackage holds the parsed ASTs and type-checked information for a single
+// Go package.
+type LoadedPackage struct {
+	ImportPath string
+	Name       string
+	Dir        string
+	Fset       *token.FileSet
+	Files      []*ast.File
+	Pkg        *types.Package
+	Info       *types.Info
+}
+
+// goListPackage models the subset of `go list -json` output needed by loader.
+type goListPackage struct {
+	Dir        string   `json:"Dir"`
+	ImportPath string   `json:"ImportPath"`
+	Name       string   `json:"Name"`
+	Standard   bool     `json:"Standard"`
+	Export     string   `json:"Export"`
+	GoFiles    []string `json:"GoFiles"`
+	Imports    []string `json:"Imports"`
+	Error      *struct {
+		Err string `json:"Err"`
+	} `json:"Error"`
+}
+
+// newTypesInfo initializes a types.Info with all required maps allocated.
+func newTypesInfo() *types.Info {
+	return &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Implicits:  make(map[ast.Node]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		Scopes:     make(map[ast.Node]*types.Scope),
+		Instances:  make(map[*ast.Ident]types.Instance),
+	}
+}
+
+// LoadPackages resolves the given package patterns (such as "./...",
+// "./examples/...", or individual file/directory paths) in dir, parses their
+// Go source files, and type-checks them with full support for generics,
+// standard library imports, and local workspace packages.
+func LoadPackages(dir string, patterns []string) ([]*LoadedPackage, error) {
+	if dir == "" {
+		dir = "."
+	}
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return nil, fmt.Errorf("loader: resolve directory %q: %w", dir, err)
+	}
+	if len(patterns) == 0 {
+		patterns = []string{"."}
+	}
+
+	targetMeta, err := runGoList(absDir, false, patterns)
+	if err != nil {
+		return nil, err
+	}
+
+	fset := token.NewFileSet()
+	imp := newWorkspaceImporter(fset, absDir)
+
+	// Register target packages in the importer metadata map so sibling
+	// packages within the requested set resolve without extra `go list` calls.
+	imp.registerMetadata(targetMeta)
+
+	loaded := make([]*LoadedPackage, 0, len(targetMeta))
+	for _, meta := range targetMeta {
+		if meta.Error != nil && meta.Error.Err != "" {
+			return nil, fmt.Errorf("loader: package %q: %s", meta.ImportPath, meta.Error.Err)
+		}
+		if len(meta.GoFiles) == 0 {
+			continue
+		}
+		lp, err := imp.loadFromMeta(meta)
+		if err != nil {
+			return nil, err
+		}
+		loaded = append(loaded, lp)
+	}
+	return loaded, nil
+}
+
+// LoadSource parses and type-checks a single in-memory Go source file with
+// access to both the Go standard library and any local workspace packages
+// reachable from workspaceDir.
+func LoadSource(fset *token.FileSet, pkgName, filename, src string, workspaceDir string) (*LoadedPackage, error) {
+	if fset == nil {
+		fset = token.NewFileSet()
+	}
+	if filename == "" {
+		filename = "source.go"
+	}
+	if workspaceDir == "" {
+		workspaceDir = "."
+	}
+	absDir, err := filepath.Abs(workspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("loader: resolve workspace directory %q: %w", workspaceDir, err)
+	}
+
+	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	if err != nil {
+		return nil, fmt.Errorf("loader: parse %q: %w", filename, err)
+	}
+
+	if pkgName == "" {
+		pkgName = file.Name.Name
+	}
+
+	imp := newWorkspaceImporter(fset, absDir)
+	info := newTypesInfo()
+	conf := types.Config{
+		Importer: imp,
+	}
+
+	pkg, err := conf.Check(pkgName, fset, []*ast.File{file}, info)
+	if err != nil {
+		return nil, fmt.Errorf("loader: type-check %q: %w", pkgName, err)
+	}
+
+	return &LoadedPackage{
+		ImportPath: pkgName,
+		Name:       pkg.Name(),
+		Dir:        absDir,
+		Fset:       fset,
+		Files:      []*ast.File{file},
+		Pkg:        pkg,
+		Info:       info,
+	}, nil
+}
+
+// workspaceImporter implements types.Importer and types.ImporterFrom.
+// It resolves local workspace packages by parsing and type-checking them from
+// source using a shared token.FileSet, and delegates standard library (and
+// external) packages to the default compiler importer with an on-demand
+// `go list -export` fallback.
+type workspaceImporter struct {
+	fset         *token.FileSet
+	workspaceDir string
+	defaultImp   types.Importer
+
+	mu         sync.Mutex
+	metaByPath map[string]*goListPackage
+	loaded     map[string]*LoadedPackage
+	pkgs       map[string]*types.Package
+	inProgress map[string]bool
+	exportPath map[string]string
+}
+
+func newWorkspaceImporter(fset *token.FileSet, workspaceDir string) *workspaceImporter {
+	imp := &workspaceImporter{
+		fset:         fset,
+		workspaceDir: workspaceDir,
+		defaultImp:   importer.Default(),
+		metaByPath:   make(map[string]*goListPackage),
+		loaded:       make(map[string]*LoadedPackage),
+		pkgs:         make(map[string]*types.Package),
+		inProgress:   make(map[string]bool),
+		exportPath:   make(map[string]string),
+	}
+
+	// Best-effort preload of workspace packages from the module root so local
+	// imports resolve immediately from source without repeated `go list` calls.
+	rootDir := findModuleRoot(workspaceDir)
+	if rootDir != "" {
+		if pkgs, err := runGoList(rootDir, false, []string{"./..."}); err == nil {
+			imp.registerMetadata(pkgs)
+		}
+	}
+
+	return imp
+}
+
+func (w *workspaceImporter) registerMetadata(pkgs []*goListPackage) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, p := range pkgs {
+		if p == nil || p.ImportPath == "" || p.Error != nil {
+			continue
+		}
+		if _, exists := w.metaByPath[p.ImportPath]; !exists {
+			w.metaByPath[p.ImportPath] = p
+		}
+	}
+}
+
+// Import implements types.Importer.
+func (w *workspaceImporter) Import(path string) (*types.Package, error) {
+	return w.ImportFrom(path, w.workspaceDir, 0)
+}
+
+// ImportFrom implements types.ImporterFrom.
+func (w *workspaceImporter) ImportFrom(path, dir string, mode types.ImportMode) (*types.Package, error) {
+	if path == "unsafe" {
+		return types.Unsafe, nil
+	}
+
+	w.mu.Lock()
+	if pkg, ok := w.pkgs[path]; ok {
+		w.mu.Unlock()
+		return pkg, nil
+	}
+	meta, isWorkspace := w.metaByPath[path]
+	w.mu.Unlock()
+
+	// Prefer type-checking local workspace packages directly from source so
+	// unbuilt local changes are picked up and share the same FileSet.
+	if isWorkspace && !meta.Standard && len(meta.GoFiles) > 0 {
+		lp, err := w.loadFromMeta(meta)
+		if err != nil {
+			return nil, err
+		}
+		return lp.Pkg, nil
+	}
+
+	// Try the standard gc importer first (fast path for stdlib).
+	if pkg, err := w.defaultImp.Import(path); err == nil {
+		w.mu.Lock()
+		w.pkgs[path] = pkg
+		w.mu.Unlock()
+		return pkg, nil
+	}
+
+	// Fall back to resolving the package via `go list -json` on demand.
+	searchDir := dir
+	if searchDir == "" {
+		searchDir = w.workspaceDir
+	}
+	resolved, err := runGoList(searchDir, false, []string{path})
+	if err == nil && len(resolved) > 0 {
+		m := resolved[0]
+		if m.Error == nil && !m.Standard && len(m.GoFiles) > 0 {
+			w.registerMetadata(resolved)
+			lp, loadErr := w.loadFromMeta(m)
+			if loadErr == nil {
+				return lp.Pkg, nil
+			}
+		}
+	}
+
+	// Final fallback: ask `go list -export -json` for compiled export data and
+	// load it through gcimporter. This handles stdlib packages when prebuilt
+	// archives are not present in GOROOT/pkg, as well as cgo/external packages.
+	pkg, expErr := w.importFromExport(path, searchDir)
+	if expErr != nil {
+		return nil, fmt.Errorf("loader: import %q: %w", path, expErr)
+	}
+	w.mu.Lock()
+	w.pkgs[path] = pkg
+	w.mu.Unlock()
+	return pkg, nil
+}
+
+// importFromExport uses `go list -export -json` to obtain compiled export data
+// for path and imports it via go/importer's compiler importer.
+func (w *workspaceImporter) importFromExport(path, dir string) (*types.Package, error) {
+	pkgs, err := runGoList(dir, true, []string{path})
+	if err != nil {
+		return nil, err
+	}
+	if len(pkgs) == 0 {
+		return nil, fmt.Errorf("package %q not found", path)
+	}
+	m := pkgs[0]
+	if m.Error != nil && m.Error.Err != "" {
+		return nil, fmt.Errorf("%s", m.Error.Err)
+	}
+	if m.Export == "" {
+		return nil, fmt.Errorf("no export data available for %q", path)
+	}
+
+	w.mu.Lock()
+	w.exportPath[path] = m.Export
+	w.mu.Unlock()
+
+	lookup := func(p string) (io.ReadCloser, error) {
+		w.mu.Lock()
+		expFile := w.exportPath[p]
+		w.mu.Unlock()
+		if expFile == "" {
+			sub, subErr := runGoList(dir, true, []string{p})
+			if subErr != nil || len(sub) == 0 || sub[0].Export == "" {
+				return nil, fmt.Errorf("no export file for %q", p)
+			}
+			expFile = sub[0].Export
+			w.mu.Lock()
+			w.exportPath[p] = expFile
+			w.mu.Unlock()
+		}
+		return os.Open(expFile)
+	}
+
+	gcImp := importer.ForCompiler(w.fset, "gc", lookup)
+	return gcImp.Import(path)
+}
+
+// loadFromMeta parses and type-checks a package from its GoFiles metadata,
+// caching the resulting LoadedPackage and *types.Package.
+func (w *workspaceImporter) loadFromMeta(meta *goListPackage) (*LoadedPackage, error) {
+	w.mu.Lock()
+	if lp, ok := w.loaded[meta.ImportPath]; ok {
+		w.mu.Unlock()
+		return lp, nil
+	}
+	if w.inProgress[meta.ImportPath] {
+		w.mu.Unlock()
+		return nil, fmt.Errorf("loader: import cycle detected involving %q", meta.ImportPath)
+	}
+	w.inProgress[meta.ImportPath] = true
+	w.mu.Unlock()
+
+	defer func() {
+		w.mu.Lock()
+		delete(w.inProgress, meta.ImportPath)
+		w.mu.Unlock()
+	}()
+
+	files := make([]*ast.File, 0, len(meta.GoFiles))
+	for _, name := range meta.GoFiles {
+		fullPath := filepath.Join(meta.Dir, name)
+		f, err := parser.ParseFile(w.fset, fullPath, nil, parser.ParseComments)
+		if err != nil {
+			return nil, fmt.Errorf("loader: parse %q: %w", fullPath, err)
+		}
+		files = append(files, f)
+	}
+
+	info := newTypesInfo()
+	conf := types.Config{
+		Importer: w,
+	}
+
+	pkg, err := conf.Check(meta.ImportPath, w.fset, files, info)
+	if err != nil {
+		return nil, fmt.Errorf("loader: type-check %q: %w", meta.ImportPath, err)
+	}
+
+	lp := &LoadedPackage{
+		ImportPath: meta.ImportPath,
+		Name:       pkg.Name(),
+		Dir:        meta.Dir,
+		Fset:       w.fset,
+		Files:      files,
+		Pkg:        pkg,
+		Info:       info,
+	}
+
+	w.mu.Lock()
+	w.loaded[meta.ImportPath] = lp
+	w.pkgs[meta.ImportPath] = pkg
+	w.mu.Unlock()
+
+	return lp, nil
+}
+
+// runGoList executes `go list -json` (optionally with `-export`) in dir for
+// the given patterns and decodes the concatenated JSON stream.
+func runGoList(dir string, export bool, patterns []string) ([]*goListPackage, error) {
+	args := []string{"list", "-json"}
+	if export {
+		args = append(args, "-export")
+	}
+	args = append(args, "--")
+	args = append(args, patterns...)
+
+	cmd := exec.Command("go", args...)
+	cmd.Dir = dir
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg != "" {
+			return nil, fmt.Errorf("loader: go %s: %w: %s", strings.Join(args, " "), err, errMsg)
+		}
+		return nil, fmt.Errorf("loader: go %s: %w", strings.Join(args, " "), err)
+	}
+
+	var pkgs []*goListPackage
+	dec := json.NewDecoder(&stdout)
+	for {
+		var p goListPackage
+		if err := dec.Decode(&p); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("loader: decode go list output: %w", err)
+		}
+		pkgs = append(pkgs, &p)
+	}
+	return pkgs, nil
+}
+
+// findModuleRoot returns the module root directory for dir, or "" if dir is
+// not inside a Go module.
+func findModuleRoot(dir string) string {
+	cmd := exec.Command("go", "list", "-m", "-f", "{{.Dir}}")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	root := strings.TrimSpace(string(out))
+	// In multi-module workspaces `go list -m` may return multiple lines; take
+	// the first line that is an ancestor of dir, or fall back to the first line.
+	lines := strings.Split(root, "\n")
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line != "" && strings.HasPrefix(dir, line) {
+			return line
+		}
+	}
+	if len(lines) > 0 {
+		return strings.TrimSpace(lines[0])
+	}
+	return ""
+}
