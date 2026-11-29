@@ -699,7 +699,6 @@ returns = ["copy"]
 
 [packages.time.methods."(*Ticker).Stop"]
 receiver = "move"
-returns = ["copy"]
 
 # ==============================================================================
 # net

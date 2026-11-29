@@ -18,10 +18,11 @@ const (
 )
 
 type placeState struct {
-	status initStatus
-	place  ir.Place
-	pos    token.Pos
-	reason string
+	status    initStatus
+	mayBeLive bool // true if initialized and unmoved along at least one path
+	place     ir.Place
+	pos       token.Pos
+	reason    string
 }
 
 type moveState struct {
@@ -56,7 +57,7 @@ func moveStateEqual(a, b moveState) bool {
 	}
 	for k, va := range a.places {
 		vb, ok := b.places[k]
-		if !ok || va.status != vb.status || va.pos != vb.pos || va.reason != vb.reason {
+		if !ok || va.status != vb.status || va.mayBeLive != vb.mayBeLive || va.pos != vb.pos || va.reason != vb.reason {
 			return false
 		}
 	}
@@ -68,9 +69,9 @@ func moveStateEqual(a, b moveState) bool {
 	return true
 }
 
-func isLocalInit(s moveState, id ir.LocalID) bool {
+func isLocalMayBeLive(s moveState, id ir.LocalID) bool {
 	ps, ok := s.places[ir.LocalPlace(id).Key()]
-	return ok && ps.status == statusInit
+	return ok && ps.mayBeLive
 }
 
 func joinMoveState(a, b moveState) moveState {
@@ -107,8 +108,8 @@ func joinMoveState(a, b moveState) moveState {
 		deferIDs[id] = struct{}{}
 	}
 	for id := range deferIDs {
-		aCovered := a.deferredDrop[id] || !isLocalInit(a, id)
-		bCovered := b.deferredDrop[id] || !isLocalInit(b, id)
+		aCovered := a.deferredDrop[id] || !isLocalMayBeLive(a, id)
+		bCovered := b.deferredDrop[id] || !isLocalMayBeLive(b, id)
 		if aCovered && bCovered && (a.deferredDrop[id] || b.deferredDrop[id]) {
 			res.deferredDrop[id] = true
 		}
@@ -118,47 +119,61 @@ func joinMoveState(a, b moveState) moveState {
 }
 
 func joinPlaceState(a, b placeState) placeState {
+	mayLive := a.mayBeLive || b.mayBeLive
+
 	if a.status == b.status {
+		out := a
 		if a.status == statusMoved || a.status == statusMaybeMoved {
 			// Prefer deterministic earlier valid position.
 			if b.pos.IsValid() && (!a.pos.IsValid() || b.pos < a.pos) {
-				return b
+				out = b
 			}
 		}
-		return a
+		out.mayBeLive = mayLive
+		return out
 	}
 
 	// Any join involving MaybeMoved yields MaybeMoved.
 	if a.status == statusMaybeMoved {
-		return a
+		out := a
+		out.mayBeLive = mayLive
+		return out
 	}
 	if b.status == statusMaybeMoved {
-		return b
+		out := b
+		out.mayBeLive = mayLive
+		return out
 	}
 
 	// Moved joined with Init or Uninit yields MaybeMoved, preserving move info.
 	if a.status == statusMoved {
 		return placeState{
-			status: statusMaybeMoved,
-			place:  a.place,
-			pos:    a.pos,
-			reason: a.reason,
+			status:    statusMaybeMoved,
+			mayBeLive: mayLive,
+			place:     a.place,
+			pos:       a.pos,
+			reason:    a.reason,
 		}
 	}
 	if b.status == statusMoved {
 		return placeState{
-			status: statusMaybeMoved,
-			place:  b.place,
-			pos:    b.pos,
-			reason: b.reason,
+			status:    statusMaybeMoved,
+			mayBeLive: mayLive,
+			place:     b.place,
+			pos:       b.pos,
+			reason:    b.reason,
 		}
 	}
 
 	// Init joined with Uninit -> Init (we do not report uninit reads).
 	if a.status == statusInit {
-		return a
+		out := a
+		out.mayBeLive = mayLive
+		return out
 	}
-	return b
+	out := b
+	out.mayBeLive = mayLive
+	return out
 }
 
 func markInit(s *moveState, p ir.Place) {
@@ -172,8 +187,9 @@ func markInit(s *moveState, p ir.Place) {
 		delete(s.deferredDrop, p.Base)
 	}
 	s.places[p.Key()] = placeState{
-		status: statusInit,
-		place:  p,
+		status:    statusInit,
+		mayBeLive: true,
+		place:     p,
 	}
 }
 
@@ -185,10 +201,11 @@ func markMoved(s *moveState, p ir.Place, pos token.Pos, reason string) {
 		}
 	}
 	s.places[p.Key()] = placeState{
-		status: statusMoved,
-		place:  p,
-		pos:    pos,
-		reason: reason,
+		status:    statusMoved,
+		mayBeLive: false,
+		place:     p,
+		pos:       pos,
+		reason:    reason,
 	}
 }
 
@@ -508,7 +525,7 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 					if !l.MustDrop || l.IsParam || seenLeakLocal[l.ID] {
 						continue
 					}
-					if isLocalInit(cur, l.ID) && !cur.deferredDrop[l.ID] {
+					if isLocalMayBeLive(cur, l.ID) && !cur.deferredDrop[l.ID] {
 						seenLeakLocal[l.ID] = true
 						pos := l.Pos
 						if !pos.IsValid() {
@@ -518,12 +535,17 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 						if name == "" {
 							name = fmt.Sprintf("_%d", l.ID)
 						}
+						var notes []Note
+						if ps, ok := cur.places[ir.LocalPlace(l.ID).Key()]; ok && ps.status == statusMaybeMoved {
+							notes = makeMoveNote(ps)
+						}
 						diags = append(diags, Diagnostic{
 							Code:     ErrMustDropLeak,
 							Severity: "error",
 							Pos:      pos,
 							FuncName: fn.Name,
-							Message:  fmt.Sprintf("owned resource %q must be closed, dropped, moved, or returned before exiting scope", name),
+							Message:  fmt.Sprintf("owned resource %q must be closed, dropped, moved, or returned on every exit path", name),
+							Notes:    notes,
 						})
 					}
 				}

@@ -119,6 +119,9 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		if !s.InitOnly {
 			if srcOrig := st.origins[s.Source.Base]; len(srcOrig) > 0 {
 				st.origins[s.Target.Base] = copyLoanSet(srcOrig)
+				if s.IsMove && len(s.Source.Projections) == 0 && s.Source.Base != s.Target.Base {
+					delete(st.origins, s.Source.Base)
+				}
 			} else if len(s.Target.Projections) == 0 {
 				delete(st.origins, s.Target.Base)
 			}
@@ -355,6 +358,20 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 				}
 
 			case *ir.StmtWrite:
+				if int(s.Place.Base) >= 0 && int(s.Place.Base) < len(fn.Locals) {
+					baseKind := fn.Locals[s.Place.Base].Kind
+					isSharedDerefWrite := baseKind == ir.KindShared && len(s.Place.Projections) > 0 && s.Place.Projections[0].Kind == ir.ProjDeref
+					if baseKind == ir.KindRef || isSharedDerefWrite {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot mutate through read-only shared reference %q", s.Place.Format(fn)),
+						})
+						break
+					}
+				}
 				for _, al := range active {
 					if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
 						emit(Diagnostic{

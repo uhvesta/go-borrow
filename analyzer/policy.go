@@ -33,6 +33,17 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 		}
 	}
 
+	var importedTypes map[string]*types.Package
+	if pkg.Pkg != nil && reg != nil {
+		importedTypes = make(map[string]*types.Package, len(pkg.Pkg.Imports()))
+		for _, imp := range pkg.Pkg.Imports() {
+			if imp != nil && imp.Path() != "" {
+				importedTypes[imp.Path()] = imp
+			}
+		}
+	}
+	validatedImports := make(map[string]bool)
+
 	var diags []borrowck.Diagnostic
 
 	for _, file := range pkg.Files {
@@ -40,7 +51,8 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 			continue
 		}
 
-		// E012 (forbid_unsafe / forbid_reflect) and E014 (forbid_unannotated_imports).
+		// E012 (forbid_unsafe / forbid_reflect), E014 (forbid_unannotated_imports),
+		// and E016 (stale/unresolved schema entries on imported packages).
 		for _, imp := range file.Imports {
 			if imp == nil || imp.Path == nil {
 				continue
@@ -68,13 +80,24 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 				})
 				continue
 			}
+			if impPkg := importedTypes[impPath]; impPkg != nil && !validatedImports[impPath] && reg != nil && reg.HasPackage(impPath) {
+				validatedImports[impPath] = true
+				for _, iss := range ValidatePackageSchema(impPkg, reg) {
+					diags = append(diags, borrowck.Diagnostic{
+						Code:     borrowck.ErrInvalidSchemaEntry,
+						Severity: "error",
+						Pos:      imp.Pos(),
+						Message:  iss.Message,
+					})
+				}
+			}
 			if pol.ForbidUnannotatedImports {
-				if !isAllowedImport(impPath, pkg, depByPath, reg) {
+				if !isAllowedImport(impPath, pkg, pol, depByPath, reg) {
 					diags = append(diags, borrowck.Diagnostic{
 						Code:     borrowck.ErrUnannotatedImport,
 						Severity: "error",
 						Pos:      imp.Pos(),
-						Message:  fmt.Sprintf("import %q has no ownership schema; add a .borrow.toml/.borrow.yaml entry or exempt this package", impPath),
+						Message:  fmt.Sprintf("import %q has no ownership schema; add a .borrow.toml/.borrow.yaml entry or allow_unannotated_imports exemption", impPath),
 					})
 				}
 			}
@@ -92,9 +115,14 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 	return diags
 }
 
-func isAllowedImport(impPath string, pkg *loader.LoadedPackage, depByPath map[string]loader.DependencyInfo, reg *schema.Registry) bool {
+func isAllowedImport(impPath string, pkg *loader.LoadedPackage, pol schema.EffectivePolicy, depByPath map[string]loader.DependencyInfo, reg *schema.Registry) bool {
 	if impPath == "unsafe" || impPath == "reflect" || impPath == ownPackagePath {
 		return true
+	}
+	for _, pat := range pol.AllowUnannotatedImports {
+		if schema.MatchPolicyPath(pat, impPath) {
+			return true
+		}
 	}
 	if reg != nil && reg.HasPackage(impPath) {
 		return true

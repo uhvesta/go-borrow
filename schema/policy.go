@@ -60,16 +60,40 @@ func (l LintLevel) IsValid() bool {
 	}
 }
 
+// DiagnosticSeverity controls whether diagnostics for a matching package path
+// are reported as CI-failing errors or non-fatal rollout warnings.
+type DiagnosticSeverity string
+
+const (
+	// SeverityError reports diagnostics as errors (exit code 1).
+	SeverityError DiagnosticSeverity = "error"
+	// SeverityWarning downgrades diagnostics to warnings (exit code 0) for
+	// incremental rollout on a package path before enabling CI enforcement.
+	SeverityWarning DiagnosticSeverity = "warning"
+)
+
+// IsValid reports whether s is a recognized diagnostic severity.
+func (s DiagnosticSeverity) IsValid() bool {
+	switch s {
+	case SeverityError, SeverityWarning:
+		return true
+	default:
+		return false
+	}
+}
+
 // PolicyRule defines path-scoped enforcement rules declared via `[[policies]]`
 // (TOML) or `policies:` (YAML) in a schema file.
 type PolicyRule struct {
 	Paths                    []string
 	Mode                     PolicyMode
+	Severity                 DiagnosticSeverity
 	StrictDrops              *bool
 	ForbidUnsafe             *bool
 	ForbidReflect            *bool
 	ForbidRawPointers        *bool
 	ForbidUnannotatedImports *bool
+	AllowUnannotatedImports  []string
 	InlineDirectives         LintLevel
 	AllowInlineDirectives    []string
 	ExpectInlineDirectives   []string
@@ -79,11 +103,13 @@ type PolicyRule struct {
 // EffectivePolicy is the resolved policy applied to a single Go package path.
 type EffectivePolicy struct {
 	Mode                     PolicyMode
+	Severity                 DiagnosticSeverity
 	StrictDrops              bool
 	ForbidUnsafe             bool
 	ForbidReflect            bool
 	ForbidRawPointers        bool
 	ForbidUnannotatedImports bool
+	AllowUnannotatedImports  []string
 	InlineDirectives         LintLevel
 	AllowInlineDirectives    []string
 	ExpectInlineDirectives   []string
@@ -120,6 +146,7 @@ func (r *Registry) Policies() []PolicyRule {
 func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) EffectivePolicy {
 	eff := EffectivePolicy{
 		Mode:             PolicyStandard,
+		Severity:         SeverityError,
 		StrictDrops:      defaultStrictDrops,
 		InlineDirectives: LintAllow,
 	}
@@ -135,17 +162,23 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 		switch rule.Mode {
 		case "":
 			if eff.Mode != PolicyDisabled {
+				if rule.Severity != "" {
+					eff.Severity = rule.Severity
+				}
 				applyBoolOverrides(&eff, rule)
+				applyAllowUnannotatedImports(&eff, rule, false)
 				applyInlineDirectiveOverrides(&eff, rule, false)
 			}
 		case PolicyDisabled:
 			eff = EffectivePolicy{
 				Mode:             PolicyDisabled,
+				Severity:         SeverityError,
 				InlineDirectives: LintAllow,
 			}
 		case PolicyStrict:
 			eff = EffectivePolicy{
 				Mode:                     PolicyStrict,
+				Severity:                 SeverityError,
 				StrictDrops:              true,
 				ForbidUnsafe:             true,
 				ForbidReflect:            false,
@@ -153,25 +186,45 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 				ForbidUnannotatedImports: true,
 				InlineDirectives:         LintDeny,
 			}
+			if rule.Severity != "" {
+				eff.Severity = rule.Severity
+			}
 			if wasForbidden {
 				eff.InlineDirectives = LintForbid
 			}
 			applyBoolOverrides(&eff, rule)
+			applyAllowUnannotatedImports(&eff, rule, true)
 			applyInlineDirectiveOverrides(&eff, rule, true)
 		case PolicyStandard:
 			eff = EffectivePolicy{
 				Mode:             PolicyStandard,
+				Severity:         SeverityError,
 				StrictDrops:      defaultStrictDrops,
 				InlineDirectives: LintAllow,
+			}
+			if rule.Severity != "" {
+				eff.Severity = rule.Severity
 			}
 			if wasForbidden {
 				eff.InlineDirectives = LintForbid
 			}
 			applyBoolOverrides(&eff, rule)
+			applyAllowUnannotatedImports(&eff, rule, true)
 			applyInlineDirectiveOverrides(&eff, rule, true)
 		}
 	}
 	return eff
+}
+
+func applyAllowUnannotatedImports(eff *EffectivePolicy, rule PolicyRule, resetLists bool) {
+	if rule.AllowUnannotatedImports == nil {
+		return
+	}
+	if resetLists || len(rule.AllowUnannotatedImports) == 0 {
+		eff.AllowUnannotatedImports = appendUniqueStrings(nil, rule.AllowUnannotatedImports)
+	} else {
+		eff.AllowUnannotatedImports = appendUniqueStrings(eff.AllowUnannotatedImports, rule.AllowUnannotatedImports)
+	}
 }
 
 func applyBoolOverrides(eff *EffectivePolicy, rule PolicyRule) {
@@ -297,6 +350,28 @@ func ruleMatchesPath(patterns []string, pkgPath string) bool {
 	return false
 }
 
+// MatchPolicyPath reports whether pkgPath matches a policy glob pattern
+// supporting "**" (zero or more path segments) and path.Match syntax.
+func MatchPolicyPath(pattern, pkgPath string) bool {
+	return matchPolicyPath(pattern, pkgPath)
+}
+
+func validatePolicyPath(pattern string) error {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return fmt.Errorf("pattern must not be empty")
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "**" {
+			continue
+		}
+		if _, err := path.Match(seg, ""); err != nil {
+			return fmt.Errorf("invalid glob pattern %q: %w", pattern, err)
+		}
+	}
+	return nil
+}
+
 // matchPolicyPath matches a Go package import path against a policy glob:
 //   - "**" matches any path
 //   - "prefix/**" matches "prefix" itself and any subpackage under "prefix/"
@@ -387,6 +462,12 @@ func decodePolicyRule(idx int, raw map[string]any) (PolicyRule, error) {
 				return pr, fmt.Errorf("policies[%d].mode must be a string", idx)
 			}
 			pr.Mode = PolicyMode(s)
+		case "severity":
+			s, ok := v.(string)
+			if !ok {
+				return pr, fmt.Errorf("policies[%d].severity must be a string", idx)
+			}
+			pr.Severity = DiagnosticSeverity(s)
 		case "strict_drops":
 			b, ok := v.(bool)
 			if !ok {
@@ -417,6 +498,19 @@ func decodePolicyRule(idx int, raw map[string]any) (PolicyRule, error) {
 				return pr, fmt.Errorf("policies[%d].forbid_unannotated_imports must be a bool", idx)
 			}
 			pr.ForbidUnannotatedImports = &b
+		case "allow_unannotated_imports":
+			arr, ok := v.([]any)
+			if !ok {
+				return pr, fmt.Errorf("policies[%d].allow_unannotated_imports must be an array of strings", idx)
+			}
+			pr.AllowUnannotatedImports = make([]string, 0, len(arr))
+			for j, item := range arr {
+				s, ok := item.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return pr, fmt.Errorf("policies[%d].allow_unannotated_imports[%d] must be a non-empty string", idx, j)
+				}
+				pr.AllowUnannotatedImports = append(pr.AllowUnannotatedImports, s)
+			}
 		case "inline_directives":
 			s, ok := v.(string)
 			if !ok {
@@ -467,8 +561,21 @@ func validatePolicies(rules []PolicyRule) error {
 		if len(pr.Paths) == 0 {
 			return fmt.Errorf("policies[%d]: paths must not be empty", i)
 		}
+		for j, pat := range pr.Paths {
+			if err := validatePolicyPath(pat); err != nil {
+				return fmt.Errorf("policies[%d].paths[%d]: %w", i, j, err)
+			}
+		}
 		if pr.Mode != "" && !pr.Mode.IsValid() {
 			return fmt.Errorf("policies[%d]: invalid mode %q (expected \"standard\", \"strict\", or \"disabled\")", i, pr.Mode)
+		}
+		if pr.Severity != "" && !pr.Severity.IsValid() {
+			return fmt.Errorf("policies[%d]: invalid severity %q (expected \"error\" or \"warning\")", i, pr.Severity)
+		}
+		for j, pat := range pr.AllowUnannotatedImports {
+			if err := validatePolicyPath(pat); err != nil {
+				return fmt.Errorf("policies[%d].allow_unannotated_imports[%d]: %w", i, j, err)
+			}
 		}
 		if pr.InlineDirectives != "" && !pr.InlineDirectives.IsValid() {
 			return fmt.Errorf("policies[%d]: invalid inline_directives %q (expected \"allow\", \"warn\", \"deny\", or \"forbid\")", i, pr.InlineDirectives)
@@ -514,6 +621,10 @@ func clonePolicyRule(pr PolicyRule) PolicyRule {
 	if pr.ForbidUnannotatedImports != nil {
 		v := *pr.ForbidUnannotatedImports
 		cp.ForbidUnannotatedImports = &v
+	}
+	if pr.AllowUnannotatedImports != nil {
+		cp.AllowUnannotatedImports = make([]string, len(pr.AllowUnannotatedImports))
+		copy(cp.AllowUnannotatedImports, pr.AllowUnannotatedImports)
 	}
 	if pr.AllowInlineDirectives != nil {
 		cp.AllowInlineDirectives = make([]string, len(pr.AllowInlineDirectives))

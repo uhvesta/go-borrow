@@ -77,7 +77,8 @@ Or run against another Go module directory:
 | `-strict-drops` | `false` | Report `E008` errors when `must_drop` resources exit scope without being dropped, moved, returned, or deferred. |
 | `-dump-ir` | `false` | Print the lowered CFG-IR for each analyzed function to stdout. |
 | `-json` | `false` | Emit diagnostics as structured JSON to stdout. |
-| `-no-auto-schema` | `false` | Disable automatic discovery of author-shipped and workspace schemas. |
+| `-no-auto-schema` | `false` | Disable automatic discovery of consumer workspace schemas (producer contracts still load). |
+| `-check-schema` | `false` | Validate registered schemas against installed Go types, functions, and methods (`E016`). |
 | `-dir <path>` | `.` | Working directory for resolving Go packages and workspace schemas. |
 
 Exit codes: `0` when no errors are found, `1` when borrow-checking errors are reported, and `2` on CLI/loading/schema configuration errors.
@@ -270,17 +271,17 @@ func PickFirst(a, b own.Ref[string]) own.Ref[string] {
 }
 ```
 
-### 5-Tier Schema Precedence
+### 5-Tier Schema Precedence & Producer Authority
 
-Schemas are merged per symbol in five layers, where later layers override earlier ones:
+Schemas are loaded per symbol across five layers, with **producer authority** over any symbol a producer annotates:
 
 1. **Built-in stdlib schema** (`schema/stdlib.borrow.toml`, embedded via `go:embed` in `schema.DefaultRegistry()`).
-2. **Inline `//borrow:` doc directives** extracted directly from Go source declarations.
-3. **Author-shipped package schemas**: any `borrow.{toml,yaml,yml}` or `*.borrow.{toml,yaml,yml}` file located inside imported dependency package directories (first) and target package directories (second). See `examples/thirdparty/pool/pool.borrow.toml` for a working example.
-4. **Consumer workspace schemas**: schema files placed in the working directory (`-dir`) and recursively under `<dir>/.borrow/`.
-5. **Explicit `-schema` CLI flags** *(highest precedence)*: files or directories (loaded recursively) passed on the command line, in the order specified.
+2. **Inline `//borrow:` doc directives** extracted directly from Go source declarations (including imported dependencies).
+3. **Author-shipped package schemas**: any `borrow.{toml,yaml,yml}` or `*.borrow.{toml,yaml,yml}` file located inside imported dependency package directories and target package directories (scoped to that package's own Go module; `[[policies]]` are ignored when imported). See `examples/thirdparty/pool/pool.borrow.toml` for a working example.
+4. **Consumer workspace schemas**: schema files placed in the working directory (`-dir`) and recursively under `<dir>/.borrow/`. Can annotate any unannotated symbol or external package and configure `[[policies]]`, but cannot override symbols already defined by a producer (Tiers 1–3).
+5. **Explicit `-schema` CLI flags**: files or directories (loaded recursively) passed on the command line, in the order specified. Can override Tier 4 consumer entries and set `[[policies]]`, but cannot override producer-defined symbols.
 
-Automatic discovery of tiers 3 and 4 can be disabled with `-no-auto-schema`.
+Automatic discovery of consumer workspace schemas (Tier 4) can be disabled with `-no-auto-schema`; producer contracts (Tiers 1–3) always load.
 
 ### Built-in Standard Library Coverage (30 Packages)
 
@@ -320,7 +321,13 @@ version = "1"
 paths = ["github.com/acme/app/**"]
 mode = "strict"                     # strict_drops, forbid_unsafe, forbid_raw_pointers, forbid_unannotated_imports, inline_directives = "deny"
 forbid_reflect = true
+allow_unannotated_imports = ["example.org/legacy"] # caller-side exemption for a legacy dep
 allow_inline_directives = ["lifetime"] # permit pure own.Ref/own.Mut lifetime tie-breakers
+
+[[policies]]
+paths = ["github.com/acme/app/rollout/**"]
+mode = "strict"
+severity = "warning"                # emit rollout diagnostics as warnings (exit 0) before enforcing in CI
 
 [[policies]]
 paths = ["github.com/acme/app/core/slices"]
@@ -337,7 +344,7 @@ mode = "disabled"                   # audited escape hatch (protect this config 
 
 ---
 
-## Diagnostics Reference (`E001`–`E015`)
+## Diagnostics Reference (`E001`–`E016`)
 
 Every diagnostic includes the source position (`file:line:col`), a stable error code, a clear description, and contextual notes pointing to the originating move or active borrow.
 
@@ -358,6 +365,7 @@ Every diagnostic includes the source position (`file:line:col`), a stable error 
 | `E013` | Forbidden raw pointer | Declaring a raw `*T` type or taking `&x` is disallowed by `forbid_raw_pointers` in strict paths unless `T` is schema-annotated or inside `own.With` / `own.WithMut` / `own.BorrowField`. |
 | `E014` | Unannotated import | Importing an external package without a registered `.borrow.toml` / `.borrow.yaml` schema is disallowed by `forbid_unannotated_imports` in strict paths. |
 | `E015` | Disallowed inline directive | An inline `//borrow:` directive is disallowed by `inline_directives` (`warn` / `deny` / `forbid`), or an `expect_inline_directives` entry is unfulfilled (stale). |
+| `E016` | Invalid/stale schema entry | A registered schema references an unresolved type, function, method, or `drop_method`, or declares an incompatible parameter/return arity against the installed package. |
 
 ---
 

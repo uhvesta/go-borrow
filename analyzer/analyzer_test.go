@@ -125,15 +125,42 @@ mode = "shared"
 		t.Fatalf("Tier 2 Token should remain owned; got ok=%v spec=%+v", ok, tok)
 	}
 
-	// Tier 4: consumer workspace schema under workDir/.borrow/nested/ overrides Tier 3 Handle -> copy.
-	workspaceSchema := `version: "1"
+	// Tier 4: consumer workspace schema under workDir/.borrow/nested/ CANNOT override
+	// producer-defined Handle — must fail with a configuration error pointing to both files.
+	badOverridePath := filepath.Join(borrowDir, "bad_override.borrow.yaml")
+	badWorkspaceSchema := `version: "1"
 packages:
   "example.com/layered":
     types:
       Handle:
         mode: copy
 `
-	if err := os.WriteFile(filepath.Join(borrowDir, "override.borrow.yaml"), []byte(workspaceSchema), 0o644); err != nil {
+	if err := os.WriteFile(badOverridePath, []byte(badWorkspaceSchema), 0o644); err != nil {
+		t.Fatalf("write bad workspace override: %v", err)
+	}
+	if _, err := analyzer.BuildRegistry(workDir, pkgs, analyzer.Config{}); err == nil {
+		t.Fatal("expected error when Tier 4 workspace schema overrides producer-defined Handle")
+	} else if !strings.Contains(err.Error(), "bad_override.borrow.yaml") || !strings.Contains(err.Error(), "layered.borrow.toml") {
+		t.Errorf("expected error to point to both consumer and producer declarations, got: %v", err)
+	}
+	if err := os.Remove(badOverridePath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Tier 4: consumer workspace schema CAN annotate unannotated symbols in the same
+	// package (Extra) and unannotated third-party packages.
+	workspaceSchema := `version: "1"
+packages:
+  "example.com/layered":
+    types:
+      Extra:
+        mode: copy
+  "example.com/thirdparty":
+    types:
+      Client:
+        mode: owned
+`
+	if err := os.WriteFile(filepath.Join(borrowDir, "consumer.borrow.yaml"), []byte(workspaceSchema), 0o644); err != nil {
 		t.Fatalf("write workspace schema: %v", err)
 	}
 
@@ -141,15 +168,22 @@ packages:
 	if err != nil {
 		t.Fatalf("BuildRegistry (tier 1-4): %v", err)
 	}
-	if h, ok := reg1234.LookupType(pkgPath, "Handle"); !ok || h.Mode != schema.ModeCopy {
-		t.Fatalf("Tier 4 workspace schema should override Handle to copy; got ok=%v spec=%+v", ok, h)
+	if h, ok := reg1234.LookupType(pkgPath, "Handle"); !ok || h.Mode != schema.ModeShared {
+		t.Fatalf("producer Handle should remain shared; got ok=%v spec=%+v", ok, h)
+	}
+	if extra, ok := reg1234.LookupType(pkgPath, "Extra"); !ok || extra.Mode != schema.ModeCopy {
+		t.Fatalf("Tier 4 workspace schema should annotate unannotated Extra; got ok=%v spec=%+v", ok, extra)
+	}
+	if client, ok := reg1234.LookupType("example.com/thirdparty", "Client"); !ok || client.Mode != schema.ModeOwned {
+		t.Fatalf("Tier 4 workspace schema should annotate thirdparty Client; got ok=%v spec=%+v", ok, client)
 	}
 
-	// Tier 5: explicit cfg.SchemaPaths overrides Tier 4 Handle -> owned (must_drop=true).
+	// Tier 5: explicit cfg.SchemaPaths CAN override Tier 4 consumer-authored Extra,
+	// while still refusing to override producer-defined Handle.
 	explicitFile := filepath.Join(explicitDir, "final.borrow.toml")
 	explicitSchema := `version = "1"
 
-[packages."example.com/layered".types.Handle]
+[packages."example.com/layered".types.Extra]
 mode = "owned"
 must_drop = true
 drop_methods = ["Release"]
@@ -164,21 +198,27 @@ drop_methods = ["Release"]
 	if err != nil {
 		t.Fatalf("BuildRegistry (tier 1-5): %v", err)
 	}
-	h, ok := reg12345.LookupType(pkgPath, "Handle")
-	if !ok || h.Mode != schema.ModeOwned || !h.MustDrop || len(h.DropMethods) != 1 || h.DropMethods[0] != "Release" {
-		t.Fatalf("Tier 5 explicit schema should override Handle; got ok=%v spec=%+v", ok, h)
+	extra, ok := reg12345.LookupType(pkgPath, "Extra")
+	if !ok || extra.Mode != schema.ModeOwned || !extra.MustDrop || len(extra.DropMethods) != 1 || extra.DropMethods[0] != "Release" {
+		t.Fatalf("Tier 5 explicit schema should override consumer-authored Extra; got ok=%v spec=%+v", ok, extra)
 	}
 
-	// Verify NoAutoSchema skips Tiers 3 & 4 while retaining Tier 1 (stdlib) and Tier 2 (directives).
+	// Verify NoAutoSchema skips Tier 4 (workspace discovery) while STILL preserving
+	// all producer contracts (Tier 1 stdlib, Tier 2 directives, Tier 3 author schemas).
 	regNoAuto, err := analyzer.BuildRegistry(workDir, pkgs, analyzer.Config{
 		NoAutoSchema: true,
 	})
 	if err != nil {
 		t.Fatalf("BuildRegistry (NoAutoSchema): %v", err)
 	}
-	hNoAuto, ok := regNoAuto.LookupType(pkgPath, "Handle")
-	if !ok || hNoAuto.Mode != schema.ModeOwned || !hNoAuto.MustDrop || len(hNoAuto.DropMethods) != 1 || hNoAuto.DropMethods[0] != "Close" {
-		t.Fatalf("NoAutoSchema should keep Tier 2 Handle (drop=Close) and ignore Tiers 3 & 4; got ok=%v spec=%+v", ok, hNoAuto)
+	if hNoAuto, ok := regNoAuto.LookupType(pkgPath, "Handle"); !ok || hNoAuto.Mode != schema.ModeShared {
+		t.Fatalf("NoAutoSchema should preserve Tier 3 producer Handle (shared); got ok=%v spec=%+v", ok, hNoAuto)
+	}
+	if tokNoAuto, ok := regNoAuto.LookupType(pkgPath, "Token"); !ok || tokNoAuto.Mode != schema.ModeOwned {
+		t.Fatalf("NoAutoSchema should preserve Tier 2 producer Token (owned); got ok=%v spec=%+v", ok, tokNoAuto)
+	}
+	if _, ok := regNoAuto.LookupType("example.com/thirdparty", "Client"); ok {
+		t.Fatal("NoAutoSchema should skip Tier 4 workspace schema (example.com/thirdparty.Client)")
 	}
 }
 
@@ -827,6 +867,328 @@ allow_inline_directives = ["lifetime"]
 	}
 	if warnCount != 2 {
 		t.Fatalf("expected 2 E015 warnings (SneakyCopy + SneakyLifetime), got %d (%+v)", warnCount, warnRes.Diagnostics)
+	}
+}
+
+func TestAddingPackageToCommandPreservesCallerDiagnostics(t *testing.T) {
+	tmpRoot := t.TempDir()
+	libDir := filepath.Join(tmpRoot, "lib")
+	appDir := filepath.Join(tmpRoot, "app")
+	for _, d := range []string{libDir, appDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(tmpRoot, "go.mod"), []byte("module example.org/prec\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Producer declares Handle as copy inline, and refines Handle to owned in its
+	// own author-shipped lib.borrow.toml (Tier 3 > Tier 2 within the producer).
+	if err := os.WriteFile(filepath.Join(libDir, "lib.go"), []byte(`package lib
+
+//borrow:copy
+type Handle struct {
+	N int
+}
+
+func New() Handle { return Handle{N: 1} }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "lib.borrow.toml"), []byte(`version = "1"
+
+[packages."example.org/prec/lib".types.Handle]
+mode = "owned"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import "example.org/prec/lib"
+
+func UseAfterMove() int {
+	h := lib.New()
+	k := h
+	_ = k
+	return h.N
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	countAppE001 := func(results []analyzer.PackageResult) int {
+		n := 0
+		for _, res := range results {
+			if res.ImportPath != "example.org/prec/app" {
+				continue
+			}
+			for _, d := range res.Diagnostics {
+				if d.Code == borrowck.ErrUseAfterMove {
+					n++
+				}
+			}
+		}
+		return n
+	}
+
+	callerOnly, err := analyzer.CheckPackages(tmpRoot, []string{"./app"}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages(./app): %v", err)
+	}
+	if got := countAppE001(callerOnly); got == 0 {
+		t.Fatalf("expected E001 when checking ./app alone, got %+v", callerOnly)
+	}
+
+	// Adding ./lib BEFORE ./app in the same command must NOT re-apply //borrow:copy
+	// over lib.borrow.toml during lowering!
+	bothPkgs, err := analyzer.CheckPackages(tmpRoot, []string{"./lib", "./app"}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages(./lib ./app): %v", err)
+	}
+	if got := countAppE001(bothPkgs); got == 0 {
+		t.Fatalf("expected E001 in ./app to be preserved when ./lib is checked in the same command, got %+v", bothPkgs)
+	}
+
+	// Producer contracts must also be preserved under -no-auto-schema.
+	noAuto, err := analyzer.CheckPackages(tmpRoot, []string{"./app"}, analyzer.Config{NoAutoSchema: true})
+	if err != nil {
+		t.Fatalf("CheckPackages(./app, NoAutoSchema): %v", err)
+	}
+	if got := countAppE001(noAuto); got == 0 {
+		t.Fatalf("expected producer contract to remain enforced under -no-auto-schema, got %+v", noAuto)
+	}
+}
+
+func TestProducerAuthorityPerSymbolAndConsumerCompletion(t *testing.T) {
+	tmpRoot := t.TempDir()
+	depDir := filepath.Join(tmpRoot, "dep")
+	appDir := filepath.Join(tmpRoot, "app")
+	borrowDir := filepath.Join(appDir, ".borrow")
+	for _, d := range []string{depDir, appDir, borrowDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(depDir, "go.mod"), []byte("module example.org/dep\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Producer annotates Conn as owned + must_drop, but leaves Pool.Acquire and Token unannotated.
+	if err := os.WriteFile(filepath.Join(depDir, "dep.go"), []byte(`package dep
+
+//borrow:owned must_drop drop=Close
+type Conn struct{}
+
+//borrow:recv=move
+func (c *Conn) Close() {}
+
+type Pool struct{}
+
+func (p *Pool) Acquire() *Conn { return &Conn{} }
+
+type Token struct{ ID int }
+
+func NewToken() Token { return Token{ID: 1} }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte("module example.org/app\n\ngo 1.21\n\nrequire example.org/dep v0.0.0\n\nreplace example.org/dep => ../dep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import "example.org/dep"
+
+func Bad(p *dep.Pool) int {
+	c := p.Acquire()
+	_ = c
+	tok := dep.NewToken()
+	tok2 := tok
+	_ = tok2
+	return tok.ID
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Producer says Conn is owned; consumer says Conn is copy -> configuration error
+	// pointing to BOTH consumer schema file AND producer's inline //borrow: declaration.
+	overridePath := filepath.Join(borrowDir, "override.borrow.toml")
+	if err := os.WriteFile(overridePath, []byte(`version = "1"
+
+[packages."example.org/dep".types.Conn]
+mode = "copy"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err := analyzer.CheckPackages(appDir, []string{"."}, analyzer.Config{})
+	if err == nil {
+		t.Fatal("expected configuration error when consumer overrides producer-defined Conn")
+	}
+	if !strings.Contains(err.Error(), "override.borrow.toml") || !strings.Contains(err.Error(), "dep.go") {
+		t.Errorf("expected error to point to both consumer schema and producer dep.go declaration, got: %v", err)
+	}
+
+	// 2. Consumer leaves Conn alone and annotates unannotated Pool.Acquire + Token ->
+	// accepted and enforced (E008 on leaked Conn from Acquire, E001 on moved Token).
+	if err := os.WriteFile(overridePath, []byte(`version = "1"
+
+[packages."example.org/dep".types.Token]
+mode = "owned"
+
+[packages."example.org/dep".methods."(*Pool).Acquire"]
+receiver = "ref"
+returns = ["owned"]
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := analyzer.CheckPackages(appDir, []string{"."}, analyzer.Config{StrictDrops: true})
+	if err != nil {
+		t.Fatalf("CheckPackages with consumer completion failed: %v", err)
+	}
+	codes := make(map[string]int)
+	for _, d := range res[0].Diagnostics {
+		codes[d.Code]++
+	}
+	if codes[borrowck.ErrMustDropLeak] == 0 {
+		t.Errorf("expected E008 on leaked Conn returned by consumer-annotated Pool.Acquire, got %+v", res[0].Diagnostics)
+	}
+	if codes[borrowck.ErrUseAfterMove] == 0 {
+		t.Errorf("expected E001 on moved Token annotated by consumer, got %+v", res[0].Diagnostics)
+	}
+}
+
+func TestStaleSchemaValidationAndRolloutControls(t *testing.T) {
+	tmpRoot := t.TempDir()
+	libDir := filepath.Join(tmpRoot, "extlib")
+	legacyDir := filepath.Join(tmpRoot, "legacy")
+	appDir := filepath.Join(tmpRoot, "app")
+	borrowDir := filepath.Join(appDir, ".borrow")
+	for _, d := range []string{libDir, legacyDir, appDir, borrowDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// External library exporting Run (NOT Rnu).
+	if err := os.WriteFile(filepath.Join(libDir, "go.mod"), []byte("module example.org/extlib\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(libDir, "extlib.go"), []byte("package extlib\n\nfunc Run() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Unannotated legacy dependency.
+	if err := os.WriteFile(filepath.Join(legacyDir, "go.mod"), []byte("module example.org/legacy\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "legacy.go"), []byte("package legacy\n\nfunc Old() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Consumer app importing both extlib and legacy.
+	if err := os.WriteFile(filepath.Join(appDir, "go.mod"), []byte(`module example.org/app
+
+go 1.21
+
+require (
+	example.org/extlib v0.0.0
+	example.org/legacy v0.0.0
+)
+
+replace (
+	example.org/extlib => ../extlib
+	example.org/legacy => ../legacy
+)
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDir, "app.go"), []byte(`package app
+
+import (
+	"example.org/extlib"
+	"example.org/legacy"
+)
+
+func Main() {
+	extlib.Run()
+	legacy.Old()
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Typo in schema (`functions.Rnu` instead of `Run`) must trigger E016,
+	// while `allow_unannotated_imports = ["example.org/legacy"]` exempts legacy from E014.
+	if err := os.WriteFile(filepath.Join(borrowDir, "schemas.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["example.org/app/**"]
+mode = "strict"
+allow_unannotated_imports = ["example.org/legacy"]
+
+[packages."example.org/extlib".functions.Rnu]
+params = []
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := analyzer.CheckPackages(appDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages: %v", err)
+	}
+	var foundE016, foundE014 bool
+	for _, d := range res[0].Diagnostics {
+		if d.Code == borrowck.ErrInvalidSchemaEntry && strings.Contains(d.Message, "Rnu") {
+			foundE016 = true
+		}
+		if d.Code == borrowck.ErrUnannotatedImport {
+			foundE014 = true
+		}
+	}
+	if !foundE016 {
+		t.Errorf("expected E016 for unresolved schema function Rnu, got %+v", res[0].Diagnostics)
+	}
+	if foundE014 {
+		t.Errorf("expected example.org/legacy to be exempted by allow_unannotated_imports, got %+v", res[0].Diagnostics)
+	}
+
+	// CheckSchemas (-check-schema) also reports the unresolved Rnu entry.
+	schemaRes, err := analyzer.CheckSchemas(appDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckSchemas: %v", err)
+	}
+	if len(schemaRes) != 1 || len(schemaRes[0].Diagnostics) != 1 || schemaRes[0].Diagnostics[0].Code != borrowck.ErrInvalidSchemaEntry {
+		t.Fatalf("expected 1 E016 diagnostic from CheckSchemas, got %+v", schemaRes)
+	}
+
+	// 2. Fix typo to `Run` and test `severity = "warning"` rollout control:
+	// all diagnostics (E014 when legacy isn't exempted) are downgraded to warnings.
+	if err := os.WriteFile(filepath.Join(borrowDir, "schemas.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["example.org/app/**"]
+mode = "strict"
+severity = "warning"
+
+[packages."example.org/extlib".functions.Run]
+params = []
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	warnRes, err := analyzer.CheckPackages(appDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages(severity=warning): %v", err)
+	}
+	if len(warnRes[0].Diagnostics) == 0 {
+		t.Fatalf("expected E014 warning for unexempted example.org/legacy")
+	}
+	for _, d := range warnRes[0].Diagnostics {
+		if d.Severity != "warning" {
+			t.Errorf("expected severity=warning under rollout policy, got %+v", d)
+		}
 	}
 }
 

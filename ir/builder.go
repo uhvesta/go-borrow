@@ -14,14 +14,30 @@ import (
 const ownPkgPath = "github.com/uhvesta/go-borrow/own"
 
 // BuildPackage lowers every function, method, and nested closure with a body
-// across files into CFG IR Functions. If any file contains inline `//borrow:`
-// directives, they are extracted into reg before lowering.
+// across files into CFG IR Functions. For standalone callers that have not
+// already assembled a layered schema registry via analyzer.BuildRegistry, any
+// inline `//borrow:` directives not already present in reg are merged into a
+// local clone of reg without mutating reg or overwriting higher-precedence
+// entries.
 func BuildPackage(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry) []*Function {
 	if reg == nil {
 		reg = schema.NewRegistry()
 	}
 	if pkgPath := inferPkgPath(files, info); pkgPath != "" && hasBorrowDirectives(files) {
-		_ = ExtractDirectives(pkgPath, files, reg)
+		if parsed, err := ParseDirectives(pkgPath, files); err == nil && len(parsed.Packages) > 0 {
+			reg = reg.Clone()
+			reg.MergeFileIfAbsent(parsed)
+		}
+	}
+	return BuildPackageResolved(fset, files, info, reg)
+}
+
+// BuildPackageResolved lowers every function, method, and nested closure with
+// a body across files using an already-resolved schema Registry without
+// re-extracting inline `//borrow:` directives.
+func BuildPackageResolved(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry) []*Function {
+	if reg == nil {
+		reg = schema.NewRegistry()
 	}
 
 	var funcs []*Function
@@ -434,6 +450,10 @@ func (b *builder) addReborrowMerge(target LocalID, source LocalID, kind BorrowKi
 // buildClosureFunc lowers an inline *ast.FuncLit as a standalone *Function
 // (named "<Outer>$closureN") so borrowck validates its body independently.
 func (b *builder) buildClosureFunc(fl *ast.FuncLit) {
+	b.buildClosureFuncWithOpts(fl, false)
+}
+
+func (b *builder) buildClosureFuncWithOpts(fl *ast.FuncLit, readOnlyFirstParam bool) {
 	if fl == nil || fl.Body == nil {
 		return
 	}
@@ -450,13 +470,20 @@ func (b *builder) buildClosureFunc(fl *ast.FuncLit) {
 		errGuards: make(map[LocalID][]LocalID),
 	}
 
+	var paramIDs []LocalID
 	if fl.Type != nil {
 		if fl.Type.Params != nil {
-			cb.registerFieldList(fl.Type.Params, true)
+			paramIDs = cb.registerFieldList(fl.Type.Params, true)
 		}
 		if fl.Type.Results != nil {
 			cb.namedResults = cb.registerFieldList(fl.Type.Results, false)
 		}
+	}
+	if readOnlyFirstParam && len(paramIDs) > 0 {
+		// Mark own.With's callback parameter `p *T` as a read-only shared
+		// reference so mutating through `*p = ...`, `p.Field = ...`, or
+		// unannotated pointer-receiver methods triggers E004.
+		cb.fn.Locals[paramIDs[0]].Kind = KindRef
 	}
 
 	// Register captured outer variables as parameters so they start initialized
@@ -494,6 +521,44 @@ func (b *builder) buildClosureFunc(fl *ast.FuncLit) {
 	cfn.BuildPredecessors()
 	b.closures = append(b.closures, cfn)
 	b.closures = append(b.closures, cb.closures...)
+}
+
+// writeTargetPlaceOf resolves an assignment/mutation LHS expression to a Place,
+// additionally recognizing writes through own.Shared.Deref() / own.Ref.Deref()
+// (e.g. `s.Deref()["count"] = 1` or `delete(s.Deref(), "k")`).
+func (b *builder) writeTargetPlaceOf(expr ast.Expr) (Place, bool) {
+	if p, ok := b.placeOf(expr); ok {
+		return p, true
+	}
+	expr = unwrapParens(expr)
+	switch e := expr.(type) {
+	case *ast.IndexExpr:
+		if base, ok := b.writeTargetPlaceOf(e.X); ok {
+			return base.WithIndex(), true
+		}
+	case *ast.SelectorExpr:
+		if sel, ok := b.info.Selections[e]; ok && sel.Kind() == types.FieldVal {
+			if base, ok := b.writeTargetPlaceOf(e.X); ok {
+				return base.WithField(e.Sel.Name), true
+			}
+		}
+	case *ast.StarExpr:
+		if base, ok := b.writeTargetPlaceOf(e.X); ok {
+			return base.WithDeref(), true
+		}
+	case *ast.CallExpr:
+		if selExpr, ok := unwrapParens(e.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+				pkgPath, typeName, _ := namedTypeInfo(sel.Recv())
+				if isOwnPkgPath(pkgPath) && (typeName == "Shared" || typeName == "Ref") && selExpr.Sel.Name == "Deref" {
+					if recvPlace, ok := b.placeOf(selExpr.X); ok {
+						return recvPlace.WithDeref(), true
+					}
+				}
+			}
+		}
+	}
+	return Place{}, false
 }
 
 // placeOf attempts to resolve expr to a concrete Place rooted at a tracked local.
@@ -662,7 +727,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 	if s.Tok != token.ASSIGN && s.Tok != token.DEFINE {
 		b.lowerExpr(s.Rhs[0])
 		b.lowerIndexSubexprs(s.Lhs[0])
-		if p, ok := b.placeOf(s.Lhs[0]); ok {
+		if p, ok := b.writeTargetPlaceOf(s.Lhs[0]); ok {
 			b.emit(&StmtWrite{Place: p, Pos: s.Pos()})
 		} else {
 			b.lowerExpr(s.Lhs[0])
@@ -707,7 +772,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 			continue
 		}
 		b.lowerIndexSubexprs(lhs)
-		lhsPlace, ok := b.placeOf(lhs)
+		lhsPlace, ok := b.writeTargetPlaceOf(lhs)
 		if !ok {
 			b.lowerExpr(lhs)
 			b.lowerExpr(rhs)
@@ -817,47 +882,188 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 			}
 		}
 	}
-	// Handle `defer func(...) { ... }(...)`: scan the closure body for drop-method
-	// calls on outer MustDrop locals and also lower the closure body for checking.
+	// Handle `defer func(...) { ... }(...)`: only mark an outer MustDrop local
+	// as deferred-dropped if every exit path through the closure body drops it.
 	if fl, ok := unwrapParens(s.Call.Fun).(*ast.FuncLit); ok && fl.Body != nil {
 		for _, arg := range s.Call.Args {
 			b.lowerExpr(arg)
 		}
-		dropped := make(map[LocalID]bool)
+		candidates := make(map[LocalID]bool)
 		ast.Inspect(fl.Body, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
+			if id, ok := b.dropCallLocal(n); ok {
+				candidates[id] = true
 			}
-			selExpr, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			sel, ok := b.info.Selections[selExpr]
-			if !ok || sel.Kind() != types.MethodVal {
-				return true
-			}
-			recvPlace, hasRecv := b.placeOf(selExpr.X)
-			if !hasRecv || len(recvPlace.Projections) > 0 || dropped[recvPlace.Base] {
-				return true
-			}
-			loc := b.fn.Locals[recvPlace.Base]
-			if loc.MustDrop && b.isDropMethod(recvPlace.Base, sel.Recv(), sel, selExpr.Sel.Name) {
-				dropped[recvPlace.Base] = true
+			return true
+		})
+		for id := range candidates {
+			if drops, _ := b.stmtsAlwaysDrop(fl.Body.List, id); drops {
 				b.emit(&StmtDrop{
-					Place:    LocalPlace(recvPlace.Base),
+					Place:    LocalPlace(id),
 					Explicit: true,
 					Deferred: true,
 					Reason:   "defer func()",
 					Pos:      s.Pos(),
 				})
 			}
-			return true
-		})
+		}
 		b.buildClosureFunc(fl)
 		return
 	}
 	b.lowerCall(s.Call, nil)
+}
+
+func (b *builder) dropCallLocal(n ast.Node) (LocalID, bool) {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return 0, false
+	}
+	selExpr, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return 0, false
+	}
+	sel, ok := b.info.Selections[selExpr]
+	if !ok || sel.Kind() != types.MethodVal {
+		return 0, false
+	}
+	recvPlace, hasRecv := b.placeOf(selExpr.X)
+	if !hasRecv || len(recvPlace.Projections) > 0 {
+		return 0, false
+	}
+	loc := b.fn.Locals[recvPlace.Base]
+	if loc.MustDrop && b.isDropMethod(recvPlace.Base, sel.Recv(), sel, selExpr.Sel.Name) {
+		return recvPlace.Base, true
+	}
+	return 0, false
+}
+
+func (b *builder) exprDirectlyDrops(expr ast.Expr, id LocalID) bool {
+	if expr == nil {
+		return false
+	}
+	if got, ok := b.dropCallLocal(unwrapParens(expr)); ok && got == id {
+		return true
+	}
+	switch e := unwrapParens(expr).(type) {
+	case *ast.BinaryExpr:
+		// Only LHS is guaranteed to run under short-circuiting && / ||;
+		// for non-short-circuiting ops both operands run.
+		if b.exprDirectlyDrops(e.X, id) {
+			return true
+		}
+		if e.Op != token.LAND && e.Op != token.LOR {
+			return b.exprDirectlyDrops(e.Y, id)
+		}
+	case *ast.UnaryExpr:
+		return b.exprDirectlyDrops(e.X, id)
+	}
+	return false
+}
+
+func (b *builder) simpleStmtDirectlyDrops(stmt ast.Stmt, id LocalID) bool {
+	switch st := stmt.(type) {
+	case *ast.ExprStmt:
+		return b.exprDirectlyDrops(st.X, id)
+	case *ast.AssignStmt:
+		for _, rhs := range st.Rhs {
+			if b.exprDirectlyDrops(rhs, id) {
+				return true
+			}
+		}
+	case *ast.DeferStmt:
+		if st.Call != nil {
+			if got, ok := b.dropCallLocal(st.Call); ok && got == id {
+				return true
+			}
+		}
+	case *ast.ReturnStmt:
+		for _, res := range st.Results {
+			if b.exprDirectlyDrops(res, id) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stmtsAlwaysDrop reports whether every path through stmts drops id before
+// exiting (and whether stmts unconditionally returns/terminates).
+func (b *builder) stmtsAlwaysDrop(stmts []ast.Stmt, id LocalID) (drops bool, terminates bool) {
+	for _, stmt := range stmts {
+		switch st := stmt.(type) {
+		case *ast.ReturnStmt:
+			return b.simpleStmtDirectlyDrops(st, id), true
+		case *ast.ExprStmt, *ast.AssignStmt, *ast.DeferStmt:
+			if b.simpleStmtDirectlyDrops(st, id) {
+				return true, false
+			}
+		case *ast.BlockStmt:
+			d, term := b.stmtsAlwaysDrop(st.List, id)
+			if d {
+				return true, term
+			}
+			if term {
+				return false, true
+			}
+		case *ast.IfStmt:
+			if st.Init != nil && b.simpleStmtDirectlyDrops(st.Init, id) {
+				return true, false
+			}
+			if b.exprDirectlyDrops(st.Cond, id) {
+				return true, false
+			}
+			td, tterm := b.stmtsAlwaysDrop(st.Body.List, id)
+			ed, eterm := false, false
+			if st.Else != nil {
+				switch eb := st.Else.(type) {
+				case *ast.BlockStmt:
+					ed, eterm = b.stmtsAlwaysDrop(eb.List, id)
+				default:
+					ed, eterm = b.stmtsAlwaysDrop([]ast.Stmt{eb}, id)
+				}
+			}
+			if td && ed {
+				return true, tterm && eterm
+			}
+			if (tterm && !td) || (eterm && !ed) {
+				return false, true
+			}
+		case *ast.SwitchStmt:
+			if st.Init != nil && b.simpleStmtDirectlyDrops(st.Init, id) {
+				return true, false
+			}
+			if b.exprDirectlyDrops(st.Tag, id) {
+				return true, false
+			}
+			if st.Body != nil {
+				hasDefault := false
+				allDrop := len(st.Body.List) > 0
+				allTerm := len(st.Body.List) > 0
+				for _, clause := range st.Body.List {
+					cc, ok := clause.(*ast.CaseClause)
+					if !ok {
+						continue
+					}
+					if cc.List == nil {
+						hasDefault = true
+					}
+					cd, cterm := b.stmtsAlwaysDrop(cc.Body, id)
+					if cterm && !cd {
+						return false, true
+					}
+					if !cd {
+						allDrop = false
+					}
+					if !cterm {
+						allTerm = false
+					}
+				}
+				if hasDefault && allDrop {
+					return true, allTerm
+				}
+			}
+		}
+	}
+	return false, false
 }
 
 func (b *builder) isDropMethod(localID LocalID, recvType types.Type, sel *types.Selection, methodName string) bool {
@@ -1295,7 +1501,7 @@ func (b *builder) lowerReturnStmt(s *ast.ReturnStmt) {
 
 func (b *builder) lowerIncDecStmt(s *ast.IncDecStmt) {
 	b.lowerIndexSubexprs(s.X)
-	if p, ok := b.placeOf(s.X); ok {
+	if p, ok := b.writeTargetPlaceOf(s.X); ok {
 		b.emit(&StmtWrite{Place: p, Pos: s.Pos()})
 		return
 	}
@@ -1419,9 +1625,10 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	}
 
 	// Plain place assignment: `b := a` or `b = a`.
+	// Both Owned values and exclusive Mut handles are move-only (like Rust `&mut T`).
 	if srcPlace, ok := b.placeOf(rhs); ok {
 		srcKind := b.fn.Locals[srcPlace.Base].Kind
-		isMove := srcKind == KindOwned
+		isMove := srcKind == KindOwned || srcKind == KindMut
 		if (srcKind == KindRef || srcKind == KindMut) && b.fn.Locals[target.Base].Kind == KindCopy {
 			b.fn.Locals[target.Base].Kind = srcKind
 		}
@@ -1782,8 +1989,15 @@ func (b *builder) lowerOwnMethod(call *ast.CallExpr, selExpr *ast.SelectorExpr, 
 
 	case "Shared":
 		switch methodName {
-		case "Clone", "Deref":
+		case "Clone":
 			b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
+			if firstTarget != nil {
+				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			}
+			return true
+		case "Deref":
+			b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
+			b.maybeEmitShallowCopy(call, recvPlace, firstTarget)
 			if firstTarget != nil {
 				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
 			}
@@ -1852,6 +2066,27 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 			srcPlace, hasSrc = b.resolveOrMaterializePlace(call.Args[0])
 		}
 		for i := 1; i < len(call.Args); i++ {
+			if i == 1 {
+				if fl, ok := unwrapParens(call.Args[i]).(*ast.FuncLit); ok {
+					b.buildClosureFuncWithOpts(fl, true)
+					// Record reads of any outer locals captured by the callback.
+					seen := make(map[LocalID]bool)
+					ast.Inspect(fl.Body, func(n ast.Node) bool {
+						ident, ok := n.(*ast.Ident)
+						if !ok || ident.Name == "_" {
+							return true
+						}
+						if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
+							if id, exists := b.vars[v]; exists && !seen[id] {
+								seen[id] = true
+								b.emit(&StmtRead{Place: LocalPlace(id), Pos: ident.Pos()})
+							}
+						}
+						return true
+					})
+					continue
+				}
+			}
 			b.lowerExpr(call.Args[i])
 		}
 		if hasSrc {
@@ -2213,12 +2448,27 @@ func paramSpecAt(params []schema.ParamSpec, idx int) schema.ParamSpec {
 func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 	calleeName := b.calleeDisplayName(call)
 
-	// Check for panic(...) builtin to mark block unreachable.
+	// Check for panic(...), delete(...), and clear(...) builtins.
 	isPanic := false
+	builtinName := ""
 	if ident, ok := unwrapParens(call.Fun).(*ast.Ident); ok {
-		if bi, ok := b.info.ObjectOf(ident).(*types.Builtin); ok && bi.Name() == "panic" {
-			isPanic = true
+		if bi, ok := b.info.ObjectOf(ident).(*types.Builtin); ok {
+			builtinName = bi.Name()
+			if builtinName == "panic" {
+				isPanic = true
+			}
 		}
+	}
+	if (builtinName == "delete" || builtinName == "clear") && len(call.Args) >= 1 {
+		for i := 1; i < len(call.Args); i++ {
+			b.lowerExpr(call.Args[i])
+		}
+		if p, ok := b.writeTargetPlaceOf(call.Args[0]); ok {
+			b.emit(&StmtWrite{Place: p, Pos: call.Pos()})
+		} else {
+			b.lowerExpr(call.Args[0])
+		}
+		return
 	}
 
 	// Method receiver handling for user-defined methods.
@@ -2329,7 +2579,12 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			if retKind == KindMut {
 				bkind = BorrowMut
 			}
-			b.addReborrow(target.Base, borrowCandidates[0], bkind, call.Pos())
+			// Without an explicit borrows_from annotation, conservatively tie
+			// the returned borrow to every borrow parameter so none of their
+			// owners can be mutated while the returned borrow is live.
+			for j, cand := range borrowCandidates {
+				b.addReborrowMerge(target.Base, cand, bkind, call.Pos(), j > 0)
+			}
 			continue
 		}
 		b.emit(&StmtInit{Target: *target, Pos: call.Pos()})

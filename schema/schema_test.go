@@ -1870,3 +1870,68 @@ mode = "disabled"
 		t.Error("expected error for malformed allow_inline_directives glob")
 	}
 }
+
+func TestPolicyMalformedPathsAllowImportsAndSeverity(t *testing.T) {
+	// Malformed policy path glob must be rejected at schema load time.
+	if err := NewRegistry().LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["example.org/review/rollou[t"]
+mode = "strict"
+`)); err == nil {
+		t.Fatal("expected error for malformed paths glob pattern")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["example.org/app/**"]
+allow_unannotated_imports = ["example.org/legac[y"]
+`)); err == nil {
+		t.Fatal("expected error for malformed allow_unannotated_imports glob pattern")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["example.org/app/**"]
+severity = "bogus"
+`)); err == nil {
+		t.Fatal("expected error for invalid severity")
+	}
+
+	reg := NewRegistry()
+	if err := reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[[policies]]
+paths = ["example.org/app/**"]
+mode = "strict"
+severity = "warning"
+allow_unannotated_imports = ["example.org/legacy"]
+
+[[policies]]
+paths = ["example.org/app/sub/**"]
+allow_unannotated_imports = ["example.org/extra/**"]
+
+[[policies]]
+paths = ["example.org/app/enforced/**"]
+severity = "error"
+allow_unannotated_imports = []
+`)); err != nil {
+		t.Fatalf("LoadTOMLBytes failed: %v", err)
+	}
+
+	base := reg.ResolvePolicy("example.org/app/core", false)
+	if base.Mode != PolicyStrict || base.Severity != SeverityWarning || !reflect.DeepEqual(base.AllowUnannotatedImports, []string{"example.org/legacy"}) {
+		t.Fatalf("unexpected base rollout policy: %+v", base)
+	}
+
+	sub := reg.ResolvePolicy("example.org/app/sub/pkg", false)
+	if sub.Severity != SeverityWarning || !reflect.DeepEqual(sub.AllowUnannotatedImports, []string{"example.org/legacy", "example.org/extra/**"}) {
+		t.Fatalf("omitted-mode rule should preserve severity=warning and union allow_unannotated_imports; got %+v", sub)
+	}
+
+	enforced := reg.ResolvePolicy("example.org/app/enforced/pkg", false)
+	if enforced.Severity != SeverityError || len(enforced.AllowUnannotatedImports) != 0 {
+		t.Fatalf("expected severity=error and empty allow_unannotated_imports, got %+v", enforced)
+	}
+}

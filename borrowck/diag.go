@@ -23,6 +23,7 @@ const (
 	ErrForbiddenRawPointer      = "E013"
 	ErrUnannotatedImport        = "E014"
 	ErrForbiddenInlineDirective = "E015"
+	ErrInvalidSchemaEntry       = "E016"
 )
 
 // Options configures borrow checker behavior.

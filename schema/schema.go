@@ -134,27 +134,89 @@ type LoadOptions struct {
 	// IgnorePolicies, when true, ignores any [[policies]] rules declared in the
 	// loaded schema and any files it includes.
 	IgnorePolicies bool
+
+	// ForbidOverrideLocked, when true, rejects any schema entry (including via
+	// transitive `includes`) that attempts to redefine a symbol previously
+	// locked via Registry.LockExisting (e.g., producer-defined contracts).
+	ForbidOverrideLocked bool
+
+	// Source optionally labels the origin of bytes loaded via Load*BytesWithOptions
+	// (e.g. "stdlib.borrow.toml") for provenance in conflict errors.
+	Source string
 }
 
 // Registry stores merged ownership specifications and path policies across
-// packages. Later loads override earlier ones on a per-symbol / per-path basis.
+// packages. Later loads override earlier ones on a per-symbol / per-path basis
+// unless symbols have been locked via LockExisting.
 type Registry struct {
 	packages map[string]*PackageSpec
 	policies []PolicyRule
+	origins  map[string]string
+	locked   map[string]string
 }
 
 // NewRegistry returns an empty Registry.
 func NewRegistry() *Registry {
 	return &Registry{
 		packages: make(map[string]*PackageSpec),
+		origins:  make(map[string]string),
+		locked:   make(map[string]string),
 	}
+}
+
+// SetSymbolOrigin records a human-readable declaration location (such as
+// "inline //borrow: at path/file.go:12") for a registered symbol.
+func (r *Registry) SetSymbolOrigin(kind, pkgPath, name, origin string) {
+	if r == nil || origin == "" {
+		return
+	}
+	if r.origins == nil {
+		r.origins = make(map[string]string)
+	}
+	r.origins[lockedSymbolKey(kind, pkgPath, name)] = origin
+}
+
+// LockExisting marks all symbols currently registered in r as producer-defined
+// so subsequent loads with LoadOptions.ForbidOverrideLocked cannot override
+// them (while still allowing new annotations for unannotated symbols or
+// packages).
+func (r *Registry) LockExisting() {
+	if r == nil {
+		return
+	}
+	if r.locked == nil {
+		r.locked = make(map[string]string)
+	}
+	lockKey := func(kind, pkgPath, name string) {
+		k := lockedSymbolKey(kind, pkgPath, name)
+		orig := r.origins[k]
+		if orig == "" {
+			orig = "producer schema"
+		}
+		r.locked[k] = orig
+	}
+	for pkgPath, pkg := range r.packages {
+		for name := range pkg.Types {
+			lockKey("type", pkgPath, name)
+		}
+		for name := range pkg.Functions {
+			lockKey("func", pkgPath, name)
+		}
+		for name := range pkg.Methods {
+			lockKey("method", pkgPath, name)
+		}
+	}
+}
+
+func lockedSymbolKey(kind, pkgPath, name string) string {
+	return kind + ":" + pkgPath + ":" + name
 }
 
 // DefaultRegistry returns a Registry preloaded with the embedded Go standard
 // library ownership specifications.
 func DefaultRegistry() (*Registry, error) {
 	reg := NewRegistry()
-	if err := reg.LoadTOMLBytes(stdlibSchemaTOML); err != nil {
+	if err := reg.LoadTOMLBytesWithOptions(stdlibSchemaTOML, LoadOptions{Source: "stdlib.borrow.toml"}); err != nil {
 		return nil, fmt.Errorf("loading embedded stdlib schema: %w", err)
 	}
 	return reg, nil
@@ -240,11 +302,19 @@ func (r *Registry) decodeAndMerge(raw map[string]any, format string, opts LoadOp
 	if err := Validate(f); err != nil {
 		return err
 	}
-	if err := validateScope("", f, opts); err != nil {
+	if err := validateScope(opts.Source, f, opts); err != nil {
 		return err
 	}
-	r.merge(f, opts)
+	if err := r.validateNoLockedOverride(opts.Source, f, opts); err != nil {
+		return err
+	}
+	r.merge(f, opts.Source, opts)
 	return nil
+}
+
+type collectedFile struct {
+	source string
+	file   *File
 }
 
 // LoadFile reads, validates, and merges a .borrow.toml, .borrow.yaml, or
@@ -259,17 +329,17 @@ func (r *Registry) LoadFile(path string) error {
 // LoadFileWithOptions reads, validates, enforces opts (propagated through all
 // transitive `includes`), and merges a schema file from disk into r.
 func (r *Registry) LoadFileWithOptions(path string, opts LoadOptions) error {
-	var files []*File
+	var files []collectedFile
 	if err := r.collectFilesWithVisited(path, make(map[string]bool), opts, &files); err != nil {
 		return err
 	}
-	for _, f := range files {
-		r.merge(f, opts)
+	for _, cf := range files {
+		r.merge(cf.file, cf.source, opts)
 	}
 	return nil
 }
 
-func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, opts LoadOptions, out *[]*File) error {
+func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, opts LoadOptions, out *[]collectedFile) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = filepath.Clean(path)
@@ -315,6 +385,9 @@ func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, 
 	if err := validateScope(path, f, opts); err != nil {
 		return err
 	}
+	if err := r.validateNoLockedOverride(path, f, opts); err != nil {
+		return err
+	}
 
 	baseDir := filepath.Dir(path)
 	for _, inc := range f.Includes {
@@ -340,7 +413,7 @@ func (r *Registry) collectFilesWithVisited(path string, active map[string]bool, 
 		}
 	}
 
-	*out = append(*out, f)
+	*out = append(*out, collectedFile{source: path, file: f})
 	return nil
 }
 
@@ -369,6 +442,66 @@ func validateScope(source string, f *File, opts LoadOptions) error {
 			return fmt.Errorf("loading schema file %q: dependency schema for package %q cannot annotate %s (outside package %q)", source, opts.AllowedPackage, sym, opts.AllowedPackage)
 		}
 		return fmt.Errorf("dependency schema for package %q cannot annotate %s (outside package %q)", opts.AllowedPackage, sym, opts.AllowedPackage)
+	}
+	return nil
+}
+
+func (r *Registry) validateNoLockedOverride(source string, f *File, opts LoadOptions) error {
+	if !opts.ForbidOverrideLocked || f == nil || r == nil || len(r.locked) == 0 {
+		return nil
+	}
+	pkgPaths := make([]string, 0, len(f.Packages))
+	for pkgPath := range f.Packages {
+		pkgPaths = append(pkgPaths, pkgPath)
+	}
+	sort.Strings(pkgPaths)
+
+	formatErr := func(kind, pkgPath, name, producerLoc string) error {
+		sym := fmt.Sprintf("%s %s.%s", kind, pkgPath, name)
+		if source != "" {
+			return fmt.Errorf("loading schema file %q: consumer schema cannot override producer-defined %s (declared in %s)", source, sym, producerLoc)
+		}
+		return fmt.Errorf("consumer schema cannot override producer-defined %s (declared in %s)", sym, producerLoc)
+	}
+
+	for _, pkgPath := range pkgPaths {
+		spec := f.Packages[pkgPath]
+		if len(spec.Types) > 0 {
+			names := make([]string, 0, len(spec.Types))
+			for name := range spec.Types {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if loc, locked := r.locked[lockedSymbolKey("type", pkgPath, name)]; locked {
+					return formatErr("type", pkgPath, name, loc)
+				}
+			}
+		}
+		if len(spec.Functions) > 0 {
+			names := make([]string, 0, len(spec.Functions))
+			for name := range spec.Functions {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if loc, locked := r.locked[lockedSymbolKey("func", pkgPath, name)]; locked {
+					return formatErr("func", pkgPath, name, loc)
+				}
+			}
+		}
+		if len(spec.Methods) > 0 {
+			names := make([]string, 0, len(spec.Methods))
+			for name := range spec.Methods {
+				names = append(names, name)
+			}
+			sort.Strings(names)
+			for _, name := range names {
+				if loc, locked := r.locked[lockedSymbolKey("method", pkgPath, name)]; locked {
+					return formatErr("method", pkgPath, name, loc)
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -840,7 +973,10 @@ func decodeReturnSpec(pkgPath, label string, idx int, v any) (ReturnSpec, error)
 	}
 }
 
-func (r *Registry) merge(f *File, opts LoadOptions) {
+func (r *Registry) merge(f *File, source string, opts LoadOptions) {
+	if r.origins == nil {
+		r.origins = make(map[string]string)
+	}
 	for pkgPath, pkgSpec := range f.Packages {
 		dst, ok := r.packages[pkgPath]
 		if !ok {
@@ -853,12 +989,21 @@ func (r *Registry) merge(f *File, opts LoadOptions) {
 		}
 		for name, ts := range pkgSpec.Types {
 			dst.Types[name] = cloneTypeSpec(ts)
+			if source != "" {
+				r.origins[lockedSymbolKey("type", pkgPath, name)] = source
+			}
 		}
 		for name, fs := range pkgSpec.Functions {
 			dst.Functions[name] = cloneFuncSpec(fs)
+			if source != "" {
+				r.origins[lockedSymbolKey("func", pkgPath, name)] = source
+			}
 		}
 		for name, ms := range pkgSpec.Methods {
 			dst.Methods[name] = cloneFuncSpec(ms)
+			if source != "" {
+				r.origins[lockedSymbolKey("method", pkgPath, name)] = source
+			}
 		}
 	}
 	if !opts.IgnorePolicies {
@@ -889,6 +1034,106 @@ func cloneFuncSpec(fs FuncSpec) FuncSpec {
 		fs.Returns = cp
 	}
 	return fs
+}
+
+// Clone returns a deep copy of r so callers can extend or overlay entries
+// without mutating the original Registry.
+func (r *Registry) Clone() *Registry {
+	cp := NewRegistry()
+	if r == nil {
+		return cp
+	}
+	for pkgPath, pkgSpec := range r.packages {
+		dst := &PackageSpec{
+			Types:     make(map[string]TypeSpec, len(pkgSpec.Types)),
+			Functions: make(map[string]FuncSpec, len(pkgSpec.Functions)),
+			Methods:   make(map[string]FuncSpec, len(pkgSpec.Methods)),
+		}
+		for name, ts := range pkgSpec.Types {
+			dst.Types[name] = cloneTypeSpec(ts)
+		}
+		for name, fs := range pkgSpec.Functions {
+			dst.Functions[name] = cloneFuncSpec(fs)
+		}
+		for name, ms := range pkgSpec.Methods {
+			dst.Methods[name] = cloneFuncSpec(ms)
+		}
+		cp.packages[pkgPath] = dst
+	}
+	if len(r.policies) > 0 {
+		cp.policies = make([]PolicyRule, len(r.policies))
+		for i, pr := range r.policies {
+			cp.policies[i] = clonePolicyRule(pr)
+		}
+	}
+	for k, v := range r.origins {
+		cp.origins[k] = v
+	}
+	for k, v := range r.locked {
+		cp.locked[k] = v
+	}
+	return cp
+}
+
+// MergeFileIfAbsent merges symbols from f into r without overwriting any
+// symbol already registered in r. Policies in f are not merged.
+func (r *Registry) MergeFileIfAbsent(f *File) {
+	if r == nil || f == nil {
+		return
+	}
+	for pkgPath, pkgSpec := range f.Packages {
+		dst, ok := r.packages[pkgPath]
+		if !ok {
+			dst = &PackageSpec{
+				Types:     make(map[string]TypeSpec),
+				Functions: make(map[string]FuncSpec),
+				Methods:   make(map[string]FuncSpec),
+			}
+			r.packages[pkgPath] = dst
+		}
+		for name, ts := range pkgSpec.Types {
+			if _, exists := dst.Types[name]; !exists {
+				dst.Types[name] = cloneTypeSpec(ts)
+			}
+		}
+		for name, fs := range pkgSpec.Functions {
+			if _, exists := dst.Functions[name]; !exists {
+				dst.Functions[name] = cloneFuncSpec(fs)
+			}
+		}
+		for name, ms := range pkgSpec.Methods {
+			if _, exists := dst.Methods[name]; !exists {
+				dst.Methods[name] = cloneFuncSpec(ms)
+			}
+		}
+	}
+}
+
+// PackageSpec returns a defensive copy of the merged PackageSpec for pkgPath,
+// if registered in r.
+func (r *Registry) PackageSpec(pkgPath string) (PackageSpec, bool) {
+	if r == nil {
+		return PackageSpec{}, false
+	}
+	pkg, ok := r.packages[pkgPath]
+	if !ok {
+		return PackageSpec{}, false
+	}
+	cp := PackageSpec{
+		Types:     make(map[string]TypeSpec, len(pkg.Types)),
+		Functions: make(map[string]FuncSpec, len(pkg.Functions)),
+		Methods:   make(map[string]FuncSpec, len(pkg.Methods)),
+	}
+	for name, ts := range pkg.Types {
+		cp.Types[name] = cloneTypeSpec(ts)
+	}
+	for name, fs := range pkg.Functions {
+		cp.Functions[name] = cloneFuncSpec(fs)
+	}
+	for name, ms := range pkg.Methods {
+		cp.Methods[name] = cloneFuncSpec(ms)
+	}
+	return cp, true
 }
 
 // Packages returns a sorted list of package import paths registered in r.

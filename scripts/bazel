@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Self-bootstrapping Bazel wrapper using Bazelisk.
+# Uses `bazel`/`bazelisk` on PATH when present, otherwise downloads Bazelisk
+# once into .tools/bin/bazelisk (gitignored and bazelignored).
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+BAZELISK_VERSION="${BAZELISK_VERSION:-v1.26.0}"
+TOOLS_BIN="${REPO_ROOT}/.tools/bin"
+BAZELISK_BIN="${TOOLS_BIN}/bazelisk"
+
+if command -v bazelisk >/dev/null 2>&1; then
+  exec bazelisk "$@"
+fi
+if command -v bazel >/dev/null 2>&1; then
+  exec bazel "$@"
+fi
+
+if [[ ! -x "${BAZELISK_BIN}" ]]; then
+  os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+  arch="$(uname -m)"
+  case "${os}" in
+    darwin) os="darwin" ;;
+    linux)  os="linux" ;;
+    *)
+      echo "scripts/bazel: unsupported OS: ${os}" >&2
+      exit 1
+      ;;
+  esac
+  case "${arch}" in
+    x86_64|amd64)  arch="amd64" ;;
+    arm64|aarch64) arch="arm64" ;;
+    *)
+      echo "scripts/bazel: unsupported architecture: ${arch}" >&2
+      exit 1
+      ;;
+  esac
+
+  url="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/bazelisk-${os}-${arch}"
+  mkdir -p "${TOOLS_BIN}"
+  tmp="${BAZELISK_BIN}.tmp.$$"
+  echo "Downloading bazelisk ${BAZELISK_VERSION} (${os}-${arch}) -> ${BAZELISK_BIN}" >&2
+  curl -fsSL -o "${tmp}" "${url}"
+  chmod +x "${tmp}"
+  mv "${tmp}" "${BAZELISK_BIN}"
+fi
+
+exec "${BAZELISK_BIN}" "$@"

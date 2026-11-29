@@ -44,6 +44,7 @@ func main() {
 		dumpIR      bool
 		jsonOut     bool
 		noAuto      bool
+		checkSchema bool
 		workDir     string
 	)
 
@@ -51,7 +52,8 @@ func main() {
 	flag.BoolVar(&strictDrops, "strict-drops", false, "report E008 errors when must_drop resources exit scope without being dropped")
 	flag.BoolVar(&dumpIR, "dump-ir", false, "print the lowered CFG IR for each analyzed function")
 	flag.BoolVar(&jsonOut, "json", false, "emit diagnostics as JSON")
-	flag.BoolVar(&noAuto, "no-auto-schema", false, "disable automatic discovery of author-shipped and workspace schemas")
+	flag.BoolVar(&noAuto, "no-auto-schema", false, "disable automatic discovery of consumer workspace schemas (producer contracts still load)")
+	flag.BoolVar(&checkSchema, "check-schema", false, "validate registered schemas against installed package types, functions, and methods")
 	flag.StringVar(&workDir, "dir", ".", "working directory for resolving Go packages and workspace schemas")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: go-borrow [flags] [packages...]\n\n")
@@ -73,12 +75,18 @@ func main() {
 		os.Exit(2)
 	}
 
-	results, err := analyzer.CheckPackages(absWorkDir, patterns, analyzer.Config{
+	cfg := analyzer.Config{
 		StrictDrops:  strictDrops,
 		SchemaPaths:  schemaPaths,
 		NoAutoSchema: noAuto,
 		DumpIR:       dumpIR,
-	})
+	}
+	var results []analyzer.PackageResult
+	if checkSchema {
+		results, err = analyzer.CheckSchemas(absWorkDir, patterns, cfg)
+	} else {
+		results, err = analyzer.CheckPackages(absWorkDir, patterns, cfg)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "go-borrow: %v\n", err)
 		os.Exit(2)

@@ -1086,5 +1086,186 @@ func getOrInsert(m own.Own[int]) own.Ref[int] {
 		res := checkSource(t, src, borrowck.Options{})
 		assertNoDiags(t, res)
 	})
+
+	t.Run("CopyingOwnMutPreservesExclusivity", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func copyMut() {
+	x := own.New(1)
+	a := x.BorrowMut()
+	b := a
+	a.Set(2)
+	b.Set(3)
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrUseAfterMove)
+	})
+
+	t.Run("ReturnedBorrowAmbiguousTracksAllBorrowParams", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func second(a, b own.Ref[int]) own.Ref[int] { return b }
+
+func mutateSecond() {
+	x, y := own.New(1), own.New(2)
+	r := second(x.Borrow(), y.Borrow())
+	y.Set(3)
+	_ = r.Deref()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrMutateWhileBorrowed)
+	})
+
+	t.Run("ReturnedBorrowExplicitParam1AllowsMutatingParam0", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:params=ref,ref returns=ref:param:1
+func second(a, b own.Ref[int]) own.Ref[int] { return b }
+
+func mutateFirstOnly() {
+	x, y := own.New(1), own.New(2)
+	r := second(x.Borrow(), y.Borrow())
+	x.Set(3)
+	_ = r.Deref()
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertNoDiags(t, res)
+	})
+
+	t.Run("ReadOnlyWithCallbackForbidsMutation", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func mutateInWith() int {
+	x := own.New(1)
+	r := x.Borrow()
+	return own.With(r, func(p *int) int {
+		*p = 2
+		return *p
+	})
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrMutateWhileBorrowed)
+	})
+
+	t.Run("SharedDerefForbidsMapMutationAndShallowCopy", func(t *testing.T) {
+		srcWrite := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func mutateSharedMap() {
+	s := own.NewShared(map[string]int{})
+	s.Deref()["count"] = 1
+}
+`
+		assertHasCode(t, checkSource(t, srcWrite, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		srcDelete := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func deleteSharedMap() {
+	s := own.NewShared(map[string]int{})
+	delete(s.Deref(), "count")
+}
+`
+		assertHasCode(t, checkSource(t, srcDelete, borrowck.Options{}), borrowck.ErrMutateWhileBorrowed)
+
+		srcAlias := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func aliasSharedMap() {
+	s := own.NewShared(map[string]int{})
+	m := s.Deref()
+	_ = m
+}
+`
+		assertHasCode(t, checkSource(t, srcAlias, borrowck.Options{}), borrowck.ErrShallowCopyAlias)
+	})
+
+	t.Run("ConditionalMustDropOnOneBranchReportsE008", func(t *testing.T) {
+		srcBranch := `package testpkg
+
+import "os"
+
+func read(closeIt bool) {
+	f, err := os.Open("data")
+	if err != nil {
+		return
+	}
+	if closeIt {
+		_ = f.Close()
+	}
+}
+`
+		assertHasCode(t, checkSource(t, srcBranch, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+
+		srcDeferCond := `package testpkg
+
+import "os"
+
+func readDeferCond(closeIt bool) {
+	f, err := os.Open("data")
+	if err != nil {
+		return
+	}
+	defer func() {
+		if closeIt {
+			_ = f.Close()
+		}
+	}()
+}
+`
+		assertHasCode(t, checkSource(t, srcDeferCond, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+
+		srcDeferEarlyRet := `package testpkg
+
+import "os"
+
+func readDeferEarlyRet(skip bool) {
+	f, err := os.Open("data")
+	if err != nil {
+		return
+	}
+	defer func() {
+		if skip {
+			return
+		}
+		_ = f.Close()
+	}()
+}
+`
+		assertHasCode(t, checkSource(t, srcDeferEarlyRet, borrowck.Options{StrictDrops: true}), borrowck.ErrMustDropLeak)
+
+		srcDeferUncond := `package testpkg
+
+import "os"
+
+func readDeferIfInit() {
+	f, err := os.Open("data")
+	if err != nil {
+		return
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			_ = cerr
+		}
+	}()
+}
+`
+		assertNoDiags(t, checkSource(t, srcDeferUncond, borrowck.Options{StrictDrops: true}))
+	})
 }
 

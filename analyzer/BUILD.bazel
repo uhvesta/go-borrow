@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "analyzer.go",
         "policy.go",
+        "schema_check.go",
     ],
     importpath = "github.com/uhvesta/go-borrow/analyzer",
     visibility = ["//visibility:public"],

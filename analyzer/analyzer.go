@@ -8,12 +8,15 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/uhvesta/go-borrow/borrowck"
 	"github.com/uhvesta/go-borrow/ir"
 	"github.com/uhvesta/go-borrow/loader"
 	"github.com/uhvesta/go-borrow/schema"
 )
+
+const schemaPackagePath = "github.com/uhvesta/go-borrow/schema"
 
 // Config controls how CheckPackages and BuildRegistry discover schemas and
 // evaluate borrow-checking diagnostics.
@@ -26,8 +29,10 @@ type Config struct {
 	// or directories (loaded recursively) applied with highest precedence.
 	SchemaPaths []string
 
-	// NoAutoSchema disables automatic discovery of author-shipped package
-	// schemas and consumer workspace schemas (tiers 3 and 4).
+	// NoAutoSchema disables automatic discovery of consumer workspace schemas
+	// (Tier 4: workDir and workDir/.borrow/). Producer contracts (Tiers 1–3:
+	// built-in stdlib, inline //borrow: directives, and author-shipped package
+	// schemas) always load.
 	NoAutoSchema bool
 
 	// DumpIR records whether callers intend to inspect the lowered CFG IR
@@ -46,16 +51,19 @@ type PackageResult struct {
 
 // BuildRegistry constructs the 5-tier layered ownership schema registry:
 //
-//  1. Built-in stdlib.borrow.toml
-//  2. Inline //borrow: directives extracted from imported dependencies and target packages
+//  1. Built-in stdlib.borrow.toml (producer-locked)
+//  2. Inline //borrow: directives extracted from imported dependencies and target packages (producer-locked)
 //  3. Author-shipped *.borrow.{toml,yaml,yml} in imported dependency and target package directories
-//     (scoped to the package's own Go module; [[policies]] rules are ignored)
+//     (scoped to the package's own Go module; [[policies]] rules are ignored; producer-locked)
 //  4. Consumer workspace schemas (workDir and workDir/.borrow/ recursively;
-//     may annotate any package, override dependencies, and define [[policies]])
-//  5. Explicit cfg.SchemaPaths (files or recursive directories; unrestricted)
+//     may annotate unannotated symbols/packages and define [[policies]], but cannot
+//     override producer-defined symbols from Tiers 1–3)
+//  5. Explicit cfg.SchemaPaths (files or recursive directories; may annotate unannotated
+//     symbols/packages, override Tier 4 consumer entries, and define [[policies]],
+//     but cannot override producer-defined symbols from Tiers 1–3)
 //
-// Later tiers override earlier tiers on a per-symbol basis. When
-// cfg.NoAutoSchema is true, tiers 3 and 4 are skipped.
+// Producer contracts (Tiers 1–3) always load. When cfg.NoAutoSchema is true,
+// only Tier 4 (workspace schema discovery) is skipped.
 func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*schema.Registry, error) {
 	// Tier 1: Built-in standard library ownership schema.
 	reg, err := schema.DefaultRegistry()
@@ -110,7 +118,24 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	// Tier 2: Inline //borrow: directives from imported dependencies first,
 	// then from target packages. Discovering dependency declarations here
 	// ensures inline contracts still take effect when checking only the caller.
-	depByPath := make(map[string]loader.DependencyInfo)
+	recordDirectiveOrigins := func(fset *token.FileSet, pkgPath string, dirs []ir.InlineDirective) {
+		for _, d := range dirs {
+			loc := fmt.Sprintf("inline //borrow: in package %q", pkgPath)
+			if fset != nil && d.Pos.IsValid() {
+				pos := fset.Position(d.Pos)
+				if pos.IsValid() {
+					loc = fmt.Sprintf("inline //borrow: at %s:%d", pos.Filename, pos.Line)
+				}
+			}
+			reg.SetSymbolOrigin(d.Kind, pkgPath, d.Symbol, loc)
+		}
+	}
+
+	type depWithFset struct {
+		dep  loader.DependencyInfo
+		fset *token.FileSet
+	}
+	depByPath := make(map[string]depWithFset)
 	for _, pkg := range pkgs {
 		if pkg == nil {
 			continue
@@ -123,7 +148,7 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 				continue
 			}
 			if _, seen := depByPath[dep.ImportPath]; !seen {
-				depByPath[dep.ImportPath] = dep
+				depByPath[dep.ImportPath] = depWithFset{dep: dep, fset: pkg.Fset}
 			}
 		}
 	}
@@ -133,9 +158,12 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	}
 	sort.Strings(depPaths)
 	for _, p := range depPaths {
-		dep := depByPath[p]
-		if err := ir.ExtractDirectives(dep.ImportPath, dep.Files, reg); err != nil {
-			return nil, fmt.Errorf("analyzer: extract directives for dependency %q: %w", dep.ImportPath, err)
+		entry := depByPath[p]
+		if err := ir.ExtractDirectives(entry.dep.ImportPath, entry.dep.Files, reg); err != nil {
+			return nil, fmt.Errorf("analyzer: extract directives for dependency %q: %w", entry.dep.ImportPath, err)
+		}
+		if dirs, err := ir.ScanDirectives(entry.dep.ImportPath, entry.dep.Files); err == nil {
+			recordDirectiveOrigins(entry.fset, entry.dep.ImportPath, dirs)
 		}
 	}
 	seenTargetDirectives := make(map[string]struct{}, len(pkgs))
@@ -152,129 +180,151 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 		if err := ir.ExtractDirectives(pkg.ImportPath, pkg.Files, reg); err != nil {
 			return nil, fmt.Errorf("analyzer: extract directives for %q: %w", pkg.ImportPath, err)
 		}
+		if dirs, err := ir.ScanDirectives(pkg.ImportPath, pkg.Files); err == nil {
+			recordDirectiveOrigins(pkg.Fset, pkg.ImportPath, dirs)
+		}
 	}
 
-	if !cfg.NoAutoSchema {
-		var absWorkDir string
-		if workDir != "" {
-			absWorkDir, err = filepath.Abs(workDir)
-			if err != nil {
-				return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
-			}
-			absWorkDir = filepath.Clean(absWorkDir)
+	// Tier 3: Producer-shipped package schemas (always loaded, even with -no-auto-schema).
+	var absWorkDir string
+	if workDir != "" {
+		absWorkDir, err = filepath.Abs(workDir)
+		if err != nil {
+			return nil, fmt.Errorf("analyzer: resolve dir %q: %w", workDir, err)
 		}
+		absWorkDir = filepath.Clean(absWorkDir)
+	}
 
-		seenDirs := make(map[string]struct{})
-		discoverWithOpts := func(dir string, opts schema.LoadOptions) error {
-			if dir == "" {
-				return nil
-			}
-			clean := filepath.Clean(dir)
-			if _, ok := seenDirs[clean]; ok {
-				return nil
-			}
-			seenDirs[clean] = struct{}{}
-			return reg.DiscoverDirWithOptions(clean, opts)
+	seenDirs := make(map[string]struct{})
+	discoverWithOpts := func(dir, importPath string, opts schema.LoadOptions) error {
+		if dir == "" {
+			return nil
 		}
+		clean := filepath.Clean(dir)
+		if _, ok := seenDirs[clean]; ok {
+			return nil
+		}
+		seenDirs[clean] = struct{}{}
+		if importPath == schemaPackagePath {
+			// schema/stdlib.borrow.toml is already loaded in Tier 1 via
+			// schema.DefaultRegistry(); skip it during Tier 3 package
+			// discovery while still loading any other package schemas.
+			return discoverDirExcluding(reg, clean, "stdlib.borrow.toml", opts)
+		}
+		return reg.DiscoverDirWithOptions(clean, opts)
+	}
 
-		// Tier 3a: Author-shipped schemas in imported dependency directories.
-		// Scoped to the dependency's own Go module; [[policies]] are ignored.
-		type depSchemaDir struct {
-			dir  string
-			opts schema.LoadOptions
+	// Tier 3a: Author-shipped schemas in imported dependency directories.
+	// Scoped to the dependency's own Go module; [[policies]] are ignored.
+	type depSchemaDir struct {
+		dir        string
+		importPath string
+		opts       schema.LoadOptions
+	}
+	depDirMap := make(map[string]depSchemaDir)
+	for _, pkg := range pkgs {
+		if pkg == nil {
+			continue
 		}
-		depDirMap := make(map[string]depSchemaDir)
-		for _, pkg := range pkgs {
-			if pkg == nil {
+		for _, dep := range pkg.Dependencies {
+			if dep.Standard || dep.Dir == "" {
 				continue
 			}
-			for _, dep := range pkg.Dependencies {
-				if dep.Standard || dep.Dir == "" {
-					continue
-				}
-				clean := filepath.Clean(dep.Dir)
-				if absWorkDir != "" && clean == absWorkDir {
-					continue
-				}
-				if _, exists := depDirMap[clean]; exists {
-					continue
-				}
-				depDirMap[clean] = depSchemaDir{
-					dir: clean,
-					opts: schema.LoadOptions{
-						AllowedModule:    dep.ModulePath,
-						AllowedModuleDir: dep.ModuleDir,
-						AllowedPackage:   dep.ImportPath,
-						PackageModule:    lookupPkgModule,
-						OtherModules:     otherModules,
-						IgnorePolicies:   true,
-					},
-				}
-			}
-			// Backwards compatibility for callers that populate ImportDirs
-			// directly without Dependencies.
-			for _, impDir := range pkg.ImportDirs {
-				if impDir == "" {
-					continue
-				}
-				clean := filepath.Clean(impDir)
-				if absWorkDir != "" && clean == absWorkDir {
-					continue
-				}
-				if _, exists := depDirMap[clean]; exists {
-					continue
-				}
-				depDirMap[clean] = depSchemaDir{
-					dir: clean,
-					opts: schema.LoadOptions{
-						IgnorePolicies: true,
-					},
-				}
-			}
-		}
-		sortedDepDirs := make([]string, 0, len(depDirMap))
-		for d := range depDirMap {
-			sortedDepDirs = append(sortedDepDirs, d)
-		}
-		sort.Strings(sortedDepDirs)
-		for _, d := range sortedDepDirs {
-			entry := depDirMap[d]
-			if err := discoverWithOpts(entry.dir, entry.opts); err != nil {
-				return nil, fmt.Errorf("analyzer: load author schema in %q: %w", entry.dir, err)
-			}
-		}
-
-		// Tier 3b: Author-shipped schemas in target package directories
-		// (excluding absWorkDir, which is loaded with workspace privileges in Tier 4).
-		for _, pkg := range pkgs {
-			if pkg == nil || pkg.Dir == "" {
-				continue
-			}
-			clean := filepath.Clean(pkg.Dir)
+			clean := filepath.Clean(dep.Dir)
 			if absWorkDir != "" && clean == absWorkDir {
 				continue
 			}
-			opts := schema.LoadOptions{
-				AllowedModule:    pkg.ModulePath,
-				AllowedModuleDir: pkg.ModuleDir,
-				AllowedPackage:   pkg.ImportPath,
-				PackageModule:    lookupPkgModule,
-				OtherModules:     otherModules,
-				IgnorePolicies:   true,
+			if _, exists := depDirMap[clean]; exists {
+				continue
 			}
-			if err := discoverWithOpts(clean, opts); err != nil {
-				return nil, fmt.Errorf("analyzer: load package schema in %q: %w", pkg.Dir, err)
+			depDirMap[clean] = depSchemaDir{
+				dir:        clean,
+				importPath: dep.ImportPath,
+				opts: schema.LoadOptions{
+					AllowedModule:    dep.ModulePath,
+					AllowedModuleDir: dep.ModuleDir,
+					AllowedPackage:   dep.ImportPath,
+					PackageModule:    lookupPkgModule,
+					OtherModules:     otherModules,
+					IgnorePolicies:   true,
+				},
 			}
 		}
+		// Backwards compatibility for callers that populate ImportDirs
+		// directly without Dependencies.
+		for _, impDir := range pkg.ImportDirs {
+			if impDir == "" {
+				continue
+			}
+			clean := filepath.Clean(impDir)
+			if absWorkDir != "" && clean == absWorkDir {
+				continue
+			}
+			if _, exists := depDirMap[clean]; exists {
+				continue
+			}
+			depDirMap[clean] = depSchemaDir{
+				dir: clean,
+				opts: schema.LoadOptions{
+					IgnorePolicies: true,
+				},
+			}
+		}
+	}
+	sortedDepDirs := make([]string, 0, len(depDirMap))
+	for d := range depDirMap {
+		sortedDepDirs = append(sortedDepDirs, d)
+	}
+	sort.Strings(sortedDepDirs)
+	for _, d := range sortedDepDirs {
+		entry := depDirMap[d]
+		if err := discoverWithOpts(entry.dir, entry.importPath, entry.opts); err != nil {
+			return nil, fmt.Errorf("analyzer: load author schema in %q: %w", entry.dir, err)
+		}
+	}
 
+	// Tier 3b: Author-shipped schemas in target package directories
+	// (excluding absWorkDir, which is loaded with workspace privileges in Tier 4).
+	for _, pkg := range pkgs {
+		if pkg == nil || pkg.Dir == "" {
+			continue
+		}
+		clean := filepath.Clean(pkg.Dir)
+		if absWorkDir != "" && clean == absWorkDir {
+			continue
+		}
+		opts := schema.LoadOptions{
+			AllowedModule:    pkg.ModulePath,
+			AllowedModuleDir: pkg.ModuleDir,
+			AllowedPackage:   pkg.ImportPath,
+			PackageModule:    lookupPkgModule,
+			OtherModules:     otherModules,
+			IgnorePolicies:   true,
+		}
+		if err := discoverWithOpts(clean, pkg.ImportPath, opts); err != nil {
+			return nil, fmt.Errorf("analyzer: load package schema in %q: %w", pkg.Dir, err)
+		}
+	}
+
+	// Lock all producer-defined symbols (Tiers 1–3: built-in stdlib, inline
+	// //borrow: directives, and author-shipped package schemas) so consumer
+	// workspace schemas and explicit -schema overlays cannot weaken or override
+	// contracts declared by the producer. Consumers can still annotate
+	// unannotated symbols/packages, layer their own consumer schemas, and
+	// configure [[policies]].
+	reg.LockExisting()
+	consumerOpts := schema.LoadOptions{
+		ForbidOverrideLocked: true,
+	}
+
+	if !cfg.NoAutoSchema {
 		// Tier 4: Consumer workspace schemas (workDir and workDir/.borrow/ recursively).
-		// Workspace schemas may annotate any package, override dependency schemas,
-		// and set [[policies]].
+		// Workspace schemas may annotate any unannotated package/symbol and set [[policies]].
 		if absWorkDir != "" {
-			if err := discoverWithOpts(absWorkDir, schema.LoadOptions{}); err != nil {
+			if err := reg.DiscoverDirWithOptions(absWorkDir, consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", absWorkDir, err)
 			}
-			if err := reg.DiscoverDirRecursive(filepath.Join(absWorkDir, ".borrow")); err != nil {
+			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(absWorkDir, ".borrow"), consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
 			}
 		}
@@ -287,11 +337,11 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 			return nil, fmt.Errorf("analyzer: stat schema %q: %w", sp, err)
 		}
 		if info.IsDir() {
-			if err := reg.LoadDirRecursive(sp); err != nil {
+			if err := reg.LoadDirRecursiveWithOptions(sp, consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load schema dir %q: %w", sp, err)
 			}
 		} else {
-			if err := reg.LoadFile(sp); err != nil {
+			if err := reg.LoadFileWithOptions(sp, consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load schema file %q: %w", sp, err)
 			}
 		}
@@ -320,9 +370,15 @@ func CheckPackage(pkg *loader.LoadedPackage, reg *schema.Registry, opts borrowck
 
 	effOpts := opts
 	effOpts.StrictDrops = pol.StrictDrops
-	fns := ir.BuildPackage(pkg.Fset, pkg.Files, pkg.Info, reg)
+	fns := ir.BuildPackageResolved(pkg.Fset, pkg.Files, pkg.Info, reg)
 	for _, fn := range fns {
 		diags = append(diags, borrowck.CheckFunction(fn, effOpts)...)
+	}
+
+	if pol.Severity == schema.SeverityWarning {
+		for i := range diags {
+			diags[i].Severity = "warning"
+		}
 	}
 
 	return PackageResult{
@@ -366,4 +422,34 @@ func CheckPackages(workDir string, patterns []string, cfg Config) ([]PackageResu
 		results = append(results, CheckPackage(pkg, reg, opts))
 	}
 	return results, nil
+}
+
+func discoverDirExcluding(reg *schema.Registry, dir, excludeName string, opts schema.LoadOptions) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("reading schema directory %q: %w", dir, err)
+	}
+	var paths []string
+	for _, entry := range entries {
+		if entry.IsDir() || entry.Name() == excludeName {
+			continue
+		}
+		name := entry.Name()
+		if name == "borrow.toml" || name == "borrow.yaml" || name == "borrow.yml" ||
+			strings.HasSuffix(name, ".borrow.toml") ||
+			strings.HasSuffix(name, ".borrow.yaml") ||
+			strings.HasSuffix(name, ".borrow.yml") {
+			paths = append(paths, filepath.Join(dir, name))
+		}
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		if err := reg.LoadFileWithOptions(p, opts); err != nil {
+			return err
+		}
+	}
+	return nil
 }

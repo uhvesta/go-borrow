@@ -85,9 +85,8 @@ func readSnapshotConcurrently(snap own.Shared[map[string]kvstore.Record], worker
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			records := workerSnap.Deref()
-			svc := records["service"]
-			st := records["status"]
+			svc := workerSnap.Deref()["service"]
+			st := workerSnap.Deref()["status"]
 			fmt.Printf("  [worker %d] service=%s (v%d), status=%s (v%d)\n",
 				workerID, svc.Value, svc.Version, st.Value, st.Version)
 		}()
