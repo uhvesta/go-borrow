@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "builder.go",
         "directives.go",
+        "generic.go",
         "ir.go",
         "print.go",
     ],

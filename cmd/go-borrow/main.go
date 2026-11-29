@@ -125,7 +125,8 @@ func main() {
 			if jsonOut {
 				allJSON = append(allJSON, toJSONDiag(res.ImportPath, res.Fset, d))
 			} else {
-				fmt.Fprintln(os.Stderr, d.Format(res.Fset))
+				fmt.Fprintln(os.Stderr, d.FormatRust(res.Fset))
+				fmt.Fprintln(os.Stderr)
 			}
 		}
 	}

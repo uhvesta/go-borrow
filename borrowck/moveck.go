@@ -416,7 +416,7 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 			reason = "moved"
 		}
 		markMoved(s, st.Place, st.Pos, reason)
-		if st.Reason == "own.NewShared()" && len(st.Place.Projections) == 0 {
+		if (st.Reason == "own.NewShared()" || st.Reason == "own.New()") && len(st.Place.Projections) == 0 {
 			if peers, ok := s.aliases[st.Place.Base]; ok {
 				peerIDs := make([]ir.LocalID, 0, len(peers))
 				for pid := range peers {
@@ -424,7 +424,7 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 				}
 				sort.Slice(peerIDs, func(i, j int) bool { return peerIDs[i] < peerIDs[j] })
 				for _, pid := range peerIDs {
-					markMoved(s, ir.LocalPlace(pid), st.Pos, "aliased by own.NewShared()")
+					markMoved(s, ir.LocalPlace(pid), st.Pos, "aliased by "+st.Reason)
 				}
 			}
 		}
@@ -611,7 +611,7 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 			return
 		}
 		l := fn.Locals[target.Base]
-		if !l.MustDrop || l.IsParam || l.IsTemp {
+		if !l.MustDrop || (l.IsParam && !l.ConsumedParam) || l.IsTemp {
 			return
 		}
 		if isLocalMayBeLive(cur, l.ID) && (!cur.deferredDrop[l.ID] || cur.deferredByRef[l.ID] != "") {
@@ -790,6 +790,27 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 						})
 					}
 				}
+			case *ir.StmtGenericBoundError:
+				switch st.Kind {
+				case ir.GenericCopyRequired:
+					emit(Diagnostic{
+						Code:     ErrDoubleMove,
+						Severity: "error",
+						Pos:      st.Pos,
+						FuncName: fn.Name,
+						Message:  fmt.Sprintf("cannot instantiate generic function %q with non-copyable type %q: type parameter %q is duplicated", st.FuncName, st.TypeArg, st.TypeParam),
+					})
+				case ir.GenericMustDropLeak:
+					if opts.StrictDrops {
+						emit(Diagnostic{
+							Code:     ErrMustDropLeak,
+							Severity: "error",
+							Pos:      st.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot pass must-drop resource %q to generic function %q: type parameter %q is dropped without closing", st.TypeArg, st.FuncName, st.TypeParam),
+						})
+					}
+				}
 			case *ir.StmtReturn:
 				retState := cloneMoveState(cur)
 				for _, v := range st.Values {
@@ -837,11 +858,11 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 			applyMoveStmt(&cur, fn, stmt)
 		}
 
-		// Check MustDrop locals and struct fields at TermReturn blocks when StrictDrops is enabled.
+		// Check MustDrop locals, consumed MustDrop parameters, and struct fields at TermReturn blocks.
 		if opts.StrictDrops {
 			if _, isRet := b.Term.(*ir.TermReturn); isRet {
 				for _, l := range fn.Locals {
-					if l.IsParam {
+					if l.IsParam && !l.ConsumedParam {
 						continue
 					}
 					if l.MustDrop && !seenLeakLocal[l.ID] {

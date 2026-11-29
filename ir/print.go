@@ -85,6 +85,8 @@ func FormatStmt(fn *Function, stmt Stmt) string {
 		return fmt.Sprintf("shallow_copy %s (%s)", s.Place.Format(fn), s.TypeName)
 	case *StmtRawPtrEscape:
 		return fmt.Sprintf("raw_ptr_escape %s", s.Place.Format(fn))
+	case *StmtGenericBoundError:
+		return fmt.Sprintf("generic_bound_error %s[%s=%s]", s.FuncName, s.TypeParam, s.TypeArg)
 	default:
 		return fmt.Sprintf("<%T>", stmt)
 	}

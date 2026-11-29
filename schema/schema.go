@@ -1428,8 +1428,8 @@ func validateFuncSpec(pkgPath, label string, fs FuncSpec, isMethod bool) error {
 		if !ret.Mode.IsValid() {
 			return fmt.Errorf("package %q %s return[%d]: invalid mode %q", pkgPath, label, i, ret.Mode)
 		}
-		if ret.BorrowsFrom != "" && ret.Mode != ModeRef && ret.Mode != ModeMut {
-			return fmt.Errorf("package %q %s return[%d]: borrows_from is only valid on ref or mut returns (got mode %q)", pkgPath, label, i, ret.Mode)
+		if ret.BorrowsFrom != "" && ret.Mode != ModeRef && ret.Mode != ModeMut && ret.Mode != ModeOwned {
+			return fmt.Errorf("package %q %s return[%d]: borrows_from is only valid on ref, mut, or owned returns (got mode %q)", pkgPath, label, i, ret.Mode)
 		}
 		if err := validateBorrowsFrom(ret.BorrowsFrom, len(fs.Params), isMethod); err != nil {
 			return fmt.Errorf("package %q %s return[%d]: %w", pkgPath, label, i, err)

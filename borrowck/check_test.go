@@ -2,6 +2,7 @@ package borrowck
 
 import (
 	"go/token"
+	"os"
 	"strings"
 	"testing"
 
@@ -519,6 +520,64 @@ func TestDiagnosticFormat(t *testing.T) {
 	want := strings.Join(wantLines, "\n")
 	if got != want {
 		t.Errorf("Format mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestDiagnosticFormatRust(t *testing.T) {
+	src := strings.Join([]string{
+		"package demo",
+		"",
+		"func bad() {",
+		"\tx := own.New(1)",
+		"\tr := x.Borrow()",
+		"\t// gap line",
+		"\tx.Set(2)",
+		"\t_ = r.Deref()",
+		"}",
+	}, "\n")
+	fset := token.NewFileSet()
+	file := fset.AddFile("demo.go", -1, len(src))
+	file.SetLinesForContent([]byte(src))
+
+	// Exact byte offsets of `x.Borrow()`, `x.Set(2)`, and `r.Deref()`.
+	posBorrow := file.Pos(strings.Index(src, "x.Borrow()"))
+	posSet := file.Pos(strings.Index(src, "x.Set(2)"))
+	posDeref := file.Pos(strings.Index(src, "r.Deref()"))
+
+	d := Diagnostic{
+		Code:     ErrMutateWhileBorrowed,
+		Severity: "error",
+		Pos:      posSet,
+		FuncName: "bad",
+		Message:  `cannot mutate "x" while it is borrowed`,
+		Notes: []Note{
+			{Pos: posBorrow, Message: "immutable borrow created here"},
+			{Pos: posDeref, Message: "borrow later used here"},
+		},
+	}
+
+	got := d.FormatRustWithSource(fset, func(name string) ([]byte, error) {
+		if name == "demo.go" {
+			return []byte(src), nil
+		}
+		return nil, os.ErrNotExist
+	})
+
+	want := strings.Join([]string{
+		`error[E004]: cannot mutate "x" while it is borrowed`,
+		` --> demo.go:7:2`,
+		`  |`,
+		`5 |     r := x.Borrow()`,
+		`  |          ---------- immutable borrow created here`,
+		`...`,
+		`7 |     x.Set(2)`,
+		`  |     ^^^^^^^^ cannot mutate "x" while it is borrowed`,
+		`8 |     _ = r.Deref()`,
+		`  |         --------- borrow later used here`,
+		`  |`,
+	}, "\n")
+	if got != want {
+		t.Errorf("FormatRust mismatch:\ngot:\n%s\n\nwant:\n%s", got, want)
 	}
 }
 
