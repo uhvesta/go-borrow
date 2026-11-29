@@ -3,6 +3,7 @@ package borrowck
 import (
 	"fmt"
 	"go/token"
+	"go/types"
 	"sort"
 
 	"github.com/uhvesta/go-borrow/ir"
@@ -388,6 +389,20 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 
 			switch s := stmt.(type) {
 			case *ir.StmtBorrow:
+				if s.Kind == ir.BorrowMut && int(s.Borrowed.Base) >= 0 && int(s.Borrowed.Base) < len(fn.Locals) {
+					baseKind := fn.Locals[s.Borrowed.Base].Kind
+					isSharedDeref := baseKind == ir.KindShared && len(s.Borrowed.Projections) > 0 && s.Borrowed.Projections[0].Kind == ir.ProjDeref
+					if baseKind == ir.KindRef || isSharedDeref {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot mutate through read-only shared reference %q", s.Borrowed.Format(fn)),
+						})
+						break
+					}
+				}
 				for _, al := range active {
 					if !ir.PlacesConflict(al.loan.Borrowed, s.Borrowed) {
 						continue
@@ -579,6 +594,24 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 								})
 								break
 							}
+							if isConsumedOwnedParam(borrowedLocal) {
+								var notes []Note
+								if loan.Pos.IsValid() {
+									notes = append(notes, Note{
+										Pos:     loan.Pos,
+										Message: "borrow created here",
+									})
+								}
+								emit(Diagnostic{
+									Code:     ErrDanglingBorrow,
+									Severity: "error",
+									Pos:      s.Pos,
+									FuncName: fn.Name,
+									Message:  fmt.Sprintf("cannot return borrow of owned parameter %q consumed by value", loan.Borrowed.Format(fn)),
+									Notes:    notes,
+								})
+								break
+							}
 						}
 					}
 
@@ -693,4 +726,23 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 	}
 
 	return diags
+}
+
+// isConsumedOwnedParam reports whether a function parameter is owned/consumed
+// by the callee (e.g. an own.Own[T] passed by value or a parameter declared
+// with mode="move"), meaning any borrow created from it dangles on return.
+func isConsumedOwnedParam(l ir.Local) bool {
+	if !l.IsParam {
+		return false
+	}
+	if l.ConsumedParam {
+		return true
+	}
+	if l.Kind != ir.KindOwned || l.Type == nil {
+		return false
+	}
+	if _, isPtr := types.Unalias(l.Type).(*types.Pointer); isPtr {
+		return false
+	}
+	return true
 }

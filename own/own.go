@@ -79,7 +79,10 @@ func Move[T any](o Own[T]) Own[T] {
 }
 
 // Clone creates a new Own[T] by cloning the value referenced by r using fn.
-// If fn is nil, a shallow copy of the dereferenced value is wrapped.
+// If fn is nil, T must be a copyable value type containing no reference fields
+// (slices, maps, pointers, channels, functions, or interfaces); for reference-
+// bearing types, pass an explicit deep-clone function so the new owner does not
+// alias the borrowed storage.
 func Clone[T any](r Ref[T], fn func(T) T) Own[T] {
 	if fn == nil {
 		return Own[T]{val: *r.ptr}

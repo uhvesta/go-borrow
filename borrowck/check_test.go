@@ -351,6 +351,21 @@ func TestDanglingBorrowOnReturnE007(t *testing.T) {
 
 		assertDiagCodes(t, CheckFunction(fn, Options{}), fset)
 	})
+
+	t.Run("return_borrow_of_consumed_param_E007", func(t *testing.T) {
+		fset, file, fn := newTestEnv("danglingOwnedParam")
+		p := fn.NewLocal(ir.Local{Name: "p", Kind: ir.KindOwned, IsParam: true, ConsumedParam: true, Pos: linePos(file, 1)})
+		r := fn.NewLocal(ir.Local{Name: "r", Kind: ir.KindRef, Pos: linePos(file, 2)})
+		l := fn.AddLoan(ir.Loan{Kind: ir.BorrowShared, Borrowed: ir.LocalPlace(p), Target: r, Pos: linePos(file, 2)})
+
+		fn.Blocks[0].Stmts = []ir.Stmt{
+			&ir.StmtBorrow{LoanID: l, Target: r, Borrowed: ir.LocalPlace(p), Kind: ir.BorrowShared, Pos: linePos(file, 2)},
+			&ir.StmtReturn{Values: []ir.Place{ir.LocalPlace(r)}, Pos: linePos(file, 3)}, // E007
+		}
+		fn.Blocks[0].Term = &ir.TermReturn{}
+
+		assertDiagCodes(t, CheckFunction(fn, Options{}), fset, ErrDanglingBorrow)
+	})
 }
 
 func TestMustDropLeakE008AndDeferredDrop(t *testing.T) {

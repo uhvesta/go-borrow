@@ -1396,3 +1396,73 @@ func TestCheckSchemasRepoStdlibNoFalseUnresolved(t *testing.T) {
 	}
 }
 
+func TestNestedBorrowPolicyDiscoveredFromEveryInvocationDir(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, "sub")
+	subBorrow := filepath.Join(subDir, ".borrow")
+	innerDir := filepath.Join(subDir, "inner")
+	for _, d := range []string{subDir, subBorrow, innerDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module example.org/nested\n\ngo 1.21\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Nested sub/.borrow/ enforces strict mode (forbid_raw_pointers -> E013) on sub/**.
+	if err := os.WriteFile(filepath.Join(subBorrow, "policy.borrow.toml"), []byte(`version = "1"
+
+[[policies]]
+paths = ["example.org/nested/sub/**"]
+mode = "strict"
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(innerDir, "inner.go"), []byte(`package inner
+
+func Bad(p *int) int {
+	return *p
+}
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	hasE013 := func(results []analyzer.PackageResult) bool {
+		for _, r := range results {
+			for _, d := range r.Diagnostics {
+				if d.Code == borrowck.ErrForbiddenRawPointer {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 1. Invoked from sub/
+	fromSub, err := analyzer.CheckPackages(subDir, []string{"./..."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages from sub/: %v", err)
+	}
+	if !hasE013(fromSub) {
+		t.Fatalf("expected E013 when invoked from sub/, got %+v", fromSub)
+	}
+
+	// 2. Invoked from module root (CI pattern: go-borrow ./...)
+	fromRoot, err := analyzer.CheckPackages(root, []string{"./..."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages from root: %v", err)
+	}
+	if !hasE013(fromRoot) {
+		t.Fatalf("expected E013 when invoked from module root (./...), got %+v", fromRoot)
+	}
+
+	// 3. Invoked from sub/inner/
+	fromInner, err := analyzer.CheckPackages(innerDir, []string{"."}, analyzer.Config{})
+	if err != nil {
+		t.Fatalf("CheckPackages from sub/inner/: %v", err)
+	}
+	if !hasE013(fromInner) {
+		t.Fatalf("expected E013 when invoked from sub/inner/, got %+v", fromInner)
+	}
+}
+

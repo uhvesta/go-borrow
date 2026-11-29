@@ -319,18 +319,16 @@ func BuildRegistry(workDir string, pkgs []*loader.LoadedPackage, cfg Config) (*s
 	if !cfg.NoAutoSchema {
 		// Tier 4: Consumer workspace schemas discovered from the stable module
 		// root (workspaceRoot and workspaceRoot/.borrow/ recursively), plus any
-		// invocation-local absWorkDir/.borrow/ when invoked from a child directory.
-		// Workspace schemas may annotate any unannotated package/symbol and set [[policies]].
+		// nested .borrow/ directories along each target package's ancestor path
+		// inside workspaceRoot (in top-down order so narrower rollout policies
+		// take precedence regardless of invocation directory).
 		if workspaceRoot != "" {
 			if err := reg.DiscoverDirWithOptions(workspaceRoot, consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load workspace schema in %q: %w", workspaceRoot, err)
 			}
-			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(workspaceRoot, ".borrow"), consumerOpts); err != nil {
-				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
-			}
 		}
-		if absWorkDir != "" && absWorkDir != workspaceRoot {
-			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(absWorkDir, ".borrow"), consumerOpts); err != nil {
+		for _, borrowParent := range collectBorrowAncestorDirs(workspaceRoot, absWorkDir, pkgs) {
+			if err := reg.DiscoverDirRecursiveWithOptions(filepath.Join(borrowParent, ".borrow"), consumerOpts); err != nil {
 				return nil, fmt.Errorf("analyzer: load .borrow schema dir: %w", err)
 			}
 		}
@@ -497,4 +495,62 @@ func isDirAncestorOrEqual(ancestor, child string) bool {
 		return false
 	}
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// collectBorrowAncestorDirs returns every directory between workspaceRoot and
+// each target package directory (and absWorkDir), deduplicated and ordered
+// top-down (shallowest ancestor first) so nested .borrow/ rollout policies
+// apply identically regardless of invocation directory.
+func collectBorrowAncestorDirs(workspaceRoot, absWorkDir string, pkgs []*loader.LoadedPackage) []string {
+	dirSet := make(map[string]struct{})
+	addAncestors := func(dir string) {
+		if dir == "" {
+			return
+		}
+		clean := filepath.Clean(dir)
+		if workspaceRoot == "" {
+			dirSet[clean] = struct{}{}
+			return
+		}
+		cleanRoot := filepath.Clean(workspaceRoot)
+		if !isDirAncestorOrEqual(cleanRoot, clean) {
+			return
+		}
+		cur := clean
+		for {
+			dirSet[cur] = struct{}{}
+			if cur == cleanRoot {
+				break
+			}
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			cur = parent
+		}
+	}
+
+	if workspaceRoot != "" {
+		dirSet[filepath.Clean(workspaceRoot)] = struct{}{}
+	}
+	addAncestors(absWorkDir)
+	for _, pkg := range pkgs {
+		if pkg != nil && pkg.Dir != "" {
+			addAncestors(pkg.Dir)
+		}
+	}
+
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		di := strings.Count(dirs[i], string(filepath.Separator))
+		dj := strings.Count(dirs[j], string(filepath.Separator))
+		if di != dj {
+			return di < dj
+		}
+		return dirs[i] < dirs[j]
+	})
+	return dirs
 }

@@ -106,13 +106,14 @@ func buildFuncWithClosures(fset *token.FileSet, decl *ast.FuncDecl, info *types.
 	name := funcName(decl)
 	fn := NewFunction(name, decl.Pos(), fset)
 	b := &builder{
-		fn:        fn,
-		fset:      fset,
-		info:      info,
-		reg:       reg,
-		cur:       fn.Entry,
-		vars:      make(map[*types.Var]LocalID),
-		errGuards: make(map[LocalID][]LocalID),
+		fn:         fn,
+		fset:       fset,
+		info:       info,
+		reg:        reg,
+		cur:        fn.Entry,
+		vars:       make(map[*types.Var]LocalID),
+		errGuards:  make(map[LocalID][]LocalID),
+		methodVals: make(map[LocalID]boundMethodVal),
 	}
 
 	// Register receiver, parameters, and named result variables.
@@ -301,6 +302,14 @@ type branchTarget struct {
 	continueBB BlockID // -1 when continue is not valid (switch/select)
 }
 
+type boundMethodVal struct {
+	recvPlace  Place
+	recvType   types.Type
+	sel        *types.Selection
+	methodName string
+	ownType    string // non-empty when receiver is own.Own/Ref/Mut/Shared
+}
+
 type builder struct {
 	fn           *Function
 	fset         *token.FileSet
@@ -313,6 +322,7 @@ type builder struct {
 	fallthroughB BlockID // target block for `fallthrough` inside a switch case (-1 if none)
 	tempIdx      int
 	errGuards    map[LocalID][]LocalID // error local -> must-drop resources guarded by err != nil
+	methodVals   map[LocalID]boundMethodVal
 	closures     []*Function
 	closureIdx   int
 	inReturn     bool
@@ -397,8 +407,16 @@ func (b *builder) populateDeclaredReturnOrigins(decl *ast.FuncDecl, recvSlots, p
 			spec, found = b.reg.LookupMethod(pkgPath, typeName, isPtr, fnObj.Name())
 		}
 	}
-	if !found || len(spec.Returns) == 0 {
+	if !found {
 		return
+	}
+	if spec.Receiver == schema.ModeMove && len(recvSlots) > 0 && recvSlots[0] >= 0 {
+		b.fn.Locals[recvSlots[0]].ConsumedParam = true
+	}
+	for pIdx, pSpec := range spec.Params {
+		if pSpec.Mode == schema.ModeMove && pIdx < len(paramSlots) && paramSlots[pIdx] >= 0 {
+			b.fn.Locals[paramSlots[pIdx]].ConsumedParam = true
+		}
 	}
 	for retIdx, retSpec := range spec.Returns {
 		if retSpec.BorrowsFrom == "" {
@@ -530,13 +548,14 @@ func (b *builder) buildClosureFuncWithOpts(fl *ast.FuncLit, readOnlyFirstParam b
 	cname := fmt.Sprintf("%s$closure%d", b.fn.Name, b.closureIdx)
 	cfn := NewFunction(cname, fl.Pos(), b.fset)
 	cb := &builder{
-		fn:        cfn,
-		fset:      b.fset,
-		info:      b.info,
-		reg:       b.reg,
-		cur:       cfn.Entry,
-		vars:      make(map[*types.Var]LocalID),
-		errGuards: make(map[LocalID][]LocalID),
+		fn:         cfn,
+		fset:       b.fset,
+		info:       b.info,
+		reg:        b.reg,
+		cur:        cfn.Entry,
+		vars:       make(map[*types.Var]LocalID),
+		errGuards:  make(map[LocalID][]LocalID),
+		methodVals: make(map[LocalID]boundMethodVal),
 	}
 
 	var paramIDs []LocalID
@@ -834,7 +853,7 @@ func (b *builder) lowerDeclStmt(s *ast.DeclStmt) {
 
 		for i := 0; i < len(vs.Names) && i < len(vs.Values); i++ {
 			if targets[i] == nil {
-				b.lowerExpr(vs.Values[i])
+				b.lowerDiscardedExpr(vs.Values[i])
 			} else {
 				b.lowerExprInto(vs.Values[i], targets[i])
 			}
@@ -888,7 +907,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 		lhs := s.Lhs[i]
 		rhs := s.Rhs[i]
 		if ident, ok := lhs.(*ast.Ident); ok && ident.Name == "_" {
-			b.lowerExpr(rhs)
+			b.lowerDiscardedExpr(rhs)
 			continue
 		}
 		b.lowerIndexSubexprs(lhs)
@@ -914,6 +933,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 func (b *builder) lowerMultiRHS(rhs ast.Expr, targets []*Place, pos token.Pos) {
 	rhs = unwrapParens(rhs)
 	if call, ok := rhs.(*ast.CallExpr); ok {
+		targets = b.materializeDiscardedMustDropTargets(call, targets)
 		b.lowerCall(call, targets)
 		b.recordErrGuards(targets)
 		return
@@ -925,6 +945,55 @@ func (b *builder) lowerMultiRHS(rhs ast.Expr, targets []*Place, pos token.Pos) {
 			b.emit(&StmtInit{Target: *t, Pos: pos})
 		}
 	}
+}
+
+func (b *builder) lowerDiscardedExpr(expr ast.Expr) {
+	if call, ok := unwrapParens(expr).(*ast.CallExpr); ok {
+		targets := b.materializeDiscardedMustDropTargets(call, nil)
+		b.lowerCall(call, targets)
+		return
+	}
+	b.lowerExpr(expr)
+}
+
+func (b *builder) materializeDiscardedMustDropTargets(call *ast.CallExpr, targets []*Place) []*Place {
+	if call == nil || b.info == nil {
+		return targets
+	}
+	callType := b.info.TypeOf(call)
+	if callType == nil {
+		return targets
+	}
+	var resTypes []types.Type
+	if tup, ok := callType.(*types.Tuple); ok {
+		resTypes = make([]types.Type, tup.Len())
+		for i := 0; i < tup.Len(); i++ {
+			resTypes[i] = tup.At(i).Type()
+		}
+	} else {
+		resTypes = []types.Type{callType}
+	}
+
+	out := targets
+	for i, rt := range resTypes {
+		if i < len(out) && out[i] != nil {
+			continue
+		}
+		_, mustDrop, _ := classifyType(rt, b.reg)
+		if !mustDrop {
+			continue
+		}
+		if len(out) <= i {
+			grown := make([]*Place, i+1)
+			copy(grown, out)
+			out = grown
+		}
+		tmp := b.newTemp(rt, KindCopy, call.Pos())
+		b.fn.Locals[tmp].Name = fmt.Sprintf("<discarded %s>", rt.String())
+		tp := LocalPlace(tmp)
+		out[i] = &tp
+	}
+	return out
 }
 
 func (b *builder) recordErrGuards(targets []*Place) {
@@ -975,7 +1044,8 @@ func (b *builder) lowerIndexSubexprs(expr ast.Expr) {
 
 func (b *builder) lowerExprStmt(s *ast.ExprStmt) {
 	if call, ok := unwrapParens(s.X).(*ast.CallExpr); ok {
-		b.lowerCall(call, nil)
+		targets := b.materializeDiscardedMustDropTargets(call, nil)
+		b.lowerCall(call, targets)
 		return
 	}
 	b.lowerExpr(s.X)
@@ -984,6 +1054,20 @@ func (b *builder) lowerExprStmt(s *ast.ExprStmt) {
 func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 	if s.Call == nil {
 		return
+	}
+	if p, ok := b.placeOf(s.Call.Fun); ok && len(p.Projections) == 0 {
+		if mv, hasMV := b.methodVals[p.Base]; hasMV {
+			if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+				b.emit(&StmtDrop{
+					Place:    mv.recvPlace,
+					Explicit: true,
+					Deferred: true,
+					Reason:   "defer " + mv.methodName + "()",
+					Pos:      s.Pos(),
+				})
+				return
+			}
+		}
 	}
 	if selExpr, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
 		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
@@ -1712,6 +1796,32 @@ func (b *builder) tryLowerMutPtrEscape(expr ast.Expr) bool {
 func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	rhs = unwrapParens(rhs)
 
+	if target != nil && len(target.Projections) == 0 {
+		delete(b.methodVals, target.Base)
+	}
+
+	// Method value binding: `closeFile := f.Close` — record the bound receiver
+	// and method selection so invoking `closeFile()` enforces the method's contract.
+	if selExpr, ok := rhs.(*ast.SelectorExpr); ok && target != nil && len(target.Projections) == 0 {
+		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+			if recvPlace, hasRecv := b.resolveOrMaterializePlace(selExpr.X); hasRecv {
+				ownType := ""
+				if pkgPath, typeName, _ := namedTypeInfo(sel.Recv()); isOwnPkgPath(pkgPath) {
+					ownType = typeName
+				}
+				b.methodVals[target.Base] = boundMethodVal{
+					recvPlace:  recvPlace,
+					recvType:   sel.Recv(),
+					sel:        sel,
+					methodName: selExpr.Sel.Name,
+					ownType:    ownType,
+				}
+				b.emit(&StmtInit{Target: *target, Pos: rhs.Pos()})
+				return
+			}
+		}
+	}
+
 	if call, ok := rhs.(*ast.CallExpr); ok {
 		b.lowerCall(call, []*Place{target})
 		return
@@ -1747,6 +1857,11 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	// Plain place assignment: `b := a` or `b = a`.
 	// Both Owned values and exclusive Mut handles are move-only (like Rust `&mut T`).
 	if srcPlace, ok := b.placeOf(rhs); ok {
+		if len(srcPlace.Projections) == 0 && len(target.Projections) == 0 {
+			if mv, hasMV := b.methodVals[srcPlace.Base]; hasMV {
+				b.methodVals[target.Base] = mv
+			}
+		}
 		srcKind := b.fn.Locals[srcPlace.Base].Kind
 		isMove := srcKind == KindOwned || srcKind == KindMut
 		if (srcKind == KindRef || srcKind == KindMut) && b.fn.Locals[target.Base].Kind == KindCopy {
@@ -1975,6 +2090,14 @@ func (b *builder) tryLowerOwnCall(call *ast.CallExpr, targets []*Place) bool {
 		}
 	}
 
+	// Check bound method values on `own` types (e.g. `dropFn := x.Drop; dropFn()`).
+	if p, ok := b.placeOf(call.Fun); ok && len(p.Projections) == 0 {
+		if mv, hasMV := b.methodVals[p.Base]; hasMV && mv.ownType != "" {
+			b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
+			return b.lowerOwnMethodWithRecv(call, mv.recvPlace, mv.ownType, mv.methodName, targets)
+		}
+	}
+
 	// Check package-level functions in `own` (handling generic IndexExpr / IndexListExpr).
 	fnObj, _ := b.calleeFunc(call.Fun)
 	if fnObj != nil && fnObj.Pkg() != nil && isOwnPkgPath(fnObj.Pkg().Path()) {
@@ -2009,6 +2132,10 @@ func (b *builder) lowerOwnMethod(call *ast.CallExpr, selExpr *ast.SelectorExpr, 
 	if !hasRecv {
 		return false
 	}
+	return b.lowerOwnMethodWithRecv(call, recvPlace, typeName, methodName, targets)
+}
+
+func (b *builder) lowerOwnMethodWithRecv(call *ast.CallExpr, recvPlace Place, typeName, methodName string, targets []*Place) bool {
 	var firstTarget *Place
 	if len(targets) > 0 {
 		firstTarget = targets[0]
@@ -2163,8 +2290,29 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		return true
 
 	case "Clone":
-		for _, arg := range call.Args {
-			b.lowerExpr(arg)
+		var srcPlace Place
+		hasSrc := false
+		if len(call.Args) >= 1 {
+			srcPlace, hasSrc = b.resolveOrMaterializePlace(call.Args[0])
+			if hasSrc {
+				b.emit(&StmtRead{Place: srcPlace, Pos: call.Args[0].Pos()})
+			}
+		}
+		for i := 1; i < len(call.Args); i++ {
+			b.lowerExpr(call.Args[i])
+		}
+		if len(call.Args) >= 2 && isNilExpr(call.Args[1], b.info) {
+			if innerType := ownInnerType(b.info.TypeOf(call)); ContainsRefType(innerType) {
+				place := srcPlace
+				if !hasSrc && firstTarget != nil {
+					place = *firstTarget
+				}
+				b.emit(&StmtShallowCopy{
+					Place:    place,
+					TypeName: innerType.String(),
+					Pos:      call.Pos(),
+				})
+			}
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -2229,7 +2377,9 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		}
 		if hasSrc {
 			b.emit(&StmtRead{Place: srcPlace, Pos: call.Pos()})
-			b.maybeEmitShallowCopy(call, srcPlace, firstTarget)
+			if !isErrorType(b.info.TypeOf(call)) {
+				b.maybeEmitShallowCopy(call, srcPlace, firstTarget)
+			}
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -2247,6 +2397,9 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		}
 		if hasSrc {
 			b.emit(&StmtWrite{Place: srcPlace, Pos: call.Pos()})
+			if funcName == "WithMut" && !isErrorType(b.info.TypeOf(call)) {
+				b.maybeEmitShallowCopy(call, srcPlace, firstTarget)
+			}
 		}
 		if firstTarget != nil {
 			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
@@ -2436,6 +2589,26 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		}
 	}
 
+	// Bound method value lookup (e.g. `closeFile := f.Close; closeFile()`).
+	if !found {
+		if p, ok := b.placeOf(call.Fun); ok && len(p.Projections) == 0 {
+			if mv, hasMV := b.methodVals[p.Base]; hasMV {
+				if ms, ok := b.lookupMethodSpec(mv.recvType, mv.sel, mv.methodName); ok {
+					b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
+					spec = ms
+					found = true
+					isMethod = true
+					recvType = mv.recvType
+					recvSel = mv.sel
+					methodName = mv.methodName
+					calleeName = methodName + "()"
+					recvPlace = mv.recvPlace
+					hasRecv = true
+				}
+			}
+		}
+	}
+
 	// Package function lookup.
 	if !found {
 		if fnObj, _ := b.calleeFunc(call.Fun); fnObj != nil && fnObj.Pkg() != nil {
@@ -2467,7 +2640,47 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		}
 	}
 
-	// Apply receiver mode.
+	// Track call-scoped borrows across receiver and arguments.
+	type deferredArgRead struct {
+		place Place
+		pos   token.Pos
+	}
+	type schemaBorrowSlot struct {
+		place Place
+		typ   types.Type
+		kind  BorrowKind
+		pos   token.Pos
+	}
+	var deferredTempReads []deferredArgRead
+	var deferredBaseReads []deferredArgRead
+	var borrowSlots []schemaBorrowSlot
+	hasMutSlot := false
+
+	// Phase 1: Evaluate non-place expressions (e.g. sort.Slice comparator
+	// closures) and resolve all argument places first so they do not conflict
+	// with call-scoped argument borrows.
+	argPlaces := make([]Place, len(call.Args))
+	hasArgPlace := make([]bool, len(call.Args))
+	for i, arg := range call.Args {
+		ps := paramSpecAt(spec.Params, i)
+		p, ok := b.argPlaceUnwrappingAddr(arg)
+		if !ok && ps.Mode == schema.ModeMut {
+			p, ok = b.writeTargetPlaceOf(arg)
+		}
+		argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
+		if !ok && (retBorrowsParam[i] || argKind == KindRef || argKind == KindMut) {
+			p, ok = b.resolveOrMaterializePlace(arg)
+		}
+		argPlaces[i] = p
+		hasArgPlace[i] = ok
+		if !ok {
+			if !b.tryLowerMutPtrEscape(arg) {
+				b.lowerExpr(arg)
+			}
+		}
+	}
+
+	// Phase 2: Apply receiver mode (preserving StmtWrite/E004 diagnostics and IR).
 	if isMethod && hasRecv {
 		switch spec.Receiver {
 		case schema.ModeMove:
@@ -2488,46 +2701,24 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		case schema.ModeMut:
 			if !retBorrowsRecv {
 				b.emit(&StmtWrite{Place: recvPlace, Pos: call.Pos()})
+				borrowSlots = append(borrowSlots, schemaBorrowSlot{place: recvPlace, typ: recvType, kind: BorrowMut, pos: call.Pos()})
+				hasMutSlot = true
 			}
 		case schema.ModeRef:
 			if !retBorrowsRecv {
 				b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
+				borrowSlots = append(borrowSlots, schemaBorrowSlot{place: recvPlace, typ: recvType, kind: BorrowShared, pos: call.Pos()})
 			}
 		}
 	}
 
-	// Resolve and apply argument modes. Keep borrow arguments live until after
-	// all call arguments are evaluated so conflicting borrows in one call are caught.
-	type deferredArgRead struct {
-		place Place
-		pos   token.Pos
-	}
-	var deferredTempReads []deferredArgRead
-	var deferredBaseReads []deferredArgRead
-	argPlaces := make([]Place, len(call.Args))
-	hasArgPlace := make([]bool, len(call.Args))
+	// Phase 3: Apply argument modes and collect borrow-mode slots.
 	for i, arg := range call.Args {
-		ps := paramSpecAt(spec.Params, i)
-		p, ok := b.argPlaceUnwrappingAddr(arg)
-		argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
-		if !ok && (retBorrowsParam[i] || argKind == KindRef || argKind == KindMut) {
-			p, ok = b.resolveOrMaterializePlace(arg)
-		}
-		argPlaces[i] = p
-		hasArgPlace[i] = ok
-
-		if !ok {
-			if !b.tryLowerMutPtrEscape(arg) {
-				b.lowerExpr(arg)
-			}
+		if !hasArgPlace[i] {
 			continue
 		}
-
-		if b.fn.Locals[p.Base].Kind == KindMut && ps.Mode != schema.ModeMove {
-			tmp := b.newTemp(b.info.TypeOf(arg), KindMut, arg.Pos())
-			b.addBorrow(tmp, p, BorrowMut, arg.Pos())
-			deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
-		}
+		p := argPlaces[i]
+		ps := paramSpecAt(spec.Params, i)
 
 		switch ps.Mode {
 		case schema.ModeMove:
@@ -2535,19 +2726,50 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		case schema.ModeMut:
 			if !retBorrowsParam[i] {
 				b.emit(&StmtWrite{Place: p, Pos: arg.Pos()})
+				borrowSlots = append(borrowSlots, schemaBorrowSlot{place: p, typ: b.info.TypeOf(arg), kind: BorrowMut, pos: arg.Pos()})
+				hasMutSlot = true
+				if b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut {
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				}
 			}
 		case schema.ModeRef:
 			if !retBorrowsParam[i] {
-				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+				borrowSlots = append(borrowSlots, schemaBorrowSlot{place: p, typ: b.info.TypeOf(arg), kind: BorrowShared, pos: arg.Pos()})
+				if b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut {
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				}
 			}
 		default:
-			if b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut {
+			if b.fn.Locals[p.Base].Kind == KindMut {
+				tmp := b.newTemp(b.info.TypeOf(arg), KindMut, arg.Pos())
+				b.addBorrow(tmp, p, BorrowMut, arg.Pos())
+				deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
+				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+			} else if b.fn.Locals[p.Base].Kind == KindRef {
 				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
 			} else {
 				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
 			}
 		}
 	}
+
+	// Phase 4: When a schema call borrows multiple slots (with at least one
+	// mutable borrow), keep all slot loans simultaneously live through the call
+	// so aliasing arguments (e.g. Dual(buf, buf) with params=["mut","mut"] or
+	// ReadWrite(buf, buf) with ["ref","mut"]) fail with E003.
+	if hasMutSlot && len(borrowSlots) >= 2 {
+		for _, slot := range borrowSlots {
+			tmpKind := KindRef
+			if slot.kind == BorrowMut {
+				tmpKind = KindMut
+			}
+			tmp := b.newTemp(slot.typ, tmpKind, slot.pos)
+			b.addBorrow(tmp, slot.place, slot.kind, slot.pos)
+			deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: slot.pos})
+		}
+	}
+
 	for _, dr := range deferredTempReads {
 		b.emit(&StmtRead{Place: dr.place, Pos: dr.pos})
 	}
@@ -2622,7 +2844,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			}
 		}
 	}
-	if (builtinName == "delete" || builtinName == "clear") && len(call.Args) >= 1 {
+	if (builtinName == "delete" || builtinName == "clear" || builtinName == "copy") && len(call.Args) >= 1 {
 		for i := 1; i < len(call.Args); i++ {
 			b.lowerExpr(call.Args[i])
 		}
@@ -2630,6 +2852,9 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			b.emit(&StmtWrite{Place: p, Pos: call.Pos()})
 		} else {
 			b.lowerExpr(call.Args[0])
+		}
+		if len(targets) > 0 && targets[0] != nil {
+			b.emit(&StmtInit{Target: *targets[0], Pos: call.Pos()})
 		}
 		return
 	}
@@ -2672,6 +2897,24 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		// Indirect call through a local function variable, e.g. fn(x), or immediately invoked closure.
 		if p, ok := b.placeOf(call.Fun); ok {
 			b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
+			if len(p.Projections) == 0 {
+				if mv, hasMV := b.methodVals[p.Base]; hasMV {
+					recvKind := b.fn.Locals[mv.recvPlace.Base].Kind
+					isPtrRecv := false
+					if mv.sel != nil {
+						if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
+							if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+								_, isPtrRecv = types.Unalias(msig.Recv().Type()).(*types.Pointer)
+							}
+						}
+					}
+					if isPtrRecv && recvKind != KindCopy && recvKind != KindShared {
+						b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
+					} else {
+						b.emit(&StmtRead{Place: mv.recvPlace, Pos: call.Pos()})
+					}
+				}
+			}
 		} else if fl, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
 			b.lowerExpr(fl)
 		}
@@ -2873,4 +3116,36 @@ func namedTypeInfo(t types.Type) (pkgPath, typeName string, isPtr bool) {
 		return "", "", isPtr
 	}
 	return obj.Pkg().Path(), obj.Name(), isPtr
+}
+
+func isNilExpr(expr ast.Expr, info *types.Info) bool {
+	ident, ok := unwrapParens(expr).(*ast.Ident)
+	if !ok {
+		return false
+	}
+	if info != nil {
+		if _, isNil := info.ObjectOf(ident).(*types.Nil); isNil {
+			return true
+		}
+	}
+	return ident.Name == "nil"
+}
+
+func ownInnerType(t types.Type) types.Type {
+	if t == nil {
+		return nil
+	}
+	t = types.Unalias(t)
+	if ptr, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(ptr.Elem())
+	}
+	named, ok := t.(*types.Named)
+	if !ok {
+		return nil
+	}
+	targs := named.TypeArgs()
+	if targs == nil || targs.Len() < 1 {
+		return nil
+	}
+	return targs.At(0)
 }

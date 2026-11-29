@@ -1075,7 +1075,7 @@ func insertVal(m own.Mut[int]) {
 	m.Set(42)
 }
 
-func getOrInsert(m own.Own[int]) own.Ref[int] {
+func getOrInsert(m *own.Own[int]) own.Ref[int] {
 	if v, ok := getVal(m.Borrow()); ok {
 		return v
 	}
@@ -1377,6 +1377,227 @@ func aliasSharedInput() {
 }
 `
 		assertHasCode(t, checkSource(t, srcSharedMap, borrowck.Options{}), borrowck.ErrUseAfterMove)
+	})
+
+	t.Run("ExternalMutAnnotationsEnforceExclusivityAcrossArgs", func(t *testing.T) {
+		src := `package testpkg
+
+//borrow:params=mut,mut
+func Dual(a, b []byte) {
+	if len(a) > 0 && len(b) > 0 {
+		a[0] = b[0]
+	}
+}
+
+//borrow:params=ref,mut
+func ReadWrite(src, dst []byte) {
+	if len(src) > 0 && len(dst) > 0 {
+		dst[0] = src[0]
+	}
+}
+
+func badDualMut() {
+	buf := make([]byte, 4)
+	Dual(buf, buf)
+}
+
+func badRefMut() {
+	buf := make([]byte, 4)
+	ReadWrite(buf, buf)
+}
+
+func okDisjoint() {
+	a := make([]byte, 4)
+	b := make([]byte, 4)
+	Dual(a, b)
+	ReadWrite(a, b)
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		var badDualE003, badRefMutE003, okDiags int
+		for _, d := range res.diags {
+			switch d.FuncName {
+			case "badDualMut":
+				if d.Code == borrowck.ErrBorrowConflict {
+					badDualE003++
+				}
+			case "badRefMut":
+				if d.Code == borrowck.ErrBorrowConflict {
+					badRefMutE003++
+				}
+			case "okDisjoint":
+				okDiags++
+			}
+		}
+		if badDualE003 == 0 {
+			t.Errorf("expected E003 in badDualMut for Dual(buf, buf) with params=[mut,mut], got:%s", formatDiags(res))
+		}
+		if badRefMutE003 == 0 {
+			t.Errorf("expected E003 in badRefMut for ReadWrite(buf, buf) with params=[ref,mut], got:%s", formatDiags(res))
+		}
+		if okDiags != 0 {
+			t.Errorf("expected zero diagnostics in okDisjoint, got:%s", formatDiags(res))
+		}
+	})
+
+	t.Run("CannotReturnBorrowOfConsumedOwnParam", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badReturnOwnedParam(x own.Own[int]) own.Ref[int] {
+	return x.Borrow()
+}
+`
+		resBad := checkSource(t, srcBad, borrowck.Options{})
+		assertHasCode(t, resBad, borrowck.ErrDanglingBorrow)
+
+		srcOk := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func okReturnPtrParam(x *own.Own[int]) own.Ref[int] {
+	return x.Borrow()
+}
+`
+		resOk := checkSource(t, srcOk, borrowck.Options{})
+		assertNoDiags(t, resOk)
+	})
+
+	t.Run("MethodValuePreservesConsumingReceiverContract", func(t *testing.T) {
+		src := `package testpkg
+
+import "os"
+
+func badMethodValue(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	closeFile := f.Close
+	_ = closeFile()
+	_, _ = f.Stat()
+	_ = closeFile()
+	return nil
+}
+`
+		res := checkSource(t, src, borrowck.Options{StrictDrops: true})
+		assertHasCode(t, res, borrowck.ErrUseAfterMove)
+		assertHasCode(t, res, borrowck.ErrDoubleMove)
+	})
+
+	t.Run("DiscardedMustDropReturnIsLeaked", func(t *testing.T) {
+		srcBlank := `package testpkg
+
+import "os"
+
+func badDiscardBlank(path string) error {
+	_, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	return nil
+}
+`
+		resBlank := checkSource(t, srcBlank, borrowck.Options{StrictDrops: true})
+		assertHasCode(t, resBlank, borrowck.ErrMustDropLeak)
+
+		srcBare := `package testpkg
+
+import "os"
+
+func badDiscardBare(path string) {
+	_, _ = os.Open(path)
+}
+`
+		resBare := checkSource(t, srcBare, borrowck.Options{StrictDrops: true})
+		assertHasCode(t, resBare, borrowck.ErrMustDropLeak)
+	})
+
+	t.Run("CloneWithNilFnRejectedForRefBearingType", func(t *testing.T) {
+		srcBad := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badNilCloneSlice() {
+	x := own.New([]byte("abc"))
+	r := x.Borrow()
+	c := own.Clone(r, nil)
+	_ = c
+	_ = r
+}
+`
+		resBad := checkSource(t, srcBad, borrowck.Options{})
+		assertHasCode(t, resBad, borrowck.ErrShallowCopyAlias)
+
+		srcOk := `package testpkg
+
+import (
+	"slices"
+	"github.com/uhvesta/go-borrow/own"
+)
+
+func okClone() {
+	x := own.New([]byte("abc"))
+	r := x.Borrow()
+	c := own.Clone(r, slices.Clone[[]byte])
+	_ = c
+	_ = r
+
+	n := own.New(42)
+	nc := own.Clone(n.Borrow(), nil)
+	_ = nc
+}
+`
+		resOk := checkSource(t, srcOk, borrowck.Options{})
+		assertNoDiags(t, resOk)
+	})
+
+	t.Run("WithMutCallbackCannotReturnWritableSliceAlias", func(t *testing.T) {
+		src := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badWithMutEscape() {
+	x := own.New([]byte("hello"))
+	m := x.BorrowMut()
+	alias := own.WithMut(m, func(p *[]byte) []byte {
+		return *p
+	})
+	r := x.Borrow()
+	alias[0] = 'X'
+	_ = r
+}
+`
+		res := checkSource(t, src, borrowck.Options{})
+		assertHasCode(t, res, borrowck.ErrShallowCopyAlias)
+	})
+
+	t.Run("CopyBuiltinMutatesSharedSlice", func(t *testing.T) {
+		srcShared := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badCopyShared() {
+	s := own.NewShared([]byte("hello"))
+	copy(s.Deref(), []byte("X"))
+}
+`
+		resShared := checkSource(t, srcShared, borrowck.Options{})
+		assertHasCode(t, resShared, borrowck.ErrMutateWhileBorrowed)
+
+		srcRef := `package testpkg
+
+import "github.com/uhvesta/go-borrow/own"
+
+func badCopyRef() {
+	x := own.New([]byte("hello"))
+	r := x.Borrow()
+	copy(r.Deref(), []byte("X"))
+}
+`
+		resRef := checkSource(t, srcRef, borrowck.Options{})
+		assertHasCode(t, resRef, borrowck.ErrMutateWhileBorrowed)
 	})
 }
 

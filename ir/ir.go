@@ -61,15 +61,16 @@ func (k BorrowKind) String() string {
 
 // Local represents a variable, parameter, or compiler-introduced temporary in a Function.
 type Local struct {
-	ID          LocalID
-	Name        string
-	Type        types.Type
-	Kind        OwnershipKind
-	IsParam     bool
-	IsTemp      bool
-	MustDrop    bool
-	DropMethods []string
-	Pos         token.Pos
+	ID            LocalID
+	Name          string
+	Type          types.Type
+	Kind          OwnershipKind
+	IsParam       bool
+	ConsumedParam bool // true when parameter is declared mode="move" (callee consumes it)
+	IsTemp        bool
+	MustDrop      bool
+	DropMethods   []string
+	Pos           token.Pos
 }
 
 // ProjectionKind classifies a step along a Place access path.
