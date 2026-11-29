@@ -20,6 +20,8 @@ Static ownership and borrow checking for standard Go — without forking the Go 
    - **Forward Move, Initialization & Must-Drop Analysis** (`borrowck/moveck.go`): tracks owned-binding state across branches and loops, catching use-after-move, double moves, and leaked `must_drop` resources.
    - **Forward Origin & Loan Conflict Checking** (`borrowck/loanck.go`): tracks active shared and mutable loans per place and projection, catching aliasing/mutation conflicts, moves while borrowed, dangling borrows, and goroutine borrow escapes.
 
+See [EXAMPLES.md](EXAMPLES.md) for concrete Go bugs `go-borrow` prevents (including on unmodified stdlib code) and practical patterns/workarounds.
+
 ---
 
 ## Quick Start & Hermetic Bazel Build
