@@ -156,3 +156,7 @@ To run the checker on this repository:
 ```bash
 ./bazel-bin/cmd/go-borrow/go-borrow_/go-borrow -strict-drops ./...
 ```
+
+## Acknowledgements
+
+go-borrow takes inspiration from [borrIR](https://github.com/fzakaria/borrir), an affine ownership and NLL borrow checker for raw LLVM IR with rustc-style diagnostics.
