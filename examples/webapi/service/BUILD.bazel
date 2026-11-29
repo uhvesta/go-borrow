@@ -1,0 +1,18 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "service",
+    srcs = ["service.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/webapi/service",
+    visibility = ["//visibility:public"],
+    deps = ["//own"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["*.go"],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

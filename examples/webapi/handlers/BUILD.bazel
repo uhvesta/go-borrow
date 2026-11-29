@@ -1,0 +1,26 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "handlers",
+    srcs = ["handlers.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/webapi/handlers",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//examples/webapi/service",
+        "//own",
+        "@com_github_gorilla_mux//:mux",
+    ],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

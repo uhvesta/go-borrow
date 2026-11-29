@@ -1,0 +1,17 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+go_library(
+    name = "memdb",
+    srcs = ["memdb.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/webapi/memdb",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        ["*.go"],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

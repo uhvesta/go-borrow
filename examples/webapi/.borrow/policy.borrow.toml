@@ -1,0 +1,24 @@
+# Path-based borrow-checking enforcement policies for examples/webapi.
+
+version = "1"
+
+[[policies]]
+paths = [
+  "github.com/uhvesta/go-borrow/examples/webapi/service/**",
+  "github.com/uhvesta/go-borrow/examples/webapi/handlers/**",
+]
+mode = "strict"
+forbid_reflect = true
+doc = "Enforce strict ownership, drop, unsafe, reflect, raw-pointer, and import annotation checks across business logic and HTTP handlers."
+
+[[policies]]
+paths = ["github.com/uhvesta/go-borrow/examples/webapi/service/**"]
+mode = "strict"
+forbid_reflect = true
+forbid_raw_pointers = false
+doc = "Allows &dest arguments required by database/sql Rows.Scan while preserving strict_drops, forbid_unsafe, forbid_reflect, and forbid_unannotated_imports."
+
+[[policies]]
+paths = ["github.com/uhvesta/go-borrow/examples/webapi/memdb/**"]
+mode = "disabled"
+doc = "Audited low-level database/sql/driver boundary."

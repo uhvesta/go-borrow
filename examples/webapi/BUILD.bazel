@@ -1,0 +1,53 @@
+load("@rules_go//go:def.bzl", "go_binary", "go_library", "go_test")
+load("//bzl:go_borrow.bzl", "go_borrow_test")
+
+go_library(
+    name = "webapi_lib",
+    srcs = ["main.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/webapi",
+    visibility = ["//visibility:private"],
+    deps = [
+        "//examples/webapi/handlers",
+        "//examples/webapi/memdb",
+        "//examples/webapi/service",
+        "//own",
+    ],
+)
+
+go_binary(
+    name = "server",
+    embed = [":webapi_lib"],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "api_test",
+    srcs = ["api_test.go"],
+    deps = [
+        "//examples/webapi/handlers",
+        "//examples/webapi/memdb",
+        "//examples/webapi/service",
+        "//own",
+    ],
+)
+
+go_borrow_test(
+    name = "webapi_borrow_test",
+    packages = ["./examples/webapi/..."],
+    schemas = ["//examples/webapi/.borrow:srcs"],
+    srcs = ["//:workspace_srcs"],
+    strict_drops = True,
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

@@ -34,12 +34,19 @@ See [EXAMPLES.md](EXAMPLES.md) for concrete Go bugs `go-borrow` prevents (includ
 bazel test //...
 ```
 
-### Run the end-to-end demo
+### Run the end-to-end demo & Web API example
 
-The demo exercises NLL with `examples/kvstore` and `bytes.Buffer`, file persistence with `os.File` and `defer Close()`, ownership transfer into an `own.Shared[T]` snapshot read across goroutines, and a simulated third-party connection pool (`examples/thirdparty/pool`) annotated via an author-shipped `pool.borrow.toml`:
+The CLI demo exercises NLL with `examples/kvstore` and `bytes.Buffer`, file persistence with `os.File` and `defer Close()`, ownership transfer into an `own.Shared[T]` snapshot read across goroutines, and a simulated third-party connection pool (`examples/thirdparty/pool`) annotated via an author-shipped `pool.borrow.toml`:
 
 ```bash
 bazel run //examples/demo
+```
+
+The Web API example (`examples/webapi/`) is a full CRUD JSON REST API built with **`github.com/gorilla/mux`**, **`database/sql`** (backed by a pure-Go transactional driver `memdb`), and **`own.*`** — checked under **`mode = "strict"`** via consumer schemas in `examples/webapi/.borrow/` (`gorilla_mux.borrow.toml`, `sql_ext.borrow.toml`, `policy.borrow.toml`):
+
+```bash
+bazel test //examples/webapi/...   # runs httptest CRUD suite + strict webapi_borrow_test
+bazel run //examples/webapi:server # starts the HTTP server on :8080
 ```
 
 ### Build and run the `go-borrow` CLI

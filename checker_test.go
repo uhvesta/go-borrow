@@ -715,6 +715,9 @@ func TestSelfCheckDogfooding(t *testing.T) {
 	for _, pkg := range pkgs {
 		discover(pkg.Dir)
 	}
+	if err := reg.DiscoverDirRecursive(filepath.Join(wd, "examples", "webapi", ".borrow")); err != nil {
+		t.Fatalf("reg.DiscoverDirRecursive(examples/webapi/.borrow) failed: %v", err)
+	}
 
 	opts := borrowck.Options{StrictDrops: true}
 	var failures []string
@@ -756,9 +759,9 @@ func materializeWorkspace(t *testing.T, srcRoot string) string {
 			}
 			return os.MkdirAll(filepath.Join(dstRoot, rel), 0o755)
 		}
-		// Only materialize files needed for Go loading and schemas.
+		// Only materialize files needed for Go loading, vendored deps, and schemas.
 		ext := filepath.Ext(d.Name())
-		if d.Name() != "go.mod" && ext != ".go" && ext != ".toml" && ext != ".yaml" && ext != ".yml" {
+		if d.Name() != "go.mod" && d.Name() != "go.sum" && d.Name() != "modules.txt" && ext != ".go" && ext != ".toml" && ext != ".yaml" && ext != ".yml" {
 			return nil
 		}
 		data, err := os.ReadFile(path)

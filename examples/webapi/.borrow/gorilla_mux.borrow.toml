@@ -1,0 +1,53 @@
+# Retroactive ownership and borrowing schema for github.com/gorilla/mux.
+
+version = "1"
+
+[packages."github.com/gorilla/mux".types.Router]
+mode = "shared"
+doc = "HTTP request router; safe for concurrent request serving once configured."
+
+[packages."github.com/gorilla/mux".types.Route]
+mode = "owned"
+doc = "Configurable route builder returned by Router registration methods."
+
+[packages."github.com/gorilla/mux".functions.NewRouter]
+returns = ["shared"]
+doc = "Creates a new shared *Router instance."
+
+[packages."github.com/gorilla/mux".functions.Vars]
+params = ["ref"]
+returns = ["owned"]
+doc = "Returns the route variables for the current request as an owned map."
+
+[packages."github.com/gorilla/mux".methods."(*Router).HandleFunc"]
+receiver = "mut"
+params = ["copy", "ref"]
+returns = ["owned"]
+
+[packages."github.com/gorilla/mux".methods."(*Router).Handle"]
+receiver = "mut"
+params = ["copy", "ref"]
+returns = ["owned"]
+
+[packages."github.com/gorilla/mux".methods."(*Router).PathPrefix"]
+receiver = "mut"
+params = ["copy"]
+returns = ["owned"]
+
+[packages."github.com/gorilla/mux".methods."(*Router).Use"]
+receiver = "mut"
+params = [{ mode = "ref", variadic = true }]
+
+[packages."github.com/gorilla/mux".methods."(*Router).ServeHTTP"]
+receiver = "ref"
+params = ["mut", "ref"]
+
+[packages."github.com/gorilla/mux".methods."(*Route).Methods"]
+receiver = "mut"
+params = [{ mode = "copy", variadic = true }]
+returns = ["owned"]
+
+[packages."github.com/gorilla/mux".methods."(*Route).Name"]
+receiver = "mut"
+params = ["copy"]
+returns = ["owned"]

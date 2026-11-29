@@ -1,0 +1,57 @@
+# Consumer-side schema extensions for database/sql methods used by webapi/service.
+
+version = "1"
+
+[packages."database/sql".types.TxOptions]
+mode = "copy"
+doc = "Transaction options value struct."
+
+[packages."database/sql".types.Result]
+mode = "owned"
+doc = "Summary of an executed SQL command."
+
+[packages."database/sql".methods."(*DB).QueryContext"]
+receiver = "ref"
+params = ["shared", "copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*DB).Exec"]
+receiver = "ref"
+params = ["copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*DB).ExecContext"]
+receiver = "ref"
+params = ["shared", "copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*DB).Begin"]
+receiver = "ref"
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*DB).BeginTx"]
+receiver = "ref"
+params = ["shared", "ref"]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*Tx).ExecContext"]
+receiver = "mut"
+params = ["shared", "copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*Tx).QueryContext"]
+receiver = "mut"
+params = ["shared", "copy", { mode = "ref", variadic = true }]
+returns = ["owned", "copy"]
+
+[packages."database/sql".methods."(*Rows).Err"]
+receiver = "ref"
+returns = ["copy"]
+
+[packages."database/sql".methods."(Result).LastInsertId"]
+receiver = "ref"
+returns = ["copy", "copy"]
+
+[packages."database/sql".methods."(Result).RowsAffected"]
+receiver = "ref"
+returns = ["copy", "copy"]

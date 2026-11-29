@@ -165,7 +165,7 @@ func workspaceRootForTest(t *testing.T) string {
 				return os.MkdirAll(filepath.Join(dstRoot, rel), 0o755)
 			}
 			ext := filepath.Ext(d.Name())
-			if d.Name() != "go.mod" && ext != ".go" && ext != ".toml" && ext != ".yaml" && ext != ".yml" {
+			if d.Name() != "go.mod" && d.Name() != "go.sum" && d.Name() != "modules.txt" && ext != ".go" && ext != ".toml" && ext != ".yaml" && ext != ".yml" {
 				return nil
 			}
 			data, err := os.ReadFile(path)
