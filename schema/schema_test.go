@@ -1748,3 +1748,125 @@ mode = "owned"
 		t.Error("expected error when nested module dependency schema annotates parent module package")
 	}
 }
+
+func TestInlineDirectiveLintLevelsAndAllowlists(t *testing.T) {
+	reg := NewRegistry()
+	if err := reg.LoadTOMLBytes([]byte(`
+version = "1"
+
+[[policies]]
+paths = ["example.com/app/**"]
+mode = "strict"
+allow_inline_directives = ["lifetime"]
+
+[[policies]]
+paths = ["example.com/app/slices/**"]
+allow_inline_directives = ["(*Buf).Slice"]
+expect_inline_directives = ["PickFirst"]
+
+[[policies]]
+paths = ["example.com/app/revoke/**"]
+allow_inline_directives = []
+
+[[policies]]
+paths = ["example.com/app/warnpkg/**"]
+inline_directives = "warn"
+
+[[policies]]
+paths = ["example.com/app/locked/**"]
+inline_directives = "forbid"
+
+[[policies]]
+paths = ["example.com/app/locked/try_weaken/**"]
+inline_directives = "allow"
+allow_inline_directives = ["*"]
+
+[[policies]]
+paths = ["example.com/app/locked/try_standard/**"]
+mode = "standard"
+
+[[policies]]
+paths = ["example.com/app/locked/arena/**"]
+mode = "disabled"
+`)); err != nil {
+		t.Fatalf("LoadTOMLBytes failed: %v", err)
+	}
+
+	// Strict mode defaults inline_directives to "deny" and carries allow_inline_directives.
+	corePol := reg.ResolvePolicy("example.com/app/core", false)
+	if corePol.InlineDirectives != LintDeny || !reflect.DeepEqual(corePol.AllowInlineDirectives, []string{"lifetime"}) {
+		t.Fatalf("unexpected core policy: %+v", corePol)
+	}
+
+	// Omitted-mode patch unions allow_inline_directives and adds expect_inline_directives.
+	slicePol := reg.ResolvePolicy("example.com/app/slices/v1", false)
+	if slicePol.InlineDirectives != LintDeny ||
+		!reflect.DeepEqual(slicePol.AllowInlineDirectives, []string{"lifetime", "(*Buf).Slice"}) ||
+		!reflect.DeepEqual(slicePol.ExpectInlineDirectives, []string{"PickFirst"}) {
+		t.Fatalf("unexpected slices policy: %+v", slicePol)
+	}
+
+	// Explicit empty allow_inline_directives = [] revokes inherited allowlist.
+	revokePol := reg.ResolvePolicy("example.com/app/revoke/pkg", false)
+	if revokePol.InlineDirectives != LintDeny || len(revokePol.AllowInlineDirectives) != 0 {
+		t.Fatalf("expected empty allowlist after explicit [], got %+v", revokePol)
+	}
+
+	// Warn lint level.
+	warnPol := reg.ResolvePolicy("example.com/app/warnpkg/pkg", false)
+	if warnPol.InlineDirectives != LintWarn {
+		t.Fatalf("expected LintWarn, got %+v", warnPol)
+	}
+
+	// Rust #[forbid] guarantee: cannot be weakened by narrower inline_directives = "allow" or allowlists.
+	weakenPol := reg.ResolvePolicy("example.com/app/locked/try_weaken/pkg", false)
+	if weakenPol.InlineDirectives != LintForbid || len(weakenPol.AllowInlineDirectives) != 0 || len(weakenPol.ExpectInlineDirectives) != 0 {
+		t.Fatalf("forbid must not be weakened by narrower rule; got %+v", weakenPol)
+	}
+
+	// Even switching to mode = "standard" keeps inline_directives = "forbid".
+	stdLockedPol := reg.ResolvePolicy("example.com/app/locked/try_standard/pkg", false)
+	if stdLockedPol.Mode != PolicyStandard || stdLockedPol.InlineDirectives != LintForbid {
+		t.Fatalf("forbid must persist across mode=standard; got %+v", stdLockedPol)
+	}
+
+	// mode = "disabled" still exempts audited arena packages completely.
+	arenaPol := reg.ResolvePolicy("example.com/app/locked/arena/pkg", false)
+	if arenaPol.Mode != PolicyDisabled {
+		t.Fatalf("expected PolicyDisabled for arena, got %+v", arenaPol)
+	}
+
+	// Pointer receiver literal matching: "(*Conn).Close" must NOT wildcard-match "(Conn).Close" or "(*OtherConn).Close".
+	if !MatchInlineDirectivePattern("(*Conn).Close", "(*Conn).Close", false) {
+		t.Error("expected exact (*Conn).Close match")
+	}
+	if MatchInlineDirectivePattern("(*Conn).Close", "(Conn).Close", false) {
+		t.Error("(*Conn).Close must not match value receiver (Conn).Close")
+	}
+	if MatchInlineDirectivePattern("(*Conn).Close", "(*OtherConn).Close", false) {
+		t.Error("(*Conn).Close must not wildcard-match (*OtherConn).Close")
+	}
+	if !MatchInlineDirectivePattern("(*Conn).*", "(*Conn).Read", false) {
+		t.Error("expected (*Conn).* to match (*Conn).Read")
+	}
+	if MatchInlineDirectivePattern("(*Conn).*", "(Conn).Read", false) {
+		t.Error("(*Conn).* must not match (Conn).Read")
+	}
+	if !MatchInlineDirectivePattern("lifetime", "PickFirst", true) || MatchInlineDirectivePattern("lifetime", "PickFirst", false) {
+		t.Error("lifetime pattern should match iff isLifetime is true")
+	}
+
+	// Validation errors: invalid lint level, forbid+allowlist conflict, bad glob.
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\npaths = [\"**\"]\ninline_directives = \"bogus\"\n")); err == nil {
+		t.Error("expected error for invalid inline_directives lint level")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\npaths = [\"**\"]\ninline_directives = \"forbid\"\nallow_inline_directives = [\"Foo\"]\n")); err == nil {
+		t.Error("expected error when combining forbid with allow_inline_directives")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\npaths = [\"**\"]\ninline_directives = \"forbid\"\nexpect_inline_directives = [\"Foo\"]\n")); err == nil {
+		t.Error("expected error when combining forbid with expect_inline_directives")
+	}
+	if err := NewRegistry().LoadTOMLBytes([]byte("version = \"1\"\n[[policies]]\npaths = [\"**\"]\nallow_inline_directives = [\"[bad\"]\n")); err == nil {
+		t.Error("expected error for malformed allow_inline_directives glob")
+	}
+}

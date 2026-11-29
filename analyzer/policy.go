@@ -9,13 +9,14 @@ import (
 	"strings"
 
 	"github.com/uhvesta/go-borrow/borrowck"
+	"github.com/uhvesta/go-borrow/ir"
 	"github.com/uhvesta/go-borrow/loader"
 	"github.com/uhvesta/go-borrow/schema"
 )
 
 const ownPackagePath = "github.com/uhvesta/go-borrow/own"
 
-// CheckPolicy enforces path-based policy restrictions (E012-E014) on pkg
+// CheckPolicy enforces path-based policy restrictions (E012-E015) on pkg
 // according to its resolved EffectivePolicy.
 func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.EffectivePolicy) []borrowck.Diagnostic {
 	if pkg == nil || pol.Mode == schema.PolicyDisabled {
@@ -84,6 +85,9 @@ func CheckPolicy(pkg *loader.LoadedPackage, reg *schema.Registry, pol schema.Eff
 			diags = append(diags, checkRawPointersInFile(file, pkg, reg)...)
 		}
 	}
+
+	// E015 (inline_directives: warn / deny / forbid + allow/expect lists).
+	diags = append(diags, checkInlineDirectives(pkg, pol)...)
 
 	return diags
 }
@@ -259,4 +263,209 @@ func isSchemaOrOwnType(t types.Type, reg *schema.Registry) bool {
 		}
 	}
 	return false
+}
+
+func checkInlineDirectives(pkg *loader.LoadedPackage, pol schema.EffectivePolicy) []borrowck.Diagnostic {
+	if pkg == nil {
+		return nil
+	}
+	level := pol.InlineDirectives
+	if level == "" || level == schema.LintAllow {
+		return nil
+	}
+
+	dirs, err := ir.ScanDirectives(pkg.ImportPath, pkg.Files)
+	if err != nil {
+		return nil
+	}
+
+	severity := "error"
+	if level == schema.LintWarn {
+		severity = "warning"
+	}
+
+	var diags []borrowck.Diagnostic
+	var matchedExpect []bool
+	if level != schema.LintForbid && len(pol.ExpectInlineDirectives) > 0 {
+		matchedExpect = make([]bool, len(pol.ExpectInlineDirectives))
+	}
+
+	for _, dir := range dirs {
+		if level == schema.LintForbid {
+			diags = append(diags, borrowck.Diagnostic{
+				Code:     borrowck.ErrForbiddenInlineDirective,
+				Severity: "error",
+				Pos:      dir.Pos,
+				Message:  fmt.Sprintf("inline //borrow: directive on %s %q is forbidden by policy for package %q (inline_directives = \"forbid\" cannot be overridden)", dir.Kind, dir.Symbol, pkg.ImportPath),
+			})
+			continue
+		}
+
+		isLifetime := isPureLifetimeDirective(dir, pkg.Info)
+		allowed := false
+		for i, pat := range pol.ExpectInlineDirectives {
+			if schema.MatchInlineDirectivePattern(pat, dir.Symbol, isLifetime) {
+				matchedExpect[i] = true
+				allowed = true
+			}
+		}
+		for _, pat := range pol.AllowInlineDirectives {
+			if schema.MatchInlineDirectivePattern(pat, dir.Symbol, isLifetime) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			continue
+		}
+
+		var msg string
+		if level == schema.LintWarn {
+			msg = fmt.Sprintf("inline //borrow: directive on %s %q triggers policy warning for package %q; move the contract to a workspace .borrow schema or allowlist %q in [[policies]]", dir.Kind, dir.Symbol, pkg.ImportPath, dir.Symbol)
+		} else {
+			msg = fmt.Sprintf("inline //borrow: directive on %s %q is denied by policy for package %q; move the contract to a workspace .borrow schema or allowlist %q in [[policies]]", dir.Kind, dir.Symbol, pkg.ImportPath, dir.Symbol)
+		}
+		diags = append(diags, borrowck.Diagnostic{
+			Code:     borrowck.ErrForbiddenInlineDirective,
+			Severity: severity,
+			Pos:      dir.Pos,
+			Message:  msg,
+		})
+	}
+
+	if level != schema.LintForbid && len(pol.ExpectInlineDirectives) > 0 {
+		pkgPos := token.NoPos
+		for _, f := range pkg.Files {
+			if f != nil {
+				pkgPos = f.Package
+				break
+			}
+		}
+		for i, pat := range pol.ExpectInlineDirectives {
+			if !matchedExpect[i] {
+				diags = append(diags, borrowck.Diagnostic{
+					Code:     borrowck.ErrForbiddenInlineDirective,
+					Severity: "warning",
+					Pos:      pkgPos,
+					Message:  fmt.Sprintf("unfulfilled expect_inline_directives entry %q in package %q; remove the stale expectation or restore the //borrow: directive", pat, pkg.ImportPath),
+				})
+			}
+		}
+	}
+
+	return diags
+}
+
+func isPureLifetimeDirective(dir ir.InlineDirective, info *types.Info) bool {
+	if (dir.Kind != "func" && dir.Kind != "method") || dir.FuncSpec == nil || dir.FuncDecl == nil || info == nil {
+		return false
+	}
+	fs := dir.FuncSpec
+	hasBorrowOrigin := false
+	for _, ret := range fs.Returns {
+		if ret.BorrowsFrom != "" {
+			hasBorrowOrigin = true
+			break
+		}
+	}
+	if !hasBorrowOrigin {
+		return false
+	}
+
+	fnObj, ok := info.Defs[dir.FuncDecl.Name].(*types.Func)
+	if !ok {
+		return false
+	}
+	sig, ok := fnObj.Type().(*types.Signature)
+	if !ok {
+		return false
+	}
+
+	if fs.Receiver != "" {
+		if sig.Recv() == nil || !typeMatchesSafeMode(sig.Recv().Type(), fs.Receiver, true) {
+			return false
+		}
+	}
+	if len(fs.Params) > 0 {
+		params := sig.Params()
+		if params == nil || len(fs.Params) != params.Len() {
+			return false
+		}
+		for i, ps := range fs.Params {
+			pt := params.At(i).Type()
+			if ps.Variadic {
+				if !sig.Variadic() || i != params.Len()-1 {
+					return false
+				}
+				if sl, ok := types.Unalias(pt).(*types.Slice); ok {
+					pt = sl.Elem()
+				}
+			}
+			if !typeMatchesSafeMode(pt, ps.Mode, false) {
+				return false
+			}
+		}
+	}
+	results := sig.Results()
+	if results == nil || len(fs.Returns) != results.Len() {
+		return false
+	}
+	for i, rs := range fs.Returns {
+		if !typeMatchesSafeMode(results.At(i).Type(), rs.Mode, false) {
+			return false
+		}
+	}
+	return true
+}
+
+func typeMatchesSafeMode(t types.Type, mode schema.Mode, isRecv bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if mode == schema.ModeCopy {
+		if b, ok := t.(*types.Basic); ok {
+			return b.Kind() != types.Invalid && b.Kind() != types.UnsafePointer
+		}
+		if errObj := types.Universe.Lookup("error"); errObj != nil && types.Identical(t, errObj.Type()) {
+			return true
+		}
+		return false
+	}
+
+	if ptr, ok := t.(*types.Pointer); ok {
+		elem := types.Unalias(ptr.Elem())
+		if named, ok := elem.(*types.Named); ok {
+			if obj := named.Obj(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == ownPackagePath {
+				switch obj.Name() {
+				case "Own":
+					return mode == schema.ModeRef || mode == schema.ModeMut || (isRecv && mode == schema.ModeMove)
+				case "Shared":
+					return mode == schema.ModeRef || mode == schema.ModeShared
+				}
+			}
+		}
+		return false
+	}
+
+	named, ok := t.(*types.Named)
+	if !ok {
+		return false
+	}
+	obj := named.Obj()
+	if obj == nil || obj.Pkg() == nil || obj.Pkg().Path() != ownPackagePath {
+		return false
+	}
+	switch obj.Name() {
+	case "Ref":
+		return mode == schema.ModeRef
+	case "Mut":
+		return mode == schema.ModeMut
+	case "Own":
+		return mode == schema.ModeOwned || mode == schema.ModeMove || mode == schema.ModeRef || mode == schema.ModeMut
+	case "Shared":
+		return mode == schema.ModeShared || mode == schema.ModeRef
+	default:
+		return false
+	}
 }

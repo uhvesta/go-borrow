@@ -57,16 +57,21 @@ func ExtractFileDirectives(pkgPath string, file *ast.File, reg *schema.Registry)
 	return ExtractDirectives(pkgPath, []*ast.File{file}, reg)
 }
 
-// ParseDirectives extracts and validates inline `//borrow:` doc comment
-// directives from files into a schema.File for pkgPath. If no directives are
-// present, the returned File has an empty Packages map.
-func ParseDirectives(pkgPath string, files []*ast.File) (*schema.File, error) {
-	pkgSpec := schema.PackageSpec{
-		Types:     make(map[string]schema.TypeSpec),
-		Functions: make(map[string]schema.FuncSpec),
-		Methods:   make(map[string]schema.FuncSpec),
-	}
+// InlineDirective describes a single `//borrow:` doc directive attached to a
+// Go type, function, or method declaration.
+type InlineDirective struct {
+	Kind     string // "type", "func", or "method"
+	Symbol   string // e.g. "Handle", "PickFirst", "(*Conn).Close"
+	Pos      token.Pos
+	FuncDecl *ast.FuncDecl
+	TypeSpec *schema.TypeSpec
+	FuncSpec *schema.FuncSpec
+}
 
+// ScanDirectives collects all inline `//borrow:` doc comment directives from
+// files along with their source positions and parsed specifications.
+func ScanDirectives(pkgPath string, files []*ast.File) ([]InlineDirective, error) {
+	var out []InlineDirective
 	for _, file := range files {
 		if file == nil {
 			continue
@@ -77,26 +82,65 @@ func ParseDirectives(pkgPath string, files []*ast.File) (*schema.File, error) {
 				if d.Tok != token.TYPE {
 					continue
 				}
-				if err := extractTypeDeclDirectives(pkgPath, d, &pkgSpec); err != nil {
+				found, err := scanTypeDeclDirectives(pkgPath, d)
+				if err != nil {
 					return nil, err
 				}
+				out = append(out, found...)
 			case *ast.FuncDecl:
-				if err := extractFuncDeclDirectives(pkgPath, d, &pkgSpec); err != nil {
+				found, ok, err := scanFuncDeclDirectives(pkgPath, d)
+				if err != nil {
 					return nil, err
+				}
+				if ok {
+					out = append(out, found)
 				}
 			}
 		}
+	}
+	return out, nil
+}
+
+// ParseDirectives extracts and validates inline `//borrow:` doc comment
+// directives from files into a schema.File for pkgPath. If no directives are
+// present, the returned File has an empty Packages map.
+func ParseDirectives(pkgPath string, files []*ast.File) (*schema.File, error) {
+	dirs, err := ScanDirectives(pkgPath, files)
+	if err != nil {
+		return nil, err
 	}
 
 	out := &schema.File{
 		Version:  "1",
 		Packages: make(map[string]schema.PackageSpec),
 	}
-	if len(pkgSpec.Types) == 0 && len(pkgSpec.Functions) == 0 && len(pkgSpec.Methods) == 0 {
+	if len(dirs) == 0 {
 		return out, nil
 	}
 	if strings.TrimSpace(pkgPath) == "" {
 		return nil, fmt.Errorf("extracting directives: package path must not be empty")
+	}
+
+	pkgSpec := schema.PackageSpec{
+		Types:     make(map[string]schema.TypeSpec),
+		Functions: make(map[string]schema.FuncSpec),
+		Methods:   make(map[string]schema.FuncSpec),
+	}
+	for _, d := range dirs {
+		switch d.Kind {
+		case "type":
+			if d.TypeSpec != nil {
+				pkgSpec.Types[d.Symbol] = *d.TypeSpec
+			}
+		case "func":
+			if d.FuncSpec != nil {
+				pkgSpec.Functions[d.Symbol] = *d.FuncSpec
+			}
+		case "method":
+			if d.FuncSpec != nil {
+				pkgSpec.Methods[d.Symbol] = *d.FuncSpec
+			}
+		}
 	}
 	out.Packages[pkgPath] = pkgSpec
 	if err := schema.Validate(out); err != nil {
@@ -105,69 +149,103 @@ func ParseDirectives(pkgPath string, files []*ast.File) (*schema.File, error) {
 	return out, nil
 }
 
-func extractTypeDeclDirectives(pkgPath string, gd *ast.GenDecl, pkgSpec *schema.PackageSpec) error {
-	groupTokens := directiveTokens(gd.Doc)
+func scanTypeDeclDirectives(pkgPath string, gd *ast.GenDecl) ([]InlineDirective, error) {
+	groupTokens, groupPos := directiveTokensAndPos(gd.Doc)
 	if len(gd.Specs) > 1 && len(groupTokens) > 0 {
-		return fmt.Errorf("package %q: //borrow: directive on grouped type declaration must be placed on individual type specs", pkgPath)
+		return nil, fmt.Errorf("package %q: //borrow: directive on grouped type declaration must be placed on individual type specs", pkgPath)
 	}
 
+	var out []InlineDirective
 	for _, spec := range gd.Specs {
 		ts, ok := spec.(*ast.TypeSpec)
 		if !ok || ts.Name == nil {
 			continue
 		}
 		var tokens []string
-		if len(gd.Specs) == 1 {
+		pos := token.NoPos
+		if len(gd.Specs) == 1 && len(groupTokens) > 0 {
 			tokens = append(tokens, groupTokens...)
+			pos = groupPos
 		}
-		tokens = append(tokens, directiveTokens(ts.Doc)...)
+		specTokens, specPos := directiveTokensAndPos(ts.Doc)
+		if len(specTokens) > 0 {
+			tokens = append(tokens, specTokens...)
+			if !pos.IsValid() {
+				pos = specPos
+			}
+		}
 		if len(tokens) == 0 {
 			continue
 		}
+		if !pos.IsValid() {
+			pos = ts.Pos()
+		}
 		typeSpec, err := parseTypeDirective(pkgPath, ts.Name.Name, tokens)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		pkgSpec.Types[ts.Name.Name] = typeSpec
+		tsCopy := typeSpec
+		out = append(out, InlineDirective{
+			Kind:     "type",
+			Symbol:   ts.Name.Name,
+			Pos:      pos,
+			TypeSpec: &tsCopy,
+		})
 	}
-	return nil
+	return out, nil
 }
 
-func extractFuncDeclDirectives(pkgPath string, fd *ast.FuncDecl, pkgSpec *schema.PackageSpec) error {
+func scanFuncDeclDirectives(pkgPath string, fd *ast.FuncDecl) (InlineDirective, bool, error) {
 	if fd == nil || fd.Name == nil {
-		return nil
+		return InlineDirective{}, false, nil
 	}
-	tokens := directiveTokens(fd.Doc)
+	tokens, pos := directiveTokensAndPos(fd.Doc)
 	if len(tokens) == 0 {
-		return nil
+		return InlineDirective{}, false, nil
+	}
+	if !pos.IsValid() {
+		pos = fd.Pos()
 	}
 
 	isMethod := fd.Recv != nil && len(fd.Recv.List) > 0
 	name := funcName(fd)
+	kind := "func"
 	label := "func " + name
 	if isMethod {
+		kind = "method"
 		label = "method " + name
 	}
 
 	fs, err := parseFuncDirective(pkgPath, label, tokens, isMethod)
 	if err != nil {
-		return err
+		return InlineDirective{}, false, err
 	}
-	if isMethod {
-		pkgSpec.Methods[name] = fs
-	} else {
-		pkgSpec.Functions[name] = fs
-	}
-	return nil
+	fsCopy := fs
+	return InlineDirective{
+		Kind:     kind,
+		Symbol:   name,
+		Pos:      pos,
+		FuncDecl: fd,
+		FuncSpec: &fsCopy,
+	}, true, nil
 }
 
 // directiveTokens extracts all whitespace-separated directive tokens from
 // `//borrow:...` or `// borrow:...` lines within cg.
 func directiveTokens(cg *ast.CommentGroup) []string {
+	tokens, _ := directiveTokensAndPos(cg)
+	return tokens
+}
+
+// directiveTokensAndPos extracts all whitespace-separated directive tokens from
+// `//borrow:...` or `// borrow:...` lines within cg along with the source
+// position of the first matching directive comment.
+func directiveTokensAndPos(cg *ast.CommentGroup) ([]string, token.Pos) {
 	if cg == nil {
-		return nil
+		return nil, token.NoPos
 	}
 	var tokens []string
+	firstPos := token.NoPos
 	for _, c := range cg.List {
 		if c == nil || !strings.HasPrefix(c.Text, "//") {
 			continue
@@ -180,9 +258,12 @@ func directiveTokens(cg *ast.CommentGroup) []string {
 		if payload == "" {
 			continue
 		}
+		if !firstPos.IsValid() {
+			firstPos = c.Pos()
+		}
 		tokens = append(tokens, strings.Fields(payload)...)
 	}
-	return tokens
+	return tokens, firstPos
 }
 
 func parseTypeDirective(pkgPath, typeName string, tokens []string) (schema.TypeSpec, error) {

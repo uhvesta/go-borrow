@@ -332,3 +332,38 @@ func TestExtractDirectivesNilRegistry(t *testing.T) {
 		t.Fatal("expected error for nil registry, got nil")
 	}
 }
+
+func TestScanDirectives(t *testing.T) {
+	src := `package p
+
+//borrow:owned must_drop drop=Close
+type Handle struct{}
+
+//borrow:returns=owned
+func Open() *Handle { return nil }
+
+//borrow:recv=move
+func (h *Handle) Close() {}
+`
+	file := parseASTFile(t, src)
+	dirs, err := ScanDirectives("example.com/p", []*ast.File{file})
+	if err != nil {
+		t.Fatalf("ScanDirectives failed: %v", err)
+	}
+	if len(dirs) != 3 {
+		t.Fatalf("expected 3 directives, got %d (%+v)", len(dirs), dirs)
+	}
+	want := []struct {
+		kind   string
+		symbol string
+	}{
+		{"type", "Handle"},
+		{"func", "Open"},
+		{"method", "(*Handle).Close"},
+	}
+	for i, w := range want {
+		if dirs[i].Kind != w.kind || dirs[i].Symbol != w.symbol || !dirs[i].Pos.IsValid() {
+			t.Errorf("dirs[%d] = %+v, want kind=%q symbol=%q with valid Pos", i, dirs[i], w.kind, w.symbol)
+		}
+	}
+}

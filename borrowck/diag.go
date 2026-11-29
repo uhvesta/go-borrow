@@ -19,9 +19,10 @@ const (
 	ErrGoroutineBorrowEscape = "E009"
 	ErrShallowCopyAlias      = "E010"
 	ErrRawPointerEscape      = "E011"
-	ErrForbiddenUnsafe       = "E012"
-	ErrForbiddenRawPointer   = "E013"
-	ErrUnannotatedImport     = "E014"
+	ErrForbiddenUnsafe          = "E012"
+	ErrForbiddenRawPointer      = "E013"
+	ErrUnannotatedImport        = "E014"
+	ErrForbiddenInlineDirective = "E015"
 )
 
 // Options configures borrow checker behavior.

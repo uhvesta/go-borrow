@@ -32,6 +32,34 @@ func (m PolicyMode) IsValid() bool {
 	}
 }
 
+// LintLevel mirrors Rust's four lint levels (allow < warn < deny < forbid).
+// Once a matching rule sets LintForbid, later/narrower rules cannot downgrade
+// it or add allowlist exemptions.
+type LintLevel string
+
+const (
+	// LintAllow permits the construct silently.
+	LintAllow LintLevel = "allow"
+	// LintWarn emits a non-fatal warning diagnostic unless allowlisted.
+	LintWarn LintLevel = "warn"
+	// LintDeny emits an error diagnostic unless allowlisted or overridden by a
+	// narrower rule.
+	LintDeny LintLevel = "deny"
+	// LintForbid emits an error diagnostic and cannot be weakened or allowlisted
+	// by any subsequent rule.
+	LintForbid LintLevel = "forbid"
+)
+
+// IsValid reports whether l is a recognized lint level.
+func (l LintLevel) IsValid() bool {
+	switch l {
+	case LintAllow, LintWarn, LintDeny, LintForbid:
+		return true
+	default:
+		return false
+	}
+}
+
 // PolicyRule defines path-scoped enforcement rules declared via `[[policies]]`
 // (TOML) or `policies:` (YAML) in a schema file.
 type PolicyRule struct {
@@ -42,6 +70,9 @@ type PolicyRule struct {
 	ForbidReflect            *bool
 	ForbidRawPointers        *bool
 	ForbidUnannotatedImports *bool
+	InlineDirectives         LintLevel
+	AllowInlineDirectives    []string
+	ExpectInlineDirectives   []string
 	Doc                      string
 }
 
@@ -53,6 +84,9 @@ type EffectivePolicy struct {
 	ForbidReflect            bool
 	ForbidRawPointers        bool
 	ForbidUnannotatedImports bool
+	InlineDirectives         LintLevel
+	AllowInlineDirectives    []string
+	ExpectInlineDirectives   []string
 }
 
 // HasPackage reports whether pkgPath has any ownership entries registered in r.
@@ -74,15 +108,20 @@ func (r *Registry) Policies() []PolicyRule {
 // Later matching rules override earlier ones, allowing broad strict policies
 // with explicit, auditable carve-outs (e.g., mode = "disabled" for arenas).
 //
-// When a matching rule omits mode (Mode == ""), it patches only the boolean
-// fields explicitly set on that rule, preserving all other settings inherited
-// from earlier rules. When a matching rule specifies mode explicitly, it starts
-// from that mode's defaults and then applies any boolean overrides set on the
-// rule.
+// When a matching rule omits mode (Mode == ""), it patches only the fields
+// explicitly set on that rule, preserving all other settings inherited from
+// earlier rules. When a matching rule specifies mode explicitly, it starts
+// from that mode's defaults and then applies any overrides set on the rule.
+//
+// InlineDirectives follows Rust's lint level hierarchy (allow < warn < deny <
+// forbid): mode = "standard" defaults to "allow", mode = "strict" defaults to
+// "deny", and once any matching rule sets "forbid", subsequent checked rules
+// cannot downgrade it or grant allow/expect exemptions.
 func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) EffectivePolicy {
 	eff := EffectivePolicy{
-		Mode:        PolicyStandard,
-		StrictDrops: defaultStrictDrops,
+		Mode:             PolicyStandard,
+		StrictDrops:      defaultStrictDrops,
+		InlineDirectives: LintAllow,
 	}
 	if r == nil {
 		return eff
@@ -92,13 +131,18 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 		if !ruleMatchesPath(rule.Paths, pkgPath) {
 			continue
 		}
+		wasForbidden := eff.InlineDirectives == LintForbid
 		switch rule.Mode {
 		case "":
 			if eff.Mode != PolicyDisabled {
 				applyBoolOverrides(&eff, rule)
+				applyInlineDirectiveOverrides(&eff, rule, false)
 			}
 		case PolicyDisabled:
-			eff = EffectivePolicy{Mode: PolicyDisabled}
+			eff = EffectivePolicy{
+				Mode:             PolicyDisabled,
+				InlineDirectives: LintAllow,
+			}
 		case PolicyStrict:
 			eff = EffectivePolicy{
 				Mode:                     PolicyStrict,
@@ -107,14 +151,24 @@ func (r *Registry) ResolvePolicy(pkgPath string, defaultStrictDrops bool) Effect
 				ForbidReflect:            false,
 				ForbidRawPointers:        true,
 				ForbidUnannotatedImports: true,
+				InlineDirectives:         LintDeny,
+			}
+			if wasForbidden {
+				eff.InlineDirectives = LintForbid
 			}
 			applyBoolOverrides(&eff, rule)
+			applyInlineDirectiveOverrides(&eff, rule, true)
 		case PolicyStandard:
 			eff = EffectivePolicy{
-				Mode:        PolicyStandard,
-				StrictDrops: defaultStrictDrops,
+				Mode:             PolicyStandard,
+				StrictDrops:      defaultStrictDrops,
+				InlineDirectives: LintAllow,
+			}
+			if wasForbidden {
+				eff.InlineDirectives = LintForbid
 			}
 			applyBoolOverrides(&eff, rule)
+			applyInlineDirectiveOverrides(&eff, rule, true)
 		}
 	}
 	return eff
@@ -136,6 +190,102 @@ func applyBoolOverrides(eff *EffectivePolicy, rule PolicyRule) {
 	if rule.ForbidUnannotatedImports != nil {
 		eff.ForbidUnannotatedImports = *rule.ForbidUnannotatedImports
 	}
+}
+
+func applyInlineDirectiveOverrides(eff *EffectivePolicy, rule PolicyRule, resetLists bool) {
+	if eff.InlineDirectives == LintForbid {
+		eff.AllowInlineDirectives = nil
+		eff.ExpectInlineDirectives = nil
+		return
+	}
+	if rule.InlineDirectives != "" {
+		eff.InlineDirectives = rule.InlineDirectives
+		if eff.InlineDirectives == LintForbid {
+			eff.AllowInlineDirectives = nil
+			eff.ExpectInlineDirectives = nil
+			return
+		}
+	}
+	if rule.AllowInlineDirectives != nil {
+		if resetLists || len(rule.AllowInlineDirectives) == 0 {
+			eff.AllowInlineDirectives = appendUniqueStrings(nil, rule.AllowInlineDirectives)
+		} else {
+			eff.AllowInlineDirectives = appendUniqueStrings(eff.AllowInlineDirectives, rule.AllowInlineDirectives)
+		}
+	}
+	if rule.ExpectInlineDirectives != nil {
+		if resetLists || len(rule.ExpectInlineDirectives) == 0 {
+			eff.ExpectInlineDirectives = appendUniqueStrings(nil, rule.ExpectInlineDirectives)
+		} else {
+			eff.ExpectInlineDirectives = appendUniqueStrings(eff.ExpectInlineDirectives, rule.ExpectInlineDirectives)
+		}
+	}
+}
+
+func appendUniqueStrings(base, extra []string) []string {
+	if len(base) == 0 && len(extra) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(base)+len(extra))
+	out := make([]string, 0, len(base)+len(extra))
+	for _, s := range base {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	for _, s := range extra {
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+// MatchInlineDirectivePattern reports whether an allow_inline_directives or
+// expect_inline_directives entry matches a declaration symbol (or the special
+// "lifetime" category when isLifetime is true). Pointer receiver prefixes
+// ("(*T).M") are treated literally rather than as glob wildcards.
+func MatchInlineDirectivePattern(pattern, symbol string, isLifetime bool) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if pattern == "lifetime" {
+		return isLifetime
+	}
+	if pattern == symbol {
+		return true
+	}
+	if strings.HasPrefix(pattern, "(*") {
+		if !strings.HasPrefix(symbol, "(*") {
+			return false
+		}
+		ok, err := path.Match(pattern[2:], symbol[2:])
+		return err == nil && ok
+	}
+	ok, err := path.Match(pattern, symbol)
+	return err == nil && ok
+}
+
+func validateInlineDirectivePattern(pattern string) error {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return fmt.Errorf("pattern must not be empty")
+	}
+	if p == "lifetime" {
+		return nil
+	}
+	if strings.HasPrefix(p, "(*") {
+		p = p[2:]
+	}
+	if _, err := path.Match(p, ""); err != nil {
+		return fmt.Errorf("invalid pattern %q: %w", pattern, err)
+	}
+	return nil
 }
 
 func ruleMatchesPath(patterns []string, pkgPath string) bool {
@@ -267,6 +417,38 @@ func decodePolicyRule(idx int, raw map[string]any) (PolicyRule, error) {
 				return pr, fmt.Errorf("policies[%d].forbid_unannotated_imports must be a bool", idx)
 			}
 			pr.ForbidUnannotatedImports = &b
+		case "inline_directives":
+			s, ok := v.(string)
+			if !ok {
+				return pr, fmt.Errorf("policies[%d].inline_directives must be a string", idx)
+			}
+			pr.InlineDirectives = LintLevel(s)
+		case "allow_inline_directives":
+			arr, ok := v.([]any)
+			if !ok {
+				return pr, fmt.Errorf("policies[%d].allow_inline_directives must be an array of strings", idx)
+			}
+			pr.AllowInlineDirectives = make([]string, 0, len(arr))
+			for j, item := range arr {
+				s, ok := item.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return pr, fmt.Errorf("policies[%d].allow_inline_directives[%d] must be a non-empty string", idx, j)
+				}
+				pr.AllowInlineDirectives = append(pr.AllowInlineDirectives, s)
+			}
+		case "expect_inline_directives":
+			arr, ok := v.([]any)
+			if !ok {
+				return pr, fmt.Errorf("policies[%d].expect_inline_directives must be an array of strings", idx)
+			}
+			pr.ExpectInlineDirectives = make([]string, 0, len(arr))
+			for j, item := range arr {
+				s, ok := item.(string)
+				if !ok || strings.TrimSpace(s) == "" {
+					return pr, fmt.Errorf("policies[%d].expect_inline_directives[%d] must be a non-empty string", idx, j)
+				}
+				pr.ExpectInlineDirectives = append(pr.ExpectInlineDirectives, s)
+			}
 		case "doc":
 			s, ok := v.(string)
 			if !ok {
@@ -287,6 +469,22 @@ func validatePolicies(rules []PolicyRule) error {
 		}
 		if pr.Mode != "" && !pr.Mode.IsValid() {
 			return fmt.Errorf("policies[%d]: invalid mode %q (expected \"standard\", \"strict\", or \"disabled\")", i, pr.Mode)
+		}
+		if pr.InlineDirectives != "" && !pr.InlineDirectives.IsValid() {
+			return fmt.Errorf("policies[%d]: invalid inline_directives %q (expected \"allow\", \"warn\", \"deny\", or \"forbid\")", i, pr.InlineDirectives)
+		}
+		if pr.InlineDirectives == LintForbid && (len(pr.AllowInlineDirectives) > 0 || len(pr.ExpectInlineDirectives) > 0) {
+			return fmt.Errorf("policies[%d]: cannot combine inline_directives = \"forbid\" with allow_inline_directives or expect_inline_directives", i)
+		}
+		for j, pat := range pr.AllowInlineDirectives {
+			if err := validateInlineDirectivePattern(pat); err != nil {
+				return fmt.Errorf("policies[%d].allow_inline_directives[%d]: %w", i, j, err)
+			}
+		}
+		for j, pat := range pr.ExpectInlineDirectives {
+			if err := validateInlineDirectivePattern(pat); err != nil {
+				return fmt.Errorf("policies[%d].expect_inline_directives[%d]: %w", i, j, err)
+			}
 		}
 	}
 	return nil
@@ -316,6 +514,14 @@ func clonePolicyRule(pr PolicyRule) PolicyRule {
 	if pr.ForbidUnannotatedImports != nil {
 		v := *pr.ForbidUnannotatedImports
 		cp.ForbidUnannotatedImports = &v
+	}
+	if pr.AllowInlineDirectives != nil {
+		cp.AllowInlineDirectives = make([]string, len(pr.AllowInlineDirectives))
+		copy(cp.AllowInlineDirectives, pr.AllowInlineDirectives)
+	}
+	if pr.ExpectInlineDirectives != nil {
+		cp.ExpectInlineDirectives = make([]string, len(pr.ExpectInlineDirectives))
+		copy(cp.ExpectInlineDirectives, pr.ExpectInlineDirectives)
 	}
 	return cp
 }

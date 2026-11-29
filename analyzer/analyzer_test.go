@@ -677,3 +677,156 @@ mode = "strict"
 	}
 }
 
+func TestInlineDirectiveLintPolicyEnforcement(t *testing.T) {
+	const src = `package directives
+
+import "github.com/uhvesta/go-borrow/own"
+
+//borrow:copy
+type SneakyCopy struct {
+	Data []byte
+}
+
+//borrow:params=ref,ref returns=ref:param:0
+func PickFirst(a, b own.Ref[string]) own.Ref[string] {
+	return a
+}
+
+//borrow:params=ref returns=ref:param:0
+func SneakyLifetime(b []byte) []byte {
+	return b
+}
+`
+	fset := token.NewFileSet()
+	lp, err := loader.LoadSource(fset, "github.com/acme/app/core/directives", "directives.go", src, "..")
+	if err != nil {
+		t.Fatalf("LoadSource: %v", err)
+	}
+
+	// 1. Default strict mode denies all 3 inline directives with E015 error.
+	regDeny, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	if err := regDeny.LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"
+forbid_raw_pointers = false
+`)); err != nil {
+		t.Fatal(err)
+	}
+	denyRes := analyzer.CheckPackage(lp, regDeny, borrowck.Options{})
+	denyE015 := 0
+	for _, d := range denyRes.Diagnostics {
+		if d.Code == borrowck.ErrForbiddenInlineDirective && d.Severity == "error" {
+			denyE015++
+		}
+	}
+	if denyE015 != 3 {
+		t.Fatalf("expected 3 E015 errors under strict default (deny), got %d (%+v)", denyE015, denyRes.Diagnostics)
+	}
+
+	// 2. Allowing "lifetime" permits PickFirst (own.Ref lifetime tie-breaker)
+	// while still denying SneakyCopy (type copy override) and SneakyLifetime (raw []byte).
+	// Expecting "StaleSymbol" emits a warning for the unfulfilled expectation.
+	regAllow, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	if err := regAllow.LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"
+forbid_raw_pointers = false
+allow_inline_directives = ["lifetime"]
+expect_inline_directives = ["SneakyCopy", "StaleSymbol"]
+`)); err != nil {
+		t.Fatal(err)
+	}
+	allowRes := analyzer.CheckPackage(lp, regAllow, borrowck.Options{})
+	var e015Errors, e015Warnings int
+	for _, d := range allowRes.Diagnostics {
+		if d.Code != borrowck.ErrForbiddenInlineDirective {
+			continue
+		}
+		if d.Severity == "warning" {
+			e015Warnings++
+			if !strings.Contains(d.Message, "StaleSymbol") {
+				t.Errorf("unexpected E015 warning: %s", d.Message)
+			}
+		} else {
+			e015Errors++
+			if !strings.Contains(d.Message, "SneakyLifetime") {
+				t.Errorf("expected only SneakyLifetime to be denied, got: %s", d.Message)
+			}
+		}
+	}
+	if e015Errors != 1 || e015Warnings != 1 {
+		t.Fatalf("expected 1 E015 error (SneakyLifetime) and 1 E015 warning (StaleSymbol), got errors=%d warnings=%d (%+v)", e015Errors, e015Warnings, allowRes.Diagnostics)
+	}
+
+	// 3. Rust #[forbid]: once forbidden by a broad rule, narrower allow_inline_directives
+	// and inline_directives = "allow" cannot override it — all 3 directives still fail.
+	regForbid, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	if err := regForbid.LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "strict"
+forbid_raw_pointers = false
+inline_directives = "forbid"
+
+[[policies]]
+paths = ["github.com/acme/app/core/directives"]
+inline_directives = "allow"
+allow_inline_directives = ["*", "lifetime"]
+`)); err != nil {
+		t.Fatal(err)
+	}
+	forbidRes := analyzer.CheckPackage(lp, regForbid, borrowck.Options{})
+	forbidE015 := 0
+	for _, d := range forbidRes.Diagnostics {
+		if d.Code == borrowck.ErrForbiddenInlineDirective && d.Severity == "error" {
+			forbidE015++
+		}
+	}
+	if forbidE015 != 3 {
+		t.Fatalf("expected all 3 directives forbidden under irreversible inline_directives=forbid, got %d (%+v)", forbidE015, forbidRes.Diagnostics)
+	}
+
+	// 4. Warn mode emits non-fatal warning[E015] diagnostics.
+	regWarn, err := schema.DefaultRegistry()
+	if err != nil {
+		t.Fatalf("DefaultRegistry: %v", err)
+	}
+	if err := regWarn.LoadTOMLBytes([]byte(`
+version = "1"
+[[policies]]
+paths = ["github.com/acme/app/**"]
+mode = "standard"
+inline_directives = "warn"
+allow_inline_directives = ["lifetime"]
+`)); err != nil {
+		t.Fatal(err)
+	}
+	warnRes := analyzer.CheckPackage(lp, regWarn, borrowck.Options{})
+	warnCount := 0
+	for _, d := range warnRes.Diagnostics {
+		if d.Code == borrowck.ErrForbiddenInlineDirective {
+			if d.Severity != "warning" {
+				t.Errorf("expected warning severity in warn mode, got %+v", d)
+			}
+			warnCount++
+		}
+	}
+	if warnCount != 2 {
+		t.Fatalf("expected 2 E015 warnings (SneakyCopy + SneakyLifetime), got %d (%+v)", warnCount, warnRes.Diagnostics)
+	}
+}
+
