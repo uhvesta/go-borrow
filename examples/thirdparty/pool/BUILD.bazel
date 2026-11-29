@@ -1,0 +1,23 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+exports_files(["pool.borrow.toml"])
+
+go_library(
+    name = "pool",
+    srcs = ["pool.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/thirdparty/pool",
+    visibility = ["//visibility:public"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

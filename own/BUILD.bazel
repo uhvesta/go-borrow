@@ -12,3 +12,16 @@ go_test(
     srcs = ["own_test.go"],
     embed = [":own"],
 )
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

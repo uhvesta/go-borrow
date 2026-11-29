@@ -1,0 +1,36 @@
+load("@rules_go//go:def.bzl", "go_test")
+
+filegroup(
+    name = "workspace_srcs",
+    srcs = [
+        "go.mod",
+        "//borrowck:srcs",
+        "//cmd/go-borrow:srcs",
+        "//examples/demo:srcs",
+        "//examples/kvstore:srcs",
+        "//examples/thirdparty/pool:srcs",
+        "//ir:srcs",
+        "//loader:srcs",
+        "//own:srcs",
+        "//schema:srcs",
+    ],
+    visibility = ["//visibility:public"],
+)
+
+go_test(
+    name = "checker_test",
+    srcs = ["checker_test.go"],
+    data = [
+        ":workspace_srcs",
+        "@rules_go//go",
+    ],
+    env = {
+        "GO_BORROW_GO_BIN": "$(rootpath @rules_go//go)",
+    },
+    deps = [
+        "//borrowck",
+        "//ir",
+        "//loader",
+        "//schema",
+    ],
+)

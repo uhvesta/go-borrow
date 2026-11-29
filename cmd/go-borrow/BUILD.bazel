@@ -18,3 +18,16 @@ go_binary(
     embed = [":go-borrow_lib"],
     visibility = ["//visibility:public"],
 )
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

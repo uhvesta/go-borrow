@@ -10,5 +10,25 @@ go_library(
 go_test(
     name = "loader_test",
     srcs = ["loader_test.go"],
+    data = [
+        "//:workspace_srcs",
+        "@rules_go//go",
+    ],
     embed = [":loader"],
+    env = {
+        "GO_BORROW_GO_BIN": "$(rootpath @rules_go//go)",
+    },
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
 )

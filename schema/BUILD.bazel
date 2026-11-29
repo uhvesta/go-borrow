@@ -17,3 +17,16 @@ go_test(
     srcs = ["schema_test.go"],
     embed = [":schema"],
 )
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

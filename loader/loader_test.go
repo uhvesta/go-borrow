@@ -2,7 +2,9 @@ package loader
 
 import (
 	"go/token"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -84,10 +86,7 @@ func UseOwn() string {
 }
 
 func TestLoadPackagesIR(t *testing.T) {
-	rootDir, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("resolve root dir: %v", err)
-	}
+	rootDir := workspaceRootForTest(t)
 
 	pkgs, err := LoadPackages(rootDir, []string{"github.com/uhvesta/go-borrow/ir"})
 	if err != nil {
@@ -116,10 +115,7 @@ func TestLoadPackagesIR(t *testing.T) {
 }
 
 func TestLoadPackagesWildcard(t *testing.T) {
-	rootDir, err := filepath.Abs("..")
-	if err != nil {
-		t.Fatalf("resolve root dir: %v", err)
-	}
+	rootDir := workspaceRootForTest(t)
 
 	pkgs, err := LoadPackages(rootDir, []string{"./..."})
 	if err != nil {
@@ -142,4 +138,50 @@ func TestLoadPackagesWildcard(t *testing.T) {
 			t.Errorf("expected package %q in loaded packages, got %v", want, found)
 		}
 	}
+}
+
+func workspaceRootForTest(t *testing.T) string {
+	t.Helper()
+	rootDir, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatalf("resolve root dir: %v", err)
+	}
+	// Inside Bazel's runfiles sandbox, go:embed targets are symlinks which
+	// `go list` rejects as irregular files; materialize regular files when needed.
+	if fi, lerr := os.Lstat(filepath.Join(rootDir, "schema", "stdlib.borrow.toml")); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		dstRoot := t.TempDir()
+		walkErr := filepath.WalkDir(rootDir, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(rootDir, path)
+			if err != nil || rel == "." {
+				return err
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), "bazel-") || d.Name() == ".git" {
+					return filepath.SkipDir
+				}
+				return os.MkdirAll(filepath.Join(dstRoot, rel), 0o755)
+			}
+			ext := filepath.Ext(d.Name())
+			if d.Name() != "go.mod" && ext != ".go" && ext != ".toml" && ext != ".yaml" && ext != ".yml" {
+				return nil
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			dst := filepath.Join(dstRoot, rel)
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(dst, data, 0o644)
+		})
+		if walkErr != nil {
+			t.Fatalf("materialize workspace: %v", walkErr)
+		}
+		return dstRoot
+	}
+	return rootDir
 }

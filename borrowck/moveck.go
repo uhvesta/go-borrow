@@ -505,7 +505,7 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 		if opts.StrictDrops {
 			if _, isRet := b.Term.(*ir.TermReturn); isRet {
 				for _, l := range fn.Locals {
-					if !l.MustDrop || seenLeakLocal[l.ID] {
+					if !l.MustDrop || l.IsParam || seenLeakLocal[l.ID] {
 						continue
 					}
 					if isLocalInit(cur, l.ID) && !cur.deferredDrop[l.ID] {

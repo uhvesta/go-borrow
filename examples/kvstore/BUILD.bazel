@@ -1,0 +1,28 @@
+load("@rules_go//go:def.bzl", "go_library", "go_test")
+
+go_library(
+    name = "kvstore",
+    srcs = ["kvstore.go"],
+    importpath = "github.com/uhvesta/go-borrow/examples/kvstore",
+    visibility = ["//visibility:public"],
+    deps = ["//own"],
+)
+
+go_test(
+    name = "kvstore_test",
+    srcs = ["kvstore_test.go"],
+    embed = [":kvstore"],
+)
+
+filegroup(
+    name = "srcs",
+    srcs = glob(
+        [
+            "*.go",
+            "*.toml",
+            "*.yaml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)

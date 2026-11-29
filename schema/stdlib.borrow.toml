@@ -390,19 +390,19 @@ returns = ["owned", "copy"]
 # ==============================================================================
 # sync
 # ==============================================================================
-# Synchronization primitives must not be copied after first use.
+# Synchronization primitives are thread-safe handles designed to be shared across goroutines.
 
 [packages.sync.types.Mutex]
-mode = "owned"
-doc = "Mutual exclusion lock; must not be copied after first use."
+mode = "shared"
+doc = "Mutual exclusion lock; thread-safe when shared by pointer across goroutines."
 
 [packages.sync.types.RWMutex]
-mode = "owned"
-doc = "Reader/writer mutual exclusion lock; must not be copied after first use."
+mode = "shared"
+doc = "Reader/writer mutual exclusion lock; thread-safe when shared by pointer across goroutines."
 
 [packages.sync.types.WaitGroup]
-mode = "owned"
-doc = "Waits for a collection of goroutines to finish; must not be copied after first use."
+mode = "shared"
+doc = "Waits for a collection of goroutines to finish; thread-safe when shared by pointer across goroutines."
 
 [packages.sync.methods."(*Mutex).Lock"]
 receiver = "mut"

@@ -1,0 +1,46 @@
+# Author-shipped retroactive ownership and borrowing schema for the simulated
+# third-party connection pool package.
+
+version = "1"
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".types.Pool]
+mode = "shared"
+doc = "Thread-safe connection pool handle; safe for concurrent use across goroutines."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".types.Conn]
+mode = "owned"
+must_drop = true
+drop_methods = ["Release"]
+doc = "Exclusively leased connection; must be released back to the pool before leaving scope."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".functions.NewPool]
+params = ["copy"]
+returns = ["shared"]
+doc = "Creates a new thread-safe connection pool."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".methods."(*Pool).Acquire"]
+receiver = "ref"
+returns = ["owned", "copy"]
+doc = "Acquires an owned *Conn from the pool."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".methods."(*Conn).Query"]
+receiver = "ref"
+params = ["copy"]
+returns = ["copy", "copy"]
+doc = "Executes a read-only query using a shared borrow of the connection."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".methods."(*Conn).Exec"]
+receiver = "mut"
+params = ["copy"]
+returns = ["copy"]
+doc = "Executes a mutating command requiring exclusive mutable access to the connection."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".methods."(*Conn).Release"]
+receiver = "move"
+returns = ["copy"]
+doc = "Consumes the connection and returns it to the pool."
+
+[packages."github.com/uhvesta/go-borrow/examples/thirdparty/pool".methods."(*Conn).Buffer"]
+receiver = "ref"
+returns = [{ mode = "ref", borrows_from = "receiver" }]
+doc = "Returns a byte slice borrowing from the connection's internal buffer."

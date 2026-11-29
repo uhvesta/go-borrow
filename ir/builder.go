@@ -46,12 +46,13 @@ func BuildFunc(fset *token.FileSet, decl *ast.FuncDecl, info *types.Info, reg *s
 	name := funcName(decl)
 	fn := NewFunction(name, decl.Pos(), fset)
 	b := &builder{
-		fn:   fn,
-		fset: fset,
-		info: info,
-		reg:  reg,
-		cur:  fn.Entry,
-		vars: make(map[*types.Var]LocalID),
+		fn:        fn,
+		fset:      fset,
+		info:      info,
+		reg:       reg,
+		cur:       fn.Entry,
+		vars:      make(map[*types.Var]LocalID),
+		errGuards: make(map[LocalID][]LocalID),
 	}
 
 	// Register receiver, parameters, and named result variables.
@@ -232,6 +233,7 @@ type builder struct {
 	targets      []branchTarget
 	fallthroughB BlockID // target block for `fallthrough` inside a switch case (-1 if none)
 	tempIdx      int
+	errGuards    map[LocalID][]LocalID // error local -> must-drop resources guarded by err != nil
 }
 
 func (b *builder) curBlock() *BasicBlock {
@@ -581,6 +583,9 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 		if len(lhsPlace.Projections) > 0 {
 			// Struct field, deref, or slice/map index write: s.A = v or sl[i] = v.
 			b.lowerValueArg(rhs, "assign")
+			if lhsPlace.Projections[len(lhsPlace.Projections)-1].Kind == ProjField {
+				b.emit(&StmtInit{Target: lhsPlace, Pos: s.Pos()})
+			}
 			b.emit(&StmtWrite{Place: lhsPlace, Pos: s.Pos()})
 			continue
 		}
@@ -592,6 +597,7 @@ func (b *builder) lowerMultiRHS(rhs ast.Expr, targets []*Place, pos token.Pos) {
 	rhs = unwrapParens(rhs)
 	if call, ok := rhs.(*ast.CallExpr); ok {
 		b.lowerCall(call, targets)
+		b.recordErrGuards(targets)
 		return
 	}
 	// Comma-ok expressions (map index, type assertion, channel recv).
@@ -601,6 +607,40 @@ func (b *builder) lowerMultiRHS(rhs ast.Expr, targets []*Place, pos token.Pos) {
 			b.emit(&StmtInit{Target: *t, Pos: pos})
 		}
 	}
+}
+
+func (b *builder) recordErrGuards(targets []*Place) {
+	var errIDs []LocalID
+	var mustDropIDs []LocalID
+	for _, t := range targets {
+		if t == nil || len(t.Projections) > 0 {
+			continue
+		}
+		loc := b.fn.Locals[t.Base]
+		if loc.MustDrop {
+			mustDropIDs = append(mustDropIDs, t.Base)
+		}
+		if isErrorType(loc.Type) {
+			errIDs = append(errIDs, t.Base)
+		}
+	}
+	if len(errIDs) == 0 || len(mustDropIDs) == 0 {
+		return
+	}
+	for _, errID := range errIDs {
+		b.errGuards[errID] = append([]LocalID(nil), mustDropIDs...)
+	}
+}
+
+func isErrorType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	errObj := types.Universe.Lookup("error")
+	if errObj == nil {
+		return false
+	}
+	return types.Identical(t, errObj.Type())
 }
 
 func (b *builder) lowerIndexSubexprs(expr ast.Expr) {
@@ -713,17 +753,29 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 	thenBB := b.fn.NewBlock("if.then")
 	afterBB := b.fn.NewBlock("if.after")
 
+	guarded, errOnThen := b.matchErrGuard(s.Cond)
+
 	if s.Else != nil {
 		elseBB := b.fn.NewBlock("if.else")
 		b.terminate(&TermBranch{True: thenBB, False: elseBB})
 
 		b.cur = thenBB
+		if errOnThen {
+			for _, resID := range guarded {
+				b.emit(&StmtDrop{Place: LocalPlace(resID), Explicit: false, Reason: "unacquired on error path", Pos: s.Pos()})
+			}
+		}
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 
 		b.cur = elseBB
+		if len(guarded) > 0 && !errOnThen {
+			for _, resID := range guarded {
+				b.emit(&StmtDrop{Place: LocalPlace(resID), Explicit: false, Reason: "unacquired on error path", Pos: s.Pos()})
+			}
+		}
 		b.lowerStmt(s.Else, "")
 		if !b.isTerminated() {
 			b.terminate(&TermGoto{Target: afterBB})
@@ -732,6 +784,11 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 		b.terminate(&TermBranch{True: thenBB, False: afterBB})
 
 		b.cur = thenBB
+		if errOnThen {
+			for _, resID := range guarded {
+				b.emit(&StmtDrop{Place: LocalPlace(resID), Explicit: false, Reason: "unacquired on error path", Pos: s.Pos()})
+			}
+		}
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
 			b.terminate(&TermGoto{Target: afterBB})
@@ -739,6 +796,38 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 	}
 
 	b.cur = afterBB
+}
+
+// matchErrGuard checks whether cond is `err != nil` (returns guarded, true) or
+// `err == nil` (returns guarded, false) for an error local guarding MustDrop resources.
+func (b *builder) matchErrGuard(cond ast.Expr) ([]LocalID, bool) {
+	bin, ok := unwrapParens(cond).(*ast.BinaryExpr)
+	if !ok || (bin.Op != token.NEQ && bin.Op != token.EQL) {
+		return nil, false
+	}
+	var errIdent *ast.Ident
+	if isNilIdent(bin.Y) {
+		errIdent, _ = unwrapParens(bin.X).(*ast.Ident)
+	} else if isNilIdent(bin.X) {
+		errIdent, _ = unwrapParens(bin.Y).(*ast.Ident)
+	}
+	if errIdent == nil {
+		return nil, false
+	}
+	p, ok := b.placeOf(errIdent)
+	if !ok || len(p.Projections) > 0 {
+		return nil, false
+	}
+	guarded := b.errGuards[p.Base]
+	if len(guarded) == 0 {
+		return nil, false
+	}
+	return guarded, bin.Op == token.NEQ
+}
+
+func isNilIdent(e ast.Expr) bool {
+	id, ok := unwrapParens(e).(*ast.Ident)
+	return ok && id.Name == "nil"
 }
 
 func (b *builder) lowerForStmt(s *ast.ForStmt, label string) {
