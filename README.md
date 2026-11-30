@@ -1,5 +1,8 @@
 # go-borrow
 
+> [!WARNING]
+> This is an experiment, not a tool you should adopt. The checker has known gaps and will miss real bugs. Even with no gaps, it wouldn't be worth using: in Rust, borrow checking pays for itself because it lets the compiler drop the garbage collector and runtime checks. Go still has its GC and runtime, so you get none of that performance. What's left is a partial correctness guarantee, and that doesn't justify the extra annotations and friction.
+
 go-borrow is a static ownership and borrow checker for standard Go.
 
 It reports use-after-move and double moves, borrow conflicts under non-lexical lifetimes (NLL), aliasing-XOR-mutation violations, leaked `must_drop` resources (such as unclosed files), and borrows that escape into goroutines. Mark ownership in your own code with the generic `own.*` types. For the standard library and third-party packages, describe ownership in TOML or YAML schemas, so their source stays unchanged. The checker lowers Go source into a control-flow-graph IR and runs dataflow passes over it. It runs alongside the stock Go toolchain without forking the compiler or modifying the runtime.
@@ -159,4 +162,4 @@ To run the checker on this repository:
 
 ## Acknowledgements
 
-go-borrow takes inspiration from [borrIR](https://github.com/fzakaria/borrir), an affine ownership and NLL borrow checker for raw LLVM IR with rustc-style diagnostics.
+Inspired by [borrIR](https://github.com/fzakaria/borrir).
