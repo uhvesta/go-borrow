@@ -17,27 +17,54 @@ package main
 import (
 	"fmt"
 	"os"
-
-	"github.com/uhvesta/go-borrow/own"
+	"sync"
 )
 
-type Config struct{ Port int }
+type Counter struct{ Hits int }
+
+func countHits() int {
+	c := &Counter{}
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.Hits++
+		}()
+	}
+	wg.Wait()
+	return c.Hits
+}
+
+func readSize(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	f.Close()
+	return info.Size(), nil
+}
+
+func loadConfig(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	var buf [64]byte
+	_, err = f.Read(buf[:])
+	return err
+}
 
 func main() {
-	cfg := own.New(Config{Port: 8080})
-	r := cfg.Borrow()
-	m := cfg.BorrowMut()
-	m.Ptr().Port = 9090
-	fmt.Println(r.Deref().Port)
-
-	moved := own.Move(cfg)
-	fmt.Println(cfg.Get().Port, moved.Get().Port)
-
-	f, err := os.Open("config.json")
-	if err != nil {
-		return
-	}
-	_ = f
+	fmt.Println("hits:", countHits())
+	fmt.Println(readSize("config.json"))
+	fmt.Println(loadConfig("config.json"))
 }
 ```
 
@@ -45,37 +72,32 @@ This program compiles with `go build`. go-borrow rejects it with inline diagnost
 
 ```console
 $ go-borrow -strict-drops ./...
-error[E003]: cannot borrow "cfg" as mutable because it is also borrowed as immutable
-  --> main.go:15:7
+error[E009]: cannot mutate unowned pointer/slice/map "c" in goroutine while still used after spawn; wrap shared mutable state in own.Mutex[T] or own.RWMutex[T]
+  --> main.go:16:3
    |
-14 |     r := cfg.Borrow()
-   |          ------------ immutable borrow created here
-15 |     m := cfg.BorrowMut()
-   |          ^^^^^^^^^^^^^^^ cannot borrow "cfg" as mutable because it is also borrowed as immutable
-17 |     fmt.Println(r.Deref().Port)
-   |                 --------- borrow later used here
+16 |         go func() {
+   |         ^^ cannot mutate unowned pointer/slice/map "c" in goroutine while still used after spawn; wrap shared mutable state in own.Mutex[T] or own.RWMutex[T]
+   |         -- value later used here
    |
 
-error[E001]: use of moved value "cfg"
-  --> main.go:20:14
+error[E002]: cannot drop "f": a deferred drop is already scheduled
+  --> main.go:36:2
    |
-19 |     moved := own.Move(cfg)
-   |              ------------- value moved here
-20 |     fmt.Println(cfg.Get().Port, moved.Get().Port)
-   |                 ^^^^^^^^^ use of moved value "cfg"
+36 |     f.Close()
+   |     ^^^^^^^^^ cannot drop "f": a deferred drop is already scheduled
    |
 
 error[E008]: owned resource "f" must be closed, dropped, moved, or returned on every exit path
-  --> main.go:22:2
+  --> main.go:41:2
    |
-22 |     f, err := os.Open("config.json")
+41 |     f, err := os.Open(path)
    |     ^ owned resource "f" must be closed, dropped, moved, or returned on every exit path
    |
 ```
 
 The checker prints absolute file paths. They are shortened here.
 
-`os.File` needs no annotation. Its ownership contract comes from the built-in stdlib schema.
+None of these functions need `own.*` annotations. `*os.File`'s contract comes from the built-in stdlib schema, and unsynchronized pointer writes across goroutines are checked directly.
 
 ## Install
 

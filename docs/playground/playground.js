@@ -205,7 +205,7 @@ function mount(root) {
       <label class="gb-field">Example
         <select class="gb-example">${EXAMPLES.map((e, i) => `<option value="${i}">${e.title}</option>`).join("")}</select>
       </label>
-      <label class="gb-field gb-check"><input type="checkbox" class="gb-strict"> Strict drops (E008)</label>
+      <label class="gb-field gb-check"><input type="checkbox" class="gb-strict" checked> Strict drops (E008)</label>
       <span class="gb-spacer"></span>
       <button type="button" class="md-button gb-clear" title="Replace the code with an empty program">Clear</button>
       <button type="button" class="md-button gb-share" title="Copy a link to this code">Share</button>
@@ -406,7 +406,7 @@ function mount(root) {
   const loadExample = async (i) => {
     const ex = EXAMPLES[i];
     $(".gb-example").value = String(i);
-    $(".gb-strict").checked = !!ex.strict;
+    $(".gb-strict").checked = ex.strict !== false;
     if (ex.src !== undefined) {
       setDoc(ex.src);
       return;
@@ -428,7 +428,7 @@ function mount(root) {
   $(".gb-checkbtn").addEventListener("click", () => checkNow(view));
   $(".gb-runbtn").addEventListener("click", () => toggleRun());
   $(".gb-share").addEventListener("click", async () => {
-    const strict = $(".gb-strict").checked ? "&strict=1" : "";
+    const strict = $(".gb-strict").checked ? "&strict=1" : "&strict=0";
     const url = `${location.origin}${location.pathname}#code=${encodeShare(view.state.doc.toString())}${strict}`;
     history.replaceState(null, "", url);
     try {
@@ -443,7 +443,7 @@ function mount(root) {
   const params = new URLSearchParams(location.hash.slice(1));
   const shared = params.get("code") && decodeShare(params.get("code"));
   if (shared) {
-    $(".gb-strict").checked = params.get("strict") === "1";
+    $(".gb-strict").checked = params.has("strict") ? params.get("strict") === "1" : true;
     setDoc(shared);
   } else {
     loadExample(0);
