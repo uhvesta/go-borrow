@@ -1,6 +1,7 @@
 ---
 hide:
   - toc
+disclaimer: false
 ---
 
 # Playground
