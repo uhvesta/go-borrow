@@ -148,11 +148,37 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 			orig[s.LoanID] = struct{}{}
 			st.issuedLoans[s.LoanID] = struct{}{}
 		}
+		// P93 / P110: When DerefInner unwraps Ref[Ref[T]].Deref() or Mut[Ref[T]].Deref()
+		// (i.e. s.Source itself is a KindRef/KindMut), strip the entire outer reborrow
+		// chain targeting the holder (e.g. rr2 -> rr -> h) without stripping inner loans
+		// wrapped inside h (e.g. h := own.New(x.Borrow())). When s.Source is KindOwned
+		// (`box.Get()` on `Own[Ref[T]]`), preserve all inner loans directly.
+		var derefOuterTargets map[ir.LocalID]bool
+		if s.DerefInner && int(s.Source) >= 0 && int(s.Source) < len(fn.Locals) &&
+			(fn.Locals[s.Source].Kind == ir.KindRef || fn.Locals[s.Source].Kind == ir.KindMut) {
+			derefOuterTargets = map[ir.LocalID]bool{s.Source: true}
+			for changed := true; changed; {
+				changed = false
+				for id := range st.origins[s.Source] {
+					if int(id) < 0 || int(id) >= len(fn.Loans) {
+						continue
+					}
+					loan := fn.Loans[id]
+					if derefOuterTargets[loan.Target] {
+						bBase := loan.Borrowed.Base
+						if int(bBase) >= 0 && int(bBase) < len(fn.Locals) {
+							bk := fn.Locals[bBase].Kind
+							if (bk == ir.KindRef || bk == ir.KindMut) && !derefOuterTargets[bBase] {
+								derefOuterTargets[bBase] = true
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
 		for id := range st.origins[s.Source] {
-			if s.DerefInner && int(id) >= 0 && int(id) < len(fn.Loans) && fn.Loans[id].Target == s.Source {
-				// P93: Copying an immutable Ref[T] out of Ref[Ref[T]]/Mut[Ref[T]]
-				// unwraps the inner borrow origins without tying Target to the
-				// outer borrow of the local holder itself.
+			if s.DerefInner && int(id) >= 0 && int(id) < len(fn.Loans) && derefOuterTargets[fn.Loans[id].Target] {
 				continue
 			}
 			orig[id] = struct{}{}
@@ -184,10 +210,48 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		} else {
 			delete(st.paramOrigins, s.Target)
 		}
+		// P96: When writing a borrow through a mutable reference (e.g. `m.Set(x.Borrow())`
+		// where `m := o.BorrowMut()`), also propagate `s.Source`'s borrow origins into
+		// every owner local borrowed by `s.Target` so `o` retains `x`'s loan after `m` dies.
+		if s.WriteThrough && len(st.origins[s.Source]) > 0 {
+			for lid := range st.origins[s.Target] {
+				if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+					continue
+				}
+				owner := fn.Loans[lid].Borrowed.Base
+				if owner == s.Target || int(owner) < 0 || int(owner) >= len(fn.Locals) {
+					continue
+				}
+				if st.origins[owner] == nil {
+					st.origins[owner] = make(map[ir.LoanID]struct{})
+				}
+				for srcLid := range st.origins[s.Source] {
+					st.origins[owner][srcLid] = struct{}{}
+				}
+				if len(st.paramOrigins[s.Source]) > 0 {
+					if st.paramOrigins[owner] == nil {
+						st.paramOrigins[owner] = make(map[ir.LocalID]struct{})
+					}
+					for pid := range st.paramOrigins[s.Source] {
+						st.paramOrigins[owner][pid] = struct{}{}
+					}
+				}
+			}
+		}
 	case *ir.StmtAssign:
 		if !s.InitOnly {
 			if srcOrig := st.origins[s.Source.Base]; len(srcOrig) > 0 {
-				st.origins[s.Target.Base] = copyLoanSet(srcOrig)
+				if len(s.Target.Projections) > 0 && len(st.origins[s.Target.Base]) > 0 {
+					// P97: Writing to a projected field/alias (`h.$alias = b`) must merge
+					// origins into `h` rather than overwriting sibling field borrows.
+					merged := copyLoanSet(st.origins[s.Target.Base])
+					for lid := range srcOrig {
+						merged[lid] = struct{}{}
+					}
+					st.origins[s.Target.Base] = merged
+				} else {
+					st.origins[s.Target.Base] = copyLoanSet(srcOrig)
+				}
 				if s.IsMove && len(s.Source.Projections) == 0 && s.Source.Base != s.Target.Base {
 					delete(st.origins, s.Source.Base)
 				}
@@ -195,7 +259,15 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 				delete(st.origins, s.Target.Base)
 			}
 			if srcPO := st.paramOrigins[s.Source.Base]; len(srcPO) > 0 {
-				st.paramOrigins[s.Target.Base] = copyLocalSet(srcPO)
+				if len(s.Target.Projections) > 0 && len(st.paramOrigins[s.Target.Base]) > 0 {
+					merged := copyLocalSet(st.paramOrigins[s.Target.Base])
+					for pid := range srcPO {
+						merged[pid] = struct{}{}
+					}
+					st.paramOrigins[s.Target.Base] = merged
+				} else {
+					st.paramOrigins[s.Target.Base] = copyLocalSet(srcPO)
+				}
 				if s.IsMove && len(s.Source.Projections) == 0 && s.Source.Base != s.Target.Base {
 					delete(st.paramOrigins, s.Source.Base)
 				}
@@ -218,7 +290,20 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 	case *ir.StmtStorageDead:
 		delete(st.origins, s.Local)
 		delete(st.paramOrigins, s.Local)
-		killLoansOfBase(st, fn, s.Local)
+		// P100: Do not kill loans of s.Local that are still referenced by another
+		// live outer local (e.g. loop-local `x` borrowed by outer `r` and mutated
+		// via outer closure/method value after loop exit).
+		referenced := make(map[ir.LoanID]bool)
+		for _, lids := range st.origins {
+			for lid := range lids {
+				referenced[lid] = true
+			}
+		}
+		for lid := range st.issuedLoans {
+			if int(lid) >= 0 && int(lid) < len(fn.Loans) && fn.Loans[lid].Borrowed.Base == s.Local && !referenced[lid] {
+				delete(st.issuedLoans, lid)
+			}
+		}
 	}
 }
 
@@ -502,6 +587,64 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 							break
 						}
 					}
+					// P95: Storing a borrow of a local variable (or consumed owned param)
+					// into a mutable out-parameter (`dst.Set(local.Borrow())`, `dst[0] = ...`,
+					// `*dst = ...`, `v.R = ...`) escapes past function return.
+					if s.WriteThrough && int(s.Target) >= 0 && int(s.Target) < len(fn.Locals) {
+						escapesToParam := fn.Locals[s.Target].IsParam
+						if !escapesToParam {
+							for lid := range cur.origins[s.Target] {
+								if int(lid) >= 0 && int(lid) < len(fn.Loans) {
+									ob := fn.Loans[lid].Borrowed.Base
+									if int(ob) >= 0 && int(ob) < len(fn.Locals) && fn.Locals[ob].IsParam && !isConsumedOwnedParam(fn.Locals[ob]) {
+										escapesToParam = true
+										break
+									}
+								}
+							}
+						}
+						if escapesToParam {
+							srcOrig := cur.origins[s.Source]
+							if len(srcOrig) > 0 {
+								lids := make([]ir.LoanID, 0, len(srcOrig))
+								for lid := range srcOrig {
+									lids = append(lids, lid)
+								}
+								sort.Slice(lids, func(i, j int) bool { return lids[i] < lids[j] })
+								for _, lid := range lids {
+									if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+										continue
+									}
+									loan := fn.Loans[lid]
+									if int(loan.Borrowed.Base) < 0 || int(loan.Borrowed.Base) >= len(fn.Locals) {
+										continue
+									}
+									borrowedLocal := fn.Locals[loan.Borrowed.Base]
+									if reborrowLoans[lid] && (borrowedLocal.Kind == ir.KindRef || borrowedLocal.Kind == ir.KindMut) {
+										continue
+									}
+									if !borrowedLocal.IsParam || isConsumedOwnedParam(borrowedLocal) {
+										var notes []Note
+										if loan.Pos.IsValid() {
+											notes = append(notes, Note{
+												Pos:     loan.Pos,
+												Message: "borrow created here",
+											})
+										}
+										emit(Diagnostic{
+											Code:     ErrDanglingBorrow,
+											Severity: "error",
+											Pos:      s.Pos,
+											FuncName: fn.Name,
+											Message:  fmt.Sprintf("cannot store borrow of local variable %q into parameter %q", loan.Borrowed.Format(fn), fn.Locals[s.Target].Name),
+											Notes:    notes,
+										})
+										break
+									}
+								}
+							}
+						}
+					}
 				}
 
 			case *ir.StmtWrite:
@@ -705,8 +848,16 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 							}
 						}
 					}
+					// P107: Skip base-local borrow origins when returning a projected
+					// field that cannot itself hold a borrow (e.g. `return m.Owned`).
+					skipProjOrig := false
+					if len(v.Projections) > 0 {
+						if ft := ir.ResolvePlaceType(fn, v); ft != nil && !ir.TypeCanHoldBorrow(ft) {
+							skipProjOrig = true
+						}
+					}
 					orig := cur.origins[v.Base]
-					if len(orig) > 0 {
+					if !skipProjOrig && len(orig) > 0 {
 						lids := make([]ir.LoanID, 0, len(orig))
 						for lid := range orig {
 							lids = append(lids, lid)
@@ -828,10 +979,19 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 						continue
 					}
 					local := fn.Locals[capPlace.Base]
-					// P47: Any local holding active borrow origins (including
+					// P47 / P107: Any local holding active borrow origins (including
 					// `own.Shared[own.Ref[T]]` or `own.Own[own.Ref[T]]`) cannot
 					// escape to a goroutine, channel, Mutex, or package global.
-					holdsBorrow := local.Kind == ir.KindRef || local.Kind == ir.KindMut || len(cur.origins[capPlace.Base]) > 0
+					// For projected field captures (`go consumeOwn(m.Owned)`), only
+					// inspect base borrow origins if the projected field can carry a borrow.
+					holdsBorrow := false
+					if len(capPlace.Projections) > 0 {
+						if ft := ir.ResolvePlaceType(fn, capPlace); ft != nil && ir.TypeCanHoldBorrow(ft) {
+							holdsBorrow = local.Kind == ir.KindRef || local.Kind == ir.KindMut || len(cur.origins[capPlace.Base]) > 0
+						}
+					} else {
+						holdsBorrow = local.Kind == ir.KindRef || local.Kind == ir.KindMut || len(cur.origins[capPlace.Base]) > 0
+					}
 					if holdsBorrow {
 						code := ErrGoroutineBorrowEscape
 						msg := fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn))
@@ -952,9 +1112,11 @@ func isConsumedOwnedParam(l ir.Local) bool {
 	return true
 }
 
-// isBorrowedOwnPointer reports whether place p is a raw pointer (e.g. `p := &x`
-// of type `*own.Own[T]`) borrowing an owned place of matching element type, so
-// moving or dropping through `p` would destroy `x` behind the borrow (P71).
+// isBorrowedOwnPointer reports whether place p is a borrowed `*own.Own[T]`
+// pointer — either a local borrow `p := &x` (P71) or a non-move `*own.Own[T]`
+// function / `own.WithMut` callback parameter (P104) — so moving or dropping
+// through `p` would destroy the caller's or outer owner behind the borrow.
+// Plain pointers like `p := &y` (`*int`) return false (P105).
 func isBorrowedOwnPointer(fn *ir.Function, st loanState, p ir.Place) bool {
 	if len(p.Projections) != 0 || int(p.Base) < 0 || int(p.Base) >= len(fn.Locals) {
 		return false
@@ -967,11 +1129,20 @@ func isBorrowedOwnPointer(fn *ir.Function, st loanState, p ir.Place) bool {
 	if !isPtr {
 		return false
 	}
+	elemType := types.Unalias(ptr.Elem())
+	// P105: Only apply to pointers whose pointee is a move-only `own.Own[T]`.
+	if !ir.IsOwnType(elemType) {
+		return false
+	}
+	// P104: Any `*own.Own[T]` parameter (unless explicitly annotated mode="move")
+	// or `own.WithMut` / `own.WithMutDo` callback parameter borrows the caller's Own.
+	if baseLocal.IsParam && !baseLocal.ConsumedParam {
+		return true
+	}
 	orig := st.origins[p.Base]
 	if len(orig) == 0 {
 		return false
 	}
-	elemType := types.Unalias(ptr.Elem())
 	for lid := range orig {
 		if int(lid) < 0 || int(lid) >= len(fn.Loans) {
 			continue

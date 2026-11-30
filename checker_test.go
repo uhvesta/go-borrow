@@ -5517,6 +5517,532 @@ func P93_AddrOfScalarFieldOnViewStruct() int {
 `
 		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
 	})
+
+	t.Run("Run5_P94_to_P104_And_Evidence_FalseNegatives", func(t *testing.T) {
+		bad := `package probe
+
+import (
+	"bytes"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type OwnedBox struct{ V own.Own[[]int] }
+func (b OwnedBox) Consume() { b.V.Drop() }
+func (b OwnedBox) Take() []int { return b.V.IntoInner() }
+
+type HolderBuf struct {
+	A own.Ref[int]
+	B []byte
+}
+
+type MixedOwned struct {
+	Owned    own.Own[[]int]
+	Borrowed own.Ref[int]
+}
+
+type MixedInt struct {
+	Owned    own.Own[int]
+	Borrowed own.Ref[int]
+}
+
+func unwrapSharedRef(s own.Shared[own.Ref[int]]) own.Ref[int] { return s.Deref() }
+func unwrapOwnRef(o own.Own[own.Ref[int]]) own.Ref[int]       { return o.IntoInner() }
+func unwrapMixedRef(m MixedInt) own.Ref[int]                  { return m.Borrowed }
+
+type PairOwn struct {
+	A own.Own[int]
+	B own.Own[int]
+}
+
+func drainTwiceGen[T any](xs []T) (T, T) {
+	var a, b T
+	for _, x := range xs {
+		a = x
+	}
+	for _, x := range xs {
+		b = x
+	}
+	return a, b
+}
+
+type WrapGen[T any] struct{ V T }
+
+func copyWrapSliceGen[T any](dst, src []WrapGen[T]) ([]WrapGen[T], []WrapGen[T]) {
+	copy(dst, src)
+	return dst, src
+}
+
+type DuperIface[T any] interface{ Dup(T) (T, T) }
+type DuperBox[T any] struct{}
+func (DuperBox[T]) Dup(x T) (T, T) { return x, x }
+
+func callOnOwnPtr(fn func(*own.Own[int]), p *own.Own[int]) { fn(p) }
+func idSliceFn(s []int) []int { return s }
+
+type MyMutAlias own.Mut[int]
+
+func P94_ValueMethodDoubleDrop() {
+	b := OwnedBox{V: own.New([]int{1})}
+	b.Consume()
+	b.Consume()
+}
+
+func P94_ValueMethodAliasSlice() int {
+	b := OwnedBox{V: own.New([]int{1})}
+	s1 := b.Take()
+	s2 := b.Take()
+	s1[0] = 42
+	return s2[0]
+}
+
+func P95_StoreLocalInMutParam(dst own.Mut[own.Ref[int]]) {
+	local := own.New(42)
+	dst.Set(local.Borrow())
+}
+
+func P95_StoreLocalInSliceParam(dst []own.Ref[int]) {
+	local := own.New(42)
+	dst[0] = local.Borrow()
+}
+
+func P95_StoreLocalInMapParam(dst map[int]own.Ref[int]) {
+	local := own.New(42)
+	dst[0] = local.Borrow()
+}
+
+func P96_OwnSetBorrowEscape(init own.Ref[int]) own.Own[own.Ref[int]] {
+	o := own.New(init)
+	x := own.New(42)
+	o.Set(x.Borrow())
+	return o
+}
+
+func P96_OwnSetBorrowAlias(init own.Ref[int]) int {
+	o := own.New(init)
+	x := own.New(1)
+	o.Set(x.Borrow())
+	x.Set(99)
+	return o.Get().Deref()
+}
+
+func P96_OwnReplaceBorrowAlias(init own.Ref[int]) int {
+	o := own.New(init)
+	x := own.New(1)
+	_ = o.Replace(x.Borrow())
+	x.Set(99)
+	return o.Get().Deref()
+}
+
+func P96_LocalMutSetBorrowAlias(init own.Ref[int]) int {
+	o := own.New(init)
+	m := o.BorrowMut()
+	x := own.New(1)
+	m.Set(x.Borrow())
+	x.Set(99)
+	return o.Get().Deref()
+}
+
+func P97_LitBufOverwritesOrigin() int {
+	x := own.New(1)
+	var buf bytes.Buffer
+	buf.WriteString("hi")
+	b := buf.Bytes()
+	h := HolderBuf{A: x.Borrow(), B: b}
+	x.Set(99)
+	return h.A.Deref() + len(h.B)
+}
+
+func P97_LitBufEscapesLocalBorrow(buf *bytes.Buffer) HolderBuf {
+	x := own.New(42)
+	b := buf.Bytes()
+	return HolderBuf{A: x.Borrow(), B: b}
+}
+
+func P98_OwnNewMixedDup() int {
+	y := own.New(1)
+	m := MixedOwned{Owned: own.New([]int{1}), Borrowed: y.Borrow()}
+	o1 := own.New(m)
+	o2 := own.New(m)
+	m1 := o1.IntoInner()
+	m2 := o2.IntoInner()
+	s1 := m1.Owned.IntoInner()
+	s2 := m2.Owned.IntoInner()
+	s1[0] = 42
+	return s2[0]
+}
+
+func P98_OwnNewOwnOfRefDup() {
+	x := own.New(1)
+	o := own.New(x.Borrow())
+	a := own.New(o)
+	b := own.New(o)
+	a.Drop()
+	b.Drop()
+}
+
+func P99_UnwrapSharedEscape() own.Ref[int] {
+	x := own.New(42)
+	s := own.NewShared(x.Borrow())
+	return unwrapSharedRef(s)
+}
+
+func P99_UnwrapSharedMutate() int {
+	x := own.New(1)
+	s := own.NewShared(x.Borrow())
+	r := unwrapSharedRef(s)
+	x.Set(99)
+	return r.Deref()
+}
+
+func P99_UnwrapOwnEscape() own.Ref[int] {
+	x := own.New(42)
+	o := own.New(x.Borrow())
+	return unwrapOwnRef(o)
+}
+
+func P99_UnwrapMixedMutate() int {
+	x := own.New(1)
+	m := MixedInt{Owned: own.New(2), Borrowed: x.Borrow()}
+	r := unwrapMixedRef(m)
+	x.Set(99)
+	return r.Deref()
+}
+
+func P100_LoopStorageDeadKillsLoanClosure() int {
+	var r own.Ref[int]
+	var set func(int)
+	for i := 0; i < 1; i++ {
+		x := own.New(1)
+		r = x.Borrow()
+		set = func(v int) { x.Set(v) }
+	}
+	set(99)
+	return r.Deref()
+}
+
+func P100_LoopStorageDeadKillsLoanMethodVal() int {
+	var r own.Ref[int]
+	var set func(int)
+	for i := 0; i < 1; i++ {
+		x := own.New(1)
+		r = x.Borrow()
+		set = x.Set
+	}
+	set(99)
+	return r.Deref()
+}
+
+func P100_LoopStorageDeadDropWhileBorrowed() int {
+	var r own.Ref[int]
+	var drop func()
+	for i := 0; i < 1; i++ {
+		x := own.New(42)
+		r = x.Borrow()
+		drop = x.Drop
+	}
+	drop()
+	return r.Deref()
+}
+
+func P101_DeferFieldDoubleDrop() {
+	p := PairOwn{A: own.New(1), B: own.New(2)}
+	defer p.A.Drop()
+	p.A.Drop()
+	p.B.Drop()
+}
+
+func P101_DeferFieldThenReturn() own.Own[int] {
+	p := PairOwn{A: own.New(1), B: own.New(2)}
+	defer p.A.Drop()
+	p.B.Drop()
+	return p.A
+}
+
+func P101_DeferConditionalDrop(cond bool) {
+	x := own.New(1)
+	defer func() {
+		if cond {
+			x.Drop()
+		}
+	}()
+	x.Drop()
+}
+
+func P101_DeferPtrRecvReassignDoubleDrop() {
+	x := own.New(1)
+	defer x.Drop()
+	x = own.New(42)
+	x.Drop()
+}
+
+func P101_DeferNamedClosureMutatesMoved() own.Mutex[own.Own[[]int]] {
+	x := own.New([]int{1})
+	f := func() { own.WithMutDo(x.BorrowMut(), func(p *[]int) { (*p)[0] = 99 }) }
+	defer f()
+	return own.NewMutex(x)
+}
+
+func P101_DeferNamedClosureNamedReturn() (r own.Ref[int]) {
+	x := own.New(42)
+	f := func() { r = x.Borrow() }
+	defer f()
+	return
+}
+
+func P102_EscapeMutClosureAndOwner() (func(int), own.Own[[]int]) {
+	x := own.New([]int{1})
+	f := func(v int) { own.WithMutDo(x.BorrowMut(), func(p *[]int) { (*p)[0] = v }) }
+	return f, x
+}
+
+func P102_EscapeMutClosureAfterDrop() func(int) {
+	x := own.New(1)
+	f := func(v int) { x.Set(v) }
+	x.Drop()
+	return f
+}
+
+func P102_SendMutClosureOverChan(ch chan func(int)) own.Own[[]int] {
+	x := own.New([]int{1})
+	f := func(v int) { own.WithMutDo(x.BorrowMut(), func(p *[]int) { (*p)[0] = v }) }
+	ch <- f
+	return x
+}
+
+var p102GlobalFn func(int)
+
+func P102_StoreMutClosureInGlobal() own.Own[[]int] {
+	x := own.New([]int{1})
+	p102GlobalFn = func(v int) { own.WithMutDo(x.BorrowMut(), func(p *[]int) { (*p)[0] = v }) }
+	return x
+}
+
+func P103_GenericRangeDup() {
+	xs := []own.Own[[]int]{own.New([]int{1})}
+	a, b := drainTwiceGen(xs)
+	a.Drop()
+	b.Drop()
+}
+
+func P103_GenericCopyWrapDup() {
+	src := []WrapGen[own.Own[[]int]]{{V: own.New([]int{1})}}
+	dst := make([]WrapGen[own.Own[[]int]], 1)
+	dst, src = copyWrapSliceGen(dst, src)
+	src[0].V.Drop()
+	dst[0].V.Drop()
+}
+
+func P103_GenericInterfaceDup() {
+	var d DuperIface[own.Own[[]int]] = DuperBox[own.Own[[]int]]{}
+	a, b := d.Dup(own.New([]int{1}))
+	a.Drop()
+	b.Drop()
+}
+
+func P104_DropParamPtr(p *own.Own[[]int]) {
+	p.Drop()
+}
+
+func P104_IntoInnerParamPtr(p *own.Own[[]int]) []int {
+	return p.IntoInner()
+}
+
+func P104_WithMutDoDropsInnerOwn(m own.Mutex[own.Own[[]int]]) {
+	m.WithLock(func(g own.Mut[own.Own[[]int]]) {
+		own.WithMutDo(g, func(p *own.Own[[]int]) {
+			p.Drop()
+		})
+	})
+}
+
+func EV_P44_PassedMethodExprDoubleDrop() int {
+	x := own.New(42)
+	callOnOwnPtr((*own.Own[int]).Drop, &x)
+	return x.Get()
+}
+
+func EV_P45_CloneNamedFuncAlias() int {
+	x := own.New([]int{1})
+	y := own.Clone(x.Borrow(), idSliceFn)
+	own.WithMutDo(y.BorrowMut(), func(p *[]int) { (*p)[0] = 88 })
+	return own.With(x.Borrow(), func(p *[]int) int { return (*p)[0] })
+}
+
+func EV_P68_DefinedMutParamDup(m MyMutAlias) int {
+	a := m
+	b := m
+	own.Mut[int](a).Set(1)
+	own.Mut[int](b).Set(2)
+	return own.Mut[int](a).Deref()
+}
+`
+		res := checkSource(t, bad, borrowck.Options{StrictDrops: true})
+		byFn := make(map[string]map[string]int)
+		for _, d := range res.diags {
+			base := d.FuncName
+			if idx := strings.IndexByte(base, '$'); idx >= 0 {
+				base = base[:idx]
+			}
+			if byFn[base] == nil {
+				byFn[base] = make(map[string]int)
+			}
+			byFn[base][d.Code]++
+		}
+		for _, fnName := range []string{
+			"P94_ValueMethodDoubleDrop",
+			"P94_ValueMethodAliasSlice",
+			"P95_StoreLocalInMutParam",
+			"P95_StoreLocalInSliceParam",
+			"P95_StoreLocalInMapParam",
+			"P96_OwnSetBorrowEscape",
+			"P96_OwnSetBorrowAlias",
+			"P96_OwnReplaceBorrowAlias",
+			"P96_LocalMutSetBorrowAlias",
+			"P97_LitBufOverwritesOrigin",
+			"P97_LitBufEscapesLocalBorrow",
+			"P98_OwnNewMixedDup",
+			"P98_OwnNewOwnOfRefDup",
+			"P99_UnwrapSharedEscape",
+			"P99_UnwrapSharedMutate",
+			"P99_UnwrapOwnEscape",
+			"P99_UnwrapMixedMutate",
+			"P100_LoopStorageDeadKillsLoanClosure",
+			"P100_LoopStorageDeadKillsLoanMethodVal",
+			"P100_LoopStorageDeadDropWhileBorrowed",
+			"P101_DeferFieldDoubleDrop",
+			"P101_DeferFieldThenReturn",
+			"P101_DeferConditionalDrop",
+			"P101_DeferPtrRecvReassignDoubleDrop",
+			"P101_DeferNamedClosureMutatesMoved",
+			"P101_DeferNamedClosureNamedReturn",
+			"P102_EscapeMutClosureAndOwner",
+			"P102_EscapeMutClosureAfterDrop",
+			"P102_SendMutClosureOverChan",
+			"P102_StoreMutClosureInGlobal",
+			"P103_GenericRangeDup",
+			"P103_GenericCopyWrapDup",
+			"P103_GenericInterfaceDup",
+			"P104_DropParamPtr",
+			"P104_IntoInnerParamPtr",
+			"P104_WithMutDoDropsInnerOwn",
+			"EV_P44_PassedMethodExprDoubleDrop",
+			"EV_P45_CloneNamedFuncAlias",
+			"EV_P68_DefinedMutParamDup",
+		} {
+			if len(byFn[fnName]) == 0 {
+				t.Errorf("expected diagnostic in %s, got:%s", fnName, formatDiags(res))
+			}
+		}
+	})
+
+	t.Run("Run5_P105_to_P111_FalsePositives_SafeCodeAccepted", func(t *testing.T) {
+		good := `package probe
+
+import (
+	"slices"
+
+	"github.com/uhvesta/go-borrow/own"
+)
+
+type NodeInt struct{ P *int }
+
+type ViewRef struct {
+	R   own.Ref[int]
+	Val int
+}
+
+type MixedSafe struct {
+	Owned    own.Own[int]
+	Borrowed own.Ref[int]
+}
+
+func consumeOwnInt(o own.Own[int]) { o.Drop() }
+
+type Doc struct{ Tags []string }
+
+func P105_StoreAddrOfLocalIntInStructAndSlice() int {
+	y := 2
+	p := &y
+	n := NodeInt{P: p}
+	z := 3
+	q := &z
+	ps := []*int{q}
+	return *n.P + *ps[0]
+}
+
+func P106_ReplaceRefViaPtr(dst *own.Ref[int], r own.Ref[int]) {
+	*dst = r
+}
+
+func P106_ReplaceRefFieldViaStructPtr(v *ViewRef, r own.Ref[int]) {
+	v.R = r
+}
+
+func P107_ReturnOwnedFieldFromMixed() own.Own[int] {
+	y := own.New(1)
+	m := MixedSafe{Owned: own.New(42), Borrowed: y.Borrow()}
+	return m.Owned
+}
+
+func P107_SpawnOwnedFieldFromMixed() int {
+	y := own.New(1)
+	m := MixedSafe{Owned: own.New(42), Borrowed: y.Borrow()}
+	go consumeOwnInt(m.Owned)
+	return m.Borrowed.Deref()
+}
+
+func P108_ReinitWithClone() int {
+	x := own.New(42)
+	y := own.New(1)
+	y.Drop()
+	y = own.Clone(x.Borrow(), nil)
+	a := y.Get()
+
+	sx := own.New([]int{42})
+	sy := own.New([]int{1})
+	sy.Drop()
+	sy = own.Clone(sx.Borrow(), func(s []int) []int { return append([]int(nil), s...) })
+	b := own.With(sy.Borrow(), func(p *[]int) int { return (*p)[0] })
+	return a + b
+}
+
+func P109_CloneWithSlicesCloneAndFieldUpdate(doc own.Own[Doc], x own.Own[[]int]) (own.Own[Doc], own.Own[[]int], own.Own[Doc]) {
+	r := doc.Borrow()
+	cp1 := own.Clone(r, func(d Doc) Doc {
+		d.Tags = slices.Clone(d.Tags)
+		return d
+	})
+	cp2 := own.Clone(x.Borrow(), func(s []int) []int {
+		return slices.Clone(s)
+	})
+	cp3 := own.Clone(doc.Borrow(), func(d Doc) Doc {
+		d.Tags = append([]string(nil), d.Tags...)
+		return d
+	})
+	doc.Set(Doc{})
+	return cp1, cp2, cp3
+}
+
+func P110_RefReborrowDeref(r own.Ref[int]) own.Ref[int] {
+	h := own.New(r)
+	rr := h.Borrow()
+	rr2 := rr.Reborrow()
+	r2 := rr2.Deref()
+	h.Drop()
+	return r2
+}
+
+func P111_SelfAppendIndexedSliceAndMap() int {
+	s := [][]own.Own[int]{{own.New(1)}}
+	s[0] = append(s[0], own.New(2))
+	m := map[string][]own.Own[int]{"a": {own.New(1)}}
+	m["a"] = append(m["a"], own.New(2))
+	return len(s[0]) + len(m["a"])
+}
+`
+		assertNoDiags(t, checkSource(t, good, borrowck.Options{StrictDrops: true}))
+	})
 }
 
 

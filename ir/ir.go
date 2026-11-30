@@ -268,14 +268,15 @@ func (s *StmtBorrow) Position() token.Pos { return s.Pos }
 // When DerefInner is true (e.g. Ref[Ref[T]].Deref(), Own[Ref[T]].Get()), only inner borrow origins
 // are propagated without tying Target to a loan on Source's immediate container.
 type StmtReborrow struct {
-	LoanID     LoanID
-	Target     LocalID
-	Source     LocalID
-	Fields     []string // optional projected field path on Source (e.g. BorrowFieldMut(m.ReborrowMut(), &p.In.A))
-	Kind       BorrowKind
-	Merge      bool
-	DerefInner bool
-	Pos        token.Pos
+	LoanID       LoanID
+	Target       LocalID
+	Source       LocalID
+	Fields       []string // optional projected field path on Source (e.g. BorrowFieldMut(m.ReborrowMut(), &p.In.A))
+	Kind         BorrowKind
+	Merge        bool
+	DerefInner   bool
+	WriteThrough bool // propagate Source's borrow origins into Target's borrowed owners & reject escaping local borrows into params (P95/P96)
+	Pos          token.Pos
 }
 
 func (*StmtReborrow) stmtNode()           {}
@@ -304,7 +305,8 @@ type StmtDrop struct {
 	Place        Place
 	Explicit     bool
 	Deferred     bool
-	ByRefCapture bool // true when deferred via closure capturing variable by reference (`defer func() { f.Close() }()`)
+	ByRefCapture bool // true when deferred via closure or pointer-receiver on value struct capturing variable by reference
+	Conditional  bool // true when deferred drop only executes conditionally (flags double-drop without satisfying MustDrop, P101)
 	Reason       string
 	Pos          token.Pos
 }
@@ -561,4 +563,73 @@ func containsRefTypeVisited(t types.Type, visited map[types.Type]bool) bool {
 	default:
 		return false
 	}
+}
+
+// TypeCanHoldBorrow reports whether a value of type t can carry a borrow origin
+// (e.g. own.Ref, own.Mut, raw slice/map/pointer/interface/func, or a wrapper/struct
+// containing one). Pure owned handles like own.Own[int] or own.Own[[]int] return
+// false because their inner data is owned, not borrowed from a sibling field (P107).
+func TypeCanHoldBorrow(t types.Type) bool {
+	return typeCanHoldBorrowVisited(t, make(map[types.Type]bool))
+}
+
+func typeCanHoldBorrowVisited(t types.Type, visited map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+	if named, ok := t.(*types.Named); ok {
+		if pkgPath, typeName, _ := namedTypeInfo(named); isOwnPkgPath(pkgPath) {
+			switch typeName {
+			case "Ref", "Mut":
+				return true
+			case "Own", "Shared", "Mutex", "RWMutex":
+				if named.TypeArgs() != nil && named.TypeArgs().Len() > 0 {
+					return typeCanHoldBorrowVisited(named.TypeArgs().At(0), visited)
+				}
+				return false
+			}
+		}
+		if named.TypeArgs() != nil {
+			for i := 0; i < named.TypeArgs().Len(); i++ {
+				if typeCanHoldBorrowVisited(named.TypeArgs().At(i), visited) {
+					return true
+				}
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Slice, *types.Map, *types.Pointer, *types.Chan, *types.Signature, *types.Interface:
+		return true
+	case *types.Basic:
+		return u.Kind() == types.UnsafePointer
+	case *types.Array:
+		return typeCanHoldBorrowVisited(u.Elem(), visited)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if typeCanHoldBorrowVisited(u.Field(i).Type(), visited) {
+				return true
+			}
+		}
+	case *types.Tuple:
+		for i := 0; i < u.Len(); i++ {
+			if typeCanHoldBorrowVisited(u.At(i).Type(), visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsOwnType reports whether t is `own.Own[T]` (not a pointer to it).
+func IsOwnType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	pkgPath, typeName, isPtr := namedTypeInfo(types.Unalias(t))
+	return !isPtr && isOwnPkgPath(pkgPath) && typeName == "Own"
 }
