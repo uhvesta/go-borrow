@@ -17,6 +17,9 @@ It checks two kinds of code:
   [schemas](schemas.md) (`.borrow.toml` / `.borrow.yaml`). `*os.File`,
   `bytes.Buffer`, `*sql.Rows`, `net.Conn`, and friends are covered by default.
 
+[:material-play: Try it in the playground](playground.md){ .md-button .md-button--primary }
+[Get started](getting-started.md){ .md-button }
+
 ## Features
 
 <div class="grid cards" markdown>
