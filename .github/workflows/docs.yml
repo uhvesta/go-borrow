@@ -6,6 +6,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs.yml"
+      - "overrides/**"
       - ".github/workflows/docs.yml"
       # The playground embeds the checker and the Go toolchain.
       - "**.go"
@@ -19,6 +20,7 @@ on:
     paths:
       - "docs/**"
       - "mkdocs.yml"
+      - "overrides/**"
       - ".github/workflows/docs.yml"
       # The playground embeds the checker and the Go toolchain.
       - "**.go"

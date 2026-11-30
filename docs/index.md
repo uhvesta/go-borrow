@@ -1,8 +1,5 @@
 # go-borrow
 
-!!! warning
-    This is an experiment, not a tool you should adopt. The checker has known gaps and will miss real bugs. Even with no gaps, it wouldn't be worth using: in Rust, borrow checking pays for itself because it lets the compiler drop the garbage collector and runtime checks. Go still has its GC and runtime, so you get none of that performance. What's left is a partial correctness guarantee, and that doesn't justify the extra annotations and friction.
-
 **go-borrow** is a static ownership and borrow checker for standard Go. It adds
 Rust-style move semantics, aliasing-XOR-mutability, and lifetime checks to
 ordinary Go code. There is no compiler fork, no new syntax, and no runtime cost.

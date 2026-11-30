@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+
+{#- The project disclaimer, shown at the top of every page. Keep it in sync
+    with the one at the top of README.md. -#}
+{% block content %}
+  <div class="admonition warning">
+    <p class="admonition-title">Warning</p>
+    <p>This is an experiment, not a tool you should adopt. The checker has known gaps and will miss real bugs. Even with no gaps, it wouldn't be worth using: in Rust, borrow checking pays for itself because it lets the compiler drop the garbage collector and runtime checks. Go still has its GC and runtime, so you get none of that performance. What's left is a partial correctness guarantee, and that doesn't justify the extra annotations and friction.</p>
+  </div>
+  {{ super() }}
+{% endblock %}
