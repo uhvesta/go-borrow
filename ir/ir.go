@@ -65,8 +65,10 @@ type Local struct {
 	Name           string
 	Type           types.Type
 	Kind           OwnershipKind
-	IsParam        bool
-	ConsumedParam  bool // true when parameter is declared mode="move" (callee consumes it)
+	IsParam         bool
+	IsGlobal        bool // true for package-level global variables (requires 'static borrows)
+	IsCapturedOuter bool // true for outer variables captured by a closure
+	ConsumedParam   bool // true when parameter is declared mode="move" (callee consumes it)
 	IsTemp         bool
 	MustDrop       bool
 	MustDropFields []string // struct fields initialized with locally-acquired MustDrop resources
@@ -462,6 +464,7 @@ type Function struct {
 	Entry                 BlockID
 	DeclaredReturnOrigins map[int]LocalID // return index -> declared borrows_from receiver/param LocalID
 	DeclaredReturnMut     map[int]bool    // return index -> declared returns=mut (cannot upgrade ref param/receiver)
+	IsSingleCallClosure   bool            // true for IIFE or scoped callback closures invoked at most once
 }
 
 // NewFunction initializes a Function with an entry basic block.

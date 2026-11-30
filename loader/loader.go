@@ -34,6 +34,8 @@ type DependencyInfo struct {
 	ModuleMain bool
 	Standard   bool
 	Files      []*ast.File
+	Fset       *token.FileSet
+	Info       *types.Info
 }
 
 // LoadedPackage holds the parsed ASTs and type-checked information for a single
@@ -538,8 +540,17 @@ func (w *workspaceImporter) collectDependencies(lp *LoadedPackage, meta *goListP
 				di.ModuleMain = snap.loaded.ModuleMain
 			}
 			di.Files = snap.loaded.Files
+			di.Fset = snap.loaded.Fset
+			di.Info = snap.loaded.Info
 		} else if !di.Standard && snap.meta != nil && snap.meta.Dir != "" && len(snap.meta.GoFiles) > 0 {
 			di.Files = w.parseDirectiveFiles(snap.meta)
+			if filesHaveGenericFuncs(di.Files) {
+				if depLP, err := w.loadFromMeta(snap.meta); err == nil && depLP != nil {
+					di.Files = depLP.Files
+					di.Fset = depLP.Fset
+					di.Info = depLP.Info
+				}
+			}
 		}
 		if !di.Standard && di.ModulePath == "" && isCachedStdlib(w.goBin, snap.path) {
 			di.Standard = true
@@ -557,6 +568,34 @@ func (w *workspaceImporter) collectDependencies(lp *LoadedPackage, meta *goListP
 	}
 
 	return deps, importDirs
+}
+
+func filesHaveGenericFuncs(files []*ast.File) bool {
+	for _, f := range files {
+		if f == nil {
+			continue
+		}
+		for _, decl := range f.Decls {
+			fd, ok := decl.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			if fd.Type != nil && fd.Type.TypeParams != nil && len(fd.Type.TypeParams.List) > 0 {
+				return true
+			}
+			if fd.Recv != nil && len(fd.Recv.List) > 0 {
+				rt := fd.Recv.List[0].Type
+				if star, ok := rt.(*ast.StarExpr); ok {
+					rt = star.X
+				}
+				switch rt.(type) {
+				case *ast.IndexExpr, *ast.IndexListExpr:
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (w *workspaceImporter) parseDirectiveFiles(meta *goListPackage) []*ast.File {

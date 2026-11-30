@@ -449,7 +449,7 @@ func applyMoveStmt(s *moveState, fn *ir.Function, stmt ir.Stmt) {
 		if !st.InitOnly && st.IsMove {
 			markMoved(s, st.Source, st.Pos, "moved")
 		}
-		if len(st.Target.Projections) == 0 {
+		if len(st.Target.Projections) == 0 || st.Target.Projections[len(st.Target.Projections)-1].Kind == ir.ProjField {
 			markInit(s, st.Target)
 		}
 		if !st.InitOnly && !st.IsMove && st.Source.Base != st.Target.Base {
@@ -851,6 +851,9 @@ func checkMoves(fn *ir.Function, opts Options) []Diagnostic {
 				}
 			case *ir.StmtReborrow:
 				srcPlace := ir.LocalPlace(st.Source)
+				for _, f := range st.Fields {
+					srcPlace = srcPlace.WithField(f)
+				}
 				if ps, moved := findMovedConflict(cur, srcPlace); moved {
 					emit(Diagnostic{
 						Code:     ErrUseAfterMove,

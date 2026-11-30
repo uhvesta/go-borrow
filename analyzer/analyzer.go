@@ -540,7 +540,25 @@ func CheckPackage(pkg *loader.LoadedPackage, reg *schema.Registry, opts borrowck
 
 	effOpts := opts
 	effOpts.StrictDrops = pol.StrictDrops
-	fns := ir.BuildPackageResolved(pkg.Fset, pkg.Files, pkg.Info, reg)
+	var depGenericReqs map[string]*ir.GenericFuncReqs
+	for _, dep := range pkg.Dependencies {
+		if dep.Standard || dep.Info == nil || len(dep.Files) == 0 {
+			continue
+		}
+		if dep.ImportPath == "github.com/uhvesta/go-borrow/own" {
+			continue
+		}
+		depReqs := ir.AnalyzePackageGenericReqsByKey(dep.Fset, dep.Files, dep.Info, reg, depGenericReqs)
+		if len(depReqs) > 0 {
+			if depGenericReqs == nil {
+				depGenericReqs = make(map[string]*ir.GenericFuncReqs, len(depReqs))
+			}
+			for k, v := range depReqs {
+				depGenericReqs[k] = v
+			}
+		}
+	}
+	fns := ir.BuildPackageResolvedWithDeps(pkg.Fset, pkg.Files, pkg.Info, reg, depGenericReqs)
 	for _, fn := range fns {
 		diags = append(diags, borrowck.CheckFunction(fn, effOpts)...)
 	}

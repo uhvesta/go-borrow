@@ -132,7 +132,7 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		}
 		st.origins[s.Target] = orig
 		st.issuedLoans[s.LoanID] = struct{}{}
-		if srcPO := st.paramOrigins[s.Borrowed.Base]; len(srcPO) > 0 && len(s.Borrowed.Projections) == 0 {
+		if srcPO := st.paramOrigins[s.Borrowed.Base]; len(srcPO) > 0 {
 			st.paramOrigins[s.Target] = copyLocalSet(srcPO)
 		} else {
 			delete(st.paramOrigins, s.Target)
@@ -501,6 +501,17 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 
 			switch s := stmt.(type) {
 			case *ir.StmtBorrow:
+				if int(s.Target) >= 0 && int(s.Target) < len(fn.Locals) && fn.Locals[s.Target].IsGlobal {
+					if int(s.Borrowed.Base) >= 0 && int(s.Borrowed.Base) < len(fn.Locals) && !fn.Locals[s.Borrowed.Base].IsGlobal {
+						emit(Diagnostic{
+							Code:     ErrDanglingBorrow,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot store borrow of %q into package global %q", s.Borrowed.Format(fn), fn.Locals[s.Target].Name),
+						})
+					}
+				}
 				if s.Kind == ir.BorrowMut && int(s.Borrowed.Base) >= 0 && int(s.Borrowed.Base) < len(fn.Locals) {
 					baseLocal := fn.Locals[s.Borrowed.Base]
 					baseKind := baseLocal.Kind
@@ -587,10 +598,16 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 							break
 						}
 					}
-					// P95: Storing a borrow of a local variable (or consumed owned param)
-					// into a mutable out-parameter (`dst.Set(local.Borrow())`, `dst[0] = ...`,
-					// `*dst = ...`, `v.R = ...`) escapes past function return.
-					if s.WriteThrough && int(s.Target) >= 0 && int(s.Target) < len(fn.Locals) {
+					// P117: Storing a non-global borrow into a package-level global
+					// variable (directly, via parallel/multi-RHS assign, append, copy,
+					// or wrapped in own.New/own.NewShared) escapes the borrow past the
+					// lifetime of the borrowed local or parameter.
+					if int(s.Target) >= 0 && int(s.Target) < len(fn.Locals) && fn.Locals[s.Target].IsGlobal {
+						emitGlobalBorrowEscape(fn, cur, reborrowLoans, s.Target, s.Source, s.Pos, emit)
+					} else if s.WriteThrough && int(s.Target) >= 0 && int(s.Target) < len(fn.Locals) {
+						// P95: Storing a borrow of a local variable (or consumed owned param)
+						// into a mutable out-parameter (`dst.Set(local.Borrow())`, `dst[0] = ...`,
+						// `*dst = ...`, `v.R = ...`) escapes past function return.
 						escapesToParam := fn.Locals[s.Target].IsParam
 						if !escapesToParam {
 							for lid := range cur.origins[s.Target] {
@@ -782,6 +799,15 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 
 			case *ir.StmtAssign:
 				if !s.InitOnly && s.IsMove {
+					if isBorrowedOwnPointer(fn, cur, s.Source) {
+						emit(Diagnostic{
+							Code:     ErrMoveWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot move %q behind borrowed pointer", s.Source.Format(fn)),
+						})
+					}
 					for _, al := range active {
 						if ir.PlacesConflict(al.loan.Borrowed, s.Source) {
 							emit(Diagnostic{
@@ -810,8 +836,28 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 						}
 					}
 				}
+				if !s.InitOnly && int(s.Target.Base) >= 0 && int(s.Target.Base) < len(fn.Locals) && fn.Locals[s.Target.Base].IsGlobal {
+					canCarry := len(s.Source.Projections) == 0
+					if !canCarry {
+						if ft := ir.ResolvePlaceType(fn, s.Source); ft != nil && ir.TypeCanHoldBorrow(ft) {
+							canCarry = true
+						}
+					}
+					if canCarry {
+						emitGlobalBorrowEscape(fn, cur, reborrowLoans, s.Target.Base, s.Source.Base, s.Pos, emit)
+					}
+				}
 				if !s.InitOnly {
+					isRefRebind := len(s.Target.Projections) == 0 && int(s.Target.Base) >= 0 && int(s.Target.Base) < len(fn.Locals) &&
+						(fn.Locals[s.Target.Base].Kind == ir.KindRef || fn.Locals[s.Target.Base].Kind == ir.KindMut)
 					for _, al := range active {
+						// P164_b: Rebinding a whole KindRef/KindMut variable (e.g.
+						// `mx, my = my.ReborrowMut(), mx.ReborrowMut()`) updates the
+						// reference variable itself without mutating its old referent,
+						// so reborrow loans targeting the old referent do not conflict.
+						if isRefRebind && reborrowLoans[al.loan.ID] && al.loan.Borrowed.Base == s.Target.Base {
+							continue
+						}
 						if ir.PlacesConflict(al.loan.Borrowed, s.Target) {
 							emit(Diagnostic{
 								Code:     ErrMutateWhileBorrowed,
@@ -1097,7 +1143,7 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 // by the callee (e.g. an own.Own[T] passed by value or a parameter declared
 // with mode="move"), meaning any borrow created from it dangles on return.
 func isConsumedOwnedParam(l ir.Local) bool {
-	if !l.IsParam {
+	if !l.IsParam || l.IsCapturedOuter {
 		return false
 	}
 	if l.ConsumedParam {
@@ -1118,10 +1164,18 @@ func isConsumedOwnedParam(l ir.Local) bool {
 // through `p` would destroy the caller's or outer owner behind the borrow.
 // Plain pointers like `p := &y` (`*int`) return false (P105).
 func isBorrowedOwnPointer(fn *ir.Function, st loanState, p ir.Place) bool {
-	if len(p.Projections) != 0 || int(p.Base) < 0 || int(p.Base) >= len(fn.Locals) {
+	if int(p.Base) < 0 || int(p.Base) >= len(fn.Locals) {
 		return false
 	}
 	baseLocal := fn.Locals[p.Base]
+	// P135_b: Moving or dropping an own.Own[T] obtained via `mo.Ptr()` on
+	// `own.Mut[own.Own[T]]` (`mo.*`) moves out from behind a mutable borrow.
+	if len(p.Projections) == 1 && p.Projections[0].Kind == ir.ProjDeref && baseLocal.Kind == ir.KindMut {
+		return true
+	}
+	if len(p.Projections) != 0 {
+		return false
+	}
 	if baseLocal.Type == nil {
 		return false
 	}
@@ -1155,4 +1209,59 @@ func isBorrowedOwnPointer(fn *ir.Function, st loanState, p ir.Place) bool {
 		}
 	}
 	return false
+}
+
+func emitGlobalBorrowEscape(fn *ir.Function, st loanState, reborrowLoans map[ir.LoanID]bool, target, src ir.LocalID, pos token.Pos, emit func(Diagnostic)) {
+	if int(src) < 0 || int(src) >= len(fn.Locals) || int(target) < 0 || int(target) >= len(fn.Locals) {
+		return
+	}
+	srcOrig := st.origins[src]
+	if len(srcOrig) > 0 {
+		lids := make([]ir.LoanID, 0, len(srcOrig))
+		for lid := range srcOrig {
+			lids = append(lids, lid)
+		}
+		sort.Slice(lids, func(i, j int) bool { return lids[i] < lids[j] })
+		for _, lid := range lids {
+			if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+				continue
+			}
+			loan := fn.Loans[lid]
+			if int(loan.Borrowed.Base) < 0 || int(loan.Borrowed.Base) >= len(fn.Locals) {
+				continue
+			}
+			borrowedLocal := fn.Locals[loan.Borrowed.Base]
+			if reborrowLoans[lid] && (borrowedLocal.Kind == ir.KindRef || borrowedLocal.Kind == ir.KindMut) {
+				continue
+			}
+			if !borrowedLocal.IsGlobal {
+				var notes []Note
+				if loan.Pos.IsValid() {
+					notes = append(notes, Note{
+						Pos:     loan.Pos,
+						Message: "borrow created here",
+					})
+				}
+				emit(Diagnostic{
+					Code:     ErrDanglingBorrow,
+					Severity: "error",
+					Pos:      pos,
+					FuncName: fn.Name,
+					Message:  fmt.Sprintf("cannot store borrow of %q into package global %q", loan.Borrowed.Format(fn), fn.Locals[target].Name),
+					Notes:    notes,
+				})
+				return
+			}
+		}
+	}
+	srcLocal := fn.Locals[src]
+	if !srcLocal.IsGlobal && (srcLocal.Kind == ir.KindRef || srcLocal.Kind == ir.KindMut) {
+		emit(Diagnostic{
+			Code:     ErrDanglingBorrow,
+			Severity: "error",
+			Pos:      pos,
+			FuncName: fn.Name,
+			Message:  fmt.Sprintf("cannot store non-static reference %q into package global %q", srcLocal.Name, fn.Locals[target].Name),
+		})
+	}
 }

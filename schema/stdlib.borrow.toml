@@ -125,9 +125,25 @@ doc = "Interface grouping Read, Write, and Close; must be closed before leaving 
 params = ["mut", "mut"]
 returns = ["copy", "copy"]
 
+[packages.io.functions.CopyN]
+params = ["mut", "mut", "copy"]
+returns = ["copy", "copy"]
+
+[packages.io.functions.CopyBuffer]
+params = ["mut", "mut", "mut"]
+returns = ["copy", "copy"]
+
 [packages.io.functions.ReadAll]
 params = ["mut"]
 returns = ["owned", "copy"]
+
+[packages.io.functions.ReadFull]
+params = ["mut", "mut"]
+returns = ["copy", "copy"]
+
+[packages.io.functions.ReadAtLeast]
+params = ["mut", "mut", "copy"]
+returns = ["copy", "copy"]
 
 [packages.io.functions.WriteString]
 params = ["mut", "copy"]
@@ -138,6 +154,22 @@ returns = ["copy", "copy"]
 params = ["mut", "copy"]
 returns = [{ mode = "mut", borrows_from = "param:0" }]
 doc = "Returns a Reader mutably borrowing from the underlying reader."
+
+[packages.io.functions.TeeReader]
+params = ["mut", "mut"]
+returns = [{ mode = "mut", borrows_from = "param:0" }]
+
+[packages.io.functions.MultiReader]
+params = [{ mode = "mut", variadic = true }]
+returns = ["owned"]
+
+[packages.io.functions.MultiWriter]
+params = [{ mode = "mut", variadic = true }]
+returns = ["owned"]
+
+[packages.io.functions.NopCloser]
+params = ["mut"]
+returns = ["owned"]
 
 [packages.io.methods."(Reader).Read"]
 receiver = "mut"
@@ -194,6 +226,10 @@ returns = ["copy"]
 mode = "owned"
 doc = "Variable-sized buffer of bytes with owned backing slice."
 
+[packages.bytes.types.Reader]
+mode = "owned"
+doc = "Read-only reader over a borrowed byte slice."
+
 # NewBuffer takes ownership of the caller's slice; mutating the slice afterwards aliases the buffer.
 [packages.bytes.functions.NewBuffer]
 params = ["move"]
@@ -203,6 +239,11 @@ doc = "Takes ownership of the initial byte slice."
 [packages.bytes.functions.NewBufferString]
 params = ["copy"]
 returns = ["owned"]
+
+[packages.bytes.functions.NewReader]
+params = ["ref"]
+returns = [{ mode = "owned", borrows_from = "param:0" }]
+doc = "Returns a Reader borrowing from the underlying byte slice."
 
 [packages.bytes.functions.Clone]
 params = ["ref"]
@@ -215,6 +256,17 @@ returns = ["owned"]
 receiver = "ref"
 returns = [{ mode = "ref", borrows_from = "receiver" }]
 doc = "Returns a slice aliasing the buffer's unread portion."
+
+[packages.bytes.methods."(*Buffer).Next"]
+receiver = "mut"
+params = ["copy"]
+returns = [{ mode = "ref", borrows_from = "receiver" }]
+doc = "Advances the buffer and returns a slice aliasing its internal storage."
+
+[packages.bytes.methods."(*Reader).Read"]
+receiver = "mut"
+params = ["mut"]
+returns = ["copy", "copy"]
 
 [packages.bytes.methods."(*Buffer).String"]
 receiver = "ref"
@@ -302,6 +354,16 @@ returns = ["copy", "copy"]
 receiver = "mut"
 params = ["copy"]
 returns = ["owned", "copy"]
+
+[packages.bufio.methods."(*Reader).Peek"]
+receiver = "mut"
+params = ["copy"]
+returns = [{ mode = "ref", borrows_from = "receiver" }, "copy"]
+
+[packages.bufio.methods."(*Reader).ReadSlice"]
+receiver = "mut"
+params = ["copy"]
+returns = [{ mode = "ref", borrows_from = "receiver" }, "copy"]
 
 [packages.bufio.methods."(*Writer).Write"]
 receiver = "mut"
@@ -479,7 +541,11 @@ returns = ["owned", "copy"]
 
 [packages."net/http".functions.NewRequest]
 params = ["copy", "copy", "mut"]
-returns = ["owned", "copy"]
+returns = [{ mode = "owned", borrows_from = "param:2" }, "copy"]
+
+[packages."net/http".functions.NewRequestWithContext]
+params = ["ref", "copy", "copy", "mut"]
+returns = [{ mode = "owned", borrows_from = "param:3" }, "copy"]
 
 [packages."net/http".methods."(*Client).Do"]
 receiver = "ref"
@@ -565,6 +631,10 @@ params = ["mut"]
 params = ["mut"]
 returns = [{ mode = "mut", borrows_from = "param:0" }]
 
+[packages.slices.functions.Delete]
+params = ["mut", "copy", "copy"]
+returns = [{ mode = "mut", borrows_from = "param:0" }]
+
 # ==============================================================================
 # maps
 # ==============================================================================
@@ -578,11 +648,11 @@ params = ["mut", "ref"]
 
 [packages.maps.functions.Keys]
 params = ["ref"]
-returns = ["owned"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
 
 [packages.maps.functions.Values]
 params = ["ref"]
-returns = ["owned"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
 
 [packages.maps.functions.Equal]
 params = ["ref", "ref"]
@@ -863,6 +933,16 @@ params = ["copy"]
 returns = ["copy"]
 
 [packages.regexp.methods."(*Regexp).FindAll"]
+receiver = "ref"
+params = ["ref", "copy"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
+
+[packages.regexp.methods."(*Regexp).FindSubmatch"]
+receiver = "ref"
+params = ["ref"]
+returns = [{ mode = "ref", borrows_from = "param:0" }]
+
+[packages.regexp.methods."(*Regexp).FindAllSubmatch"]
 receiver = "ref"
 params = ["ref", "copy"]
 returns = [{ mode = "ref", borrows_from = "param:0" }]

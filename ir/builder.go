@@ -36,11 +36,18 @@ func BuildPackage(fset *token.FileSet, files []*ast.File, info *types.Info, reg 
 // a body across files using an already-resolved schema Registry without
 // re-extracting inline `//borrow:` directives.
 func BuildPackageResolved(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry) []*Function {
+	return BuildPackageResolvedWithDeps(fset, files, info, reg, nil)
+}
+
+// BuildPackageResolvedWithDeps lowers every function, method, and nested
+// closure with a body across files, incorporating generic function requirements
+// inferred from imported non-stdlib dependencies (P122).
+func BuildPackageResolvedWithDeps(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry, depGenericReqs map[string]*GenericFuncReqs) []*Function {
 	if reg == nil {
 		reg = schema.NewRegistry()
 	}
 
-	genericReqs := analyzePackageGenericReqs(fset, files, info, reg)
+	genericReqs, genericReqsByKey := analyzePackageGenericReqsWithDeps(fset, files, info, reg, depGenericReqs)
 
 	var funcs []*Function
 	for _, file := range files {
@@ -52,10 +59,98 @@ func BuildPackageResolved(fset *token.FileSet, files []*ast.File, info *types.In
 			if !ok || fd.Body == nil {
 				continue
 			}
-			funcs = append(funcs, buildFuncWithClosuresOpts(fset, fd, info, reg, genericReqs, false)...)
+			funcs = append(funcs, buildFuncWithClosuresOpts(fset, fd, info, reg, genericReqs, genericReqsByKey, false)...)
 		}
 	}
+	funcs = append(funcs, buildPkgInitFunc(fset, files, info, reg, genericReqs, genericReqsByKey)...)
 	return funcs
+}
+
+// buildPkgInitFunc synthesizes a CFG function `$pkg_init` lowering all
+// package-level `var` initializers (including IIFEs, closures, and global
+// ownership moves) so they are borrow-checked just like `init()` (P116).
+func buildPkgInitFunc(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry, genericReqs map[*types.Func]*GenericFuncReqs, genericReqsByKey map[string]*GenericFuncReqs) []*Function {
+	var initSpecs []*ast.ValueSpec
+	var firstPos token.Pos
+	for _, file := range files {
+		if file == nil {
+			continue
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Values) == 0 {
+					continue
+				}
+				if !firstPos.IsValid() {
+					firstPos = vs.Pos()
+				}
+				initSpecs = append(initSpecs, vs)
+			}
+		}
+	}
+	if len(initSpecs) == 0 {
+		return nil
+	}
+	fn := NewFunction("$pkg_init", firstPos, fset)
+	b := &builder{
+		fn:               fn,
+		fset:             fset,
+		info:             info,
+		reg:              reg,
+		genericReqs:      genericReqs,
+		genericReqsByKey: genericReqsByKey,
+		cur:             fn.Entry,
+		vars:            make(map[*types.Var]LocalID),
+		labels:          make(map[string]BlockID),
+		errGuards:       make(map[LocalID][]LocalID),
+		methodVals:      make(map[LocalID][]boundMethodVal),
+		methodExprs:     make(map[LocalID][]boundMethodExpr),
+		closureEffects:  make(map[LocalID]closureEffectSummary),
+		scopedParam:     -1,
+		scopedAliases:   make(map[LocalID]bool),
+		readOnlyAliases: make(map[LocalID]bool),
+		lockedMutexes:   make(map[lockKey]BorrowKind),
+		lockNames:       make(map[lockKey]string),
+		lockLocals:      make(map[lockKey]LocalID),
+		mutexAliases:    make(map[lockKey]lockKey),
+	}
+	for _, vs := range initSpecs {
+		targets := make([]*Place, len(vs.Names))
+		for i, ident := range vs.Names {
+			if ident.Name == "_" {
+				continue
+			}
+			if v, ok := b.info.Defs[ident].(*types.Var); ok {
+				id := b.ensureGlobalVar(v, ident.Pos())
+				p := LocalPlace(id)
+				targets[i] = &p
+			}
+		}
+		if len(vs.Values) == 1 && len(vs.Names) > 1 {
+			b.lowerMultiRHS(vs.Values[0], targets, vs.Pos())
+			continue
+		}
+		for i := 0; i < len(vs.Names) && i < len(vs.Values); i++ {
+			if targets[i] == nil {
+				b.lowerDiscardedExpr(vs.Values[i])
+			} else {
+				delete(b.errGuards, targets[i].Base)
+				b.lowerExprInto(vs.Values[i], targets[i])
+			}
+		}
+	}
+	if !b.isTerminated() {
+		b.terminate(&TermReturn{})
+	}
+	res := make([]*Function, 0, 1+len(b.closures))
+	res = append(res, fn)
+	res = append(res, b.closures...)
+	return res
 }
 
 func inferPkgPath(files []*ast.File, info *types.Info) string {
@@ -98,10 +193,10 @@ func BuildFunc(fset *token.FileSet, decl *ast.FuncDecl, info *types.Info, reg *s
 }
 
 func buildFuncWithClosures(fset *token.FileSet, decl *ast.FuncDecl, info *types.Info, reg *schema.Registry) []*Function {
-	return buildFuncWithClosuresOpts(fset, decl, info, reg, nil, false)
+	return buildFuncWithClosuresOpts(fset, decl, info, reg, nil, nil, false)
 }
 
-func buildFuncWithClosuresOpts(fset *token.FileSet, decl *ast.FuncDecl, info *types.Info, reg *schema.Registry, genericReqs map[*types.Func]*GenericFuncReqs, treatTypeParamsOwned bool) []*Function {
+func buildFuncWithClosuresOpts(fset *token.FileSet, decl *ast.FuncDecl, info *types.Info, reg *schema.Registry, genericReqs map[*types.Func]*GenericFuncReqs, genericReqsByKey map[string]*GenericFuncReqs, treatTypeParamsOwned bool) []*Function {
 	if decl == nil || decl.Body == nil {
 		return nil
 	}
@@ -117,13 +212,14 @@ func buildFuncWithClosuresOpts(fset *token.FileSet, decl *ast.FuncDecl, info *ty
 		info:                 info,
 		reg:                  reg,
 		genericReqs:          genericReqs,
+		genericReqsByKey:     genericReqsByKey,
 		treatTypeParamsOwned: treatTypeParamsOwned,
 		cur:                  fn.Entry,
 		vars:                 make(map[*types.Var]LocalID),
 		labels:               make(map[string]BlockID),
 		errGuards:            make(map[LocalID][]LocalID),
-		methodVals:           make(map[LocalID]boundMethodVal),
-		methodExprs:          make(map[LocalID]boundMethodExpr),
+		methodVals:           make(map[LocalID][]boundMethodVal),
+		methodExprs:          make(map[LocalID][]boundMethodExpr),
 		closureEffects:       make(map[LocalID]closureEffectSummary),
 		scopedParam:          -1,
 		mutexAliases:         make(map[lockKey]lockKey),
@@ -145,11 +241,16 @@ func buildFuncWithClosuresOpts(fset *token.FileSet, decl *ast.FuncDecl, info *ty
 	b.populateDeclaredReturnOrigins(decl, recvSlots, paramSlots)
 
 	// Lower function body.
+	// P126_b: If the function body contains any `goto`, pre-scan closure and
+	// method-value assignments so calls preceding a backward-goto assignment
+	// (`goto setup; run: f(); x.Drop(); setup: f = x.Drop; goto run`) still
+	// see the assigned effect.
+	b.prescanGotoFuncAssigns(decl.Body)
 	b.lowerBlockStmt(decl.Body)
 
 	// Ensure the final block is terminated.
 	if !b.isTerminated() {
-		b.emitEscapedBorrowReads(decl.Body.Rbrace)
+		b.replayDeferredNamedAssigns()
 		if len(b.namedResults) > 0 {
 			vals := make([]Place, len(b.namedResults))
 			for i, id := range b.namedResults {
@@ -157,6 +258,7 @@ func buildFuncWithClosuresOpts(fset *token.FileSet, decl *ast.FuncDecl, info *ty
 			}
 			b.emit(&StmtReturn{Values: vals, Pos: decl.Body.Rbrace})
 		}
+		b.emitEscapedBorrowReads(decl.Body.Rbrace)
 		b.terminate(&TermReturn{})
 	}
 
@@ -401,9 +503,10 @@ func modeToKind(m schema.Mode) OwnershipKind {
 }
 
 type branchTarget struct {
-	label      string
-	breakBB    BlockID
-	continueBB BlockID // -1 when continue is not valid (switch/select)
+	label          string
+	breakBB        BlockID
+	continueBB     BlockID // -1 when continue is not valid (switch/select)
+	bodyLocalStart int     // first LocalID declared in loop body (-1 for switch/select)
 }
 
 type boundMethodVal struct {
@@ -422,6 +525,12 @@ type boundMethodExpr struct {
 	isOwn      bool
 }
 
+type returnedOrigin struct {
+	place    Place
+	kind     BorrowKind
+	isBorrow bool // true if borrowing an owner (y.Borrow()/y.BorrowMut()), false if reborrowing an existing ref/mut
+}
+
 type closureEffectSummary struct {
 	mustDrops        []Place               // dropped/moved on every exit path
 	mayDrops         []Place               // dropped/moved on at least one (but not all) paths
@@ -430,11 +539,19 @@ type closureEffectSummary struct {
 	reads            []Place
 	capturedBorrows  map[string]bool       // place keys already held via capture loans on the closure
 	namedAssigns     []deferredNamedAssign // assignments to enclosing named result vars (P101)
+	returnedOrigins  []returnedOrigin      // outer borrow/owner origins returned by closure (P124)
+	yieldedOrigins   []returnedOrigin      // outer borrow/owner origins passed to yield(...) in range-over-func (P127/P157)
 }
 
 type deferredNamedAssign struct {
-	target LocalID
+	target Place
 	rhs    ast.Expr
+	pos    token.Pos
+}
+
+type deferredEffect struct {
+	writes []Place
+	reads  []Place
 	pos    token.Pos
 }
 
@@ -449,6 +566,7 @@ type builder struct {
 	info                 *types.Info
 	reg                  *schema.Registry
 	genericReqs          map[*types.Func]*GenericFuncReqs
+	genericReqsByKey     map[string]*GenericFuncReqs
 	treatTypeParamsOwned bool
 	cur                  BlockID
 	vars                 map[*types.Var]LocalID
@@ -458,10 +576,16 @@ type builder struct {
 	fallthroughB         BlockID // target block for `fallthrough` inside a switch case (-1 if none)
 	tempIdx              int
 	errGuards            map[LocalID][]LocalID // error local -> must-drop resources guarded by err != nil
-	methodVals           map[LocalID]boundMethodVal
-	methodExprs          map[LocalID]boundMethodExpr
+	methodVals           map[LocalID][]boundMethodVal
+	methodExprs          map[LocalID][]boundMethodExpr
 	closureEffects       map[LocalID]closureEffectSummary
-	fieldClosureEffects  map[string]closureEffectSummary // place key (e.g. "h.fn") -> closure summary stored in struct field
+	fieldClosureEffects  map[string]closureEffectSummary
+	fieldMethodVals      map[string]boundMethodVal
+	elemClosureEffects   map[LocalID]closureEffectSummary
+	elemMethodVals       map[LocalID]boundMethodVal
+	activeRangeFuncIters []Place
+	preScannedClosures   map[*types.Var]*ast.FuncLit
+	preScannedMethodVals map[*types.Var]*ast.SelectorExpr // place key (e.g. "h.fn") -> closure summary stored in struct field
 	scopedParam          LocalID                         // >= 0 inside own.With/WithMut/WithMutDo/BorrowField*/WithLock* callbacks (and nested closures)
 	ownsScopedParam      bool                            // true only for the closure that directly introduces scopedParam
 	returnedScopedRef    bool                            // set if a return stmt in this closure returns a ref derived from scopedParam
@@ -479,7 +603,12 @@ type builder struct {
 	capturedOuter        map[LocalID]bool
 	borrowCarriers       map[LocalID]bool // locals that received borrow origins via StmtBorrow or StmtReborrow (including LoanID: -1)
 	escapedBorrows       []LocalID
+	deferredEffects      []deferredEffect
 	deferredNamedAssigns []deferredNamedAssign
+	blockEscaped         map[BlockID][]LocalID
+	blockDeferredEffects map[BlockID][]deferredEffect
+	blockDeferredNamed   map[BlockID][]deferredNamedAssign
+	loweredBlocks        map[BlockID]bool
 	closures             []*Function
 	closureIdx           int
 	branchDepth          int
@@ -595,7 +724,7 @@ func (b *builder) populateDeclaredReturnOrigins(decl *ast.FuncDecl, recvSlots, p
 		return
 	}
 	if len(recvSlots) > 0 && recvSlots[0] >= 0 {
-		applyDeclaredParamMode(&b.fn.Locals[recvSlots[0]], spec.Receiver)
+		b.applyDeclaredParamMode(recvSlots[0], spec.Receiver)
 		if decl.Recv != nil {
 			if sig, ok := fnObj.Type().(*types.Signature); ok && sig.Recv() != nil {
 				if b.isDropMethod(recvSlots[0], sig.Recv().Type(), nil, fnObj.Name()) {
@@ -608,7 +737,7 @@ func (b *builder) populateDeclaredReturnOrigins(decl *ast.FuncDecl, recvSlots, p
 	}
 	for pIdx, pSpec := range spec.Params {
 		if pIdx < len(paramSlots) && paramSlots[pIdx] >= 0 {
-			applyDeclaredParamMode(&b.fn.Locals[paramSlots[pIdx]], pSpec.Mode)
+			b.applyDeclaredParamMode(paramSlots[pIdx], pSpec.Mode)
 		}
 	}
 	for retIdx, retSpec := range spec.Returns {
@@ -640,7 +769,8 @@ func (b *builder) populateDeclaredReturnOrigins(decl *ast.FuncDecl, recvSlots, p
 	}
 }
 
-func applyDeclaredParamMode(loc *Local, mode schema.Mode) {
+func (b *builder) applyDeclaredParamMode(id LocalID, mode schema.Mode) {
+	loc := &b.fn.Locals[id]
 	switch mode {
 	case schema.ModeMove:
 		loc.ConsumedParam = true
@@ -651,6 +781,13 @@ func applyDeclaredParamMode(loc *Local, mode schema.Mode) {
 		if loc.Kind != KindShared {
 			loc.Kind = KindRef
 			loc.IsContainer = false
+			pkgPath, typeName, _ := namedTypeInfo(loc.Type)
+			if !(isOwnPkgPath(pkgPath) && (typeName == "Ref" || typeName == "Shared")) {
+				if b.readOnlyAliases == nil {
+					b.readOnlyAliases = make(map[LocalID]bool)
+				}
+				b.readOnlyAliases[id] = true
+			}
 		}
 	case schema.ModeMut:
 		loc.Kind = KindMut
@@ -658,6 +795,32 @@ func applyDeclaredParamMode(loc *Local, mode schema.Mode) {
 	case schema.ModeShared:
 		loc.Kind = KindShared
 		loc.IsContainer = false
+	}
+}
+
+func isPkgGlobalVar(v *types.Var) bool {
+	return v != nil && v.Pkg() != nil && v.Parent() == v.Pkg().Scope()
+}
+
+func (b *builder) ensureGlobalVar(v *types.Var, pos token.Pos) LocalID {
+	if id, ok := b.vars[v]; ok {
+		return id
+	}
+	id := b.ensureVar(v, pos, true)
+	b.fn.Locals[id].IsGlobal = true
+	return id
+}
+
+// upgradeLocalKind transitions a local's OwnershipKind to kind while keeping
+// IsContainer accurate for container types (`[]any`, `map[K]any`, structs
+// holding `any` / `own.Ref`, P161) so storing a Ref does not turn a mutable
+// container into a read-only reference handle.
+func (b *builder) upgradeLocalKind(id LocalID, kind OwnershipKind) {
+	b.fn.Locals[id].Kind = kind
+	if kind == KindRef || kind == KindMut {
+		if isContainerType(b.fn.Locals[id].Type, b.reg) && !b.readOnlyAliases[id] {
+			b.fn.Locals[id].IsContainer = true
+		}
 	}
 }
 
@@ -712,9 +875,9 @@ func (b *builder) addBorrow(target LocalID, borrowed Place, kind BorrowKind, pos
 	})
 	if b.fn.Locals[target].Kind == KindCopy {
 		if kind == BorrowMut {
-			b.fn.Locals[target].Kind = KindMut
+			b.upgradeLocalKind(target, KindMut)
 		} else {
-			b.fn.Locals[target].Kind = KindRef
+			b.upgradeLocalKind(target, KindRef)
 		}
 	}
 	b.emit(&StmtBorrow{
@@ -770,9 +933,9 @@ func (b *builder) addReborrowFieldsMerge(target LocalID, source LocalID, fields 
 	})
 	if b.fn.Locals[target].Kind == KindCopy || (kind == BorrowMut && b.fn.Locals[target].Kind == KindRef) {
 		if kind == BorrowMut {
-			b.fn.Locals[target].Kind = KindMut
+			b.upgradeLocalKind(target, KindMut)
 		} else {
-			b.fn.Locals[target].Kind = KindRef
+			b.upgradeLocalKind(target, KindRef)
 		}
 	}
 	b.emit(&StmtReborrow{
@@ -821,6 +984,23 @@ func (b *builder) buildClosureFuncFull(fl *ast.FuncLit, readOnlyFirstParam, scop
 }
 
 func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scopedFirstParam, inBorrowField, inCloneCallback bool, lockK lockKey, lockDisplay string, hasLock bool, lockKind BorrowKind, detached bool) bool {
+	return b.buildClosureFuncCoreWithArgs(fl, readOnlyFirstParam, scopedFirstParam, inBorrowField, inCloneCallback, lockK, lockDisplay, hasLock, lockKind, detached, nil, nil)
+}
+
+func (b *builder) buildClosureFuncWithCallArgs(fl *ast.FuncLit, callArgs []ast.Expr) {
+	var extraScoped, extraReadOnly []int
+	for i, arg := range callArgs {
+		if b.scopedParam >= 0 && b.exprCarriesScopedRef(arg) {
+			extraScoped = append(extraScoped, i)
+		}
+		if (len(b.readOnlyAliases) > 0 || len(b.readOnlyPlaces) > 0) && b.exprCarriesReadOnlyRef(arg) {
+			extraReadOnly = append(extraReadOnly, i)
+		}
+	}
+	b.buildClosureFuncCoreWithArgs(fl, false, false, false, false, lockKey{}, "", false, BorrowShared, false, extraScoped, extraReadOnly)
+}
+
+func (b *builder) buildClosureFuncCoreWithArgs(fl *ast.FuncLit, readOnlyFirstParam, scopedFirstParam, inBorrowField, inCloneCallback bool, lockK lockKey, lockDisplay string, hasLock bool, lockKind BorrowKind, detached bool, extraScopedParams, extraReadOnlyParams []int) bool {
 	if fl == nil || fl.Body == nil {
 		return false
 	}
@@ -858,13 +1038,14 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 		info:                 b.info,
 		reg:                  b.reg,
 		genericReqs:          b.genericReqs,
+		genericReqsByKey:     b.genericReqsByKey,
 		treatTypeParamsOwned: b.treatTypeParamsOwned,
 		cur:                  cfn.Entry,
 		vars:                 make(map[*types.Var]LocalID),
 		labels:               make(map[string]BlockID),
 		errGuards:            make(map[LocalID][]LocalID),
-		methodVals:           make(map[LocalID]boundMethodVal),
-		methodExprs:          make(map[LocalID]boundMethodExpr),
+		methodVals:           make(map[LocalID][]boundMethodVal),
+		methodExprs:          make(map[LocalID][]boundMethodExpr),
 		closureEffects:       make(map[LocalID]closureEffectSummary),
 		scopedParam:          -1,
 		ownsScopedParam:      scopedFirstParam,
@@ -881,6 +1062,9 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 		capturedOuter:        make(map[LocalID]bool),
 	}
 
+	if readOnlyFirstParam || scopedFirstParam || inBorrowField || inCloneCallback {
+		cfn.IsSingleCallClosure = true
+	}
 	var paramIDs []LocalID
 	if fl.Type != nil {
 		if fl.Type.Params != nil {
@@ -918,9 +1102,61 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 		cb.scopedParam = paramIDs[0]
 		cb.scopedAliases[paramIDs[0]] = true
 	}
+	// P129: Propagate scoped/read-only taint to parameters of immediately
+	// invoked or deferred closures (`defer func(x Mut[int]) { escaped = x }(g)`
+	// or `defer func(s []int) { s[0] = 77 }(*p)`).
+	for _, idx := range extraScopedParams {
+		if idx >= 0 && idx < len(paramIDs) && paramIDs[idx] >= 0 {
+			cb.scopedAliases[paramIDs[idx]] = true
+			if cb.scopedParam < 0 {
+				cb.scopedParam = paramIDs[idx]
+			}
+		}
+	}
+	for _, idx := range extraReadOnlyParams {
+		if idx >= 0 && idx < len(paramIDs) && paramIDs[idx] >= 0 {
+			cb.readOnlyAliases[paramIDs[idx]] = true
+			cb.fn.Locals[paramIDs[idx]].Kind = KindRef
+			cb.fn.Locals[paramIDs[idx]].IsContainer = false
+		}
+	}
 
 	// Register captured outer variables as parameters so they start initialized
 	// and are not treated as closure-owned MustDrop leaks.
+	outerToInner := make(map[LocalID]LocalID)
+	innerToOuter := make(map[LocalID]LocalID)
+	ensureOuterCaptured := func(outerID LocalID, pos token.Pos) (LocalID, bool) {
+		if innerID, ok := outerToInner[outerID]; ok {
+			return innerID, true
+		}
+		v := b.varOfLocal(outerID)
+		if v == nil {
+			return -1, false
+		}
+		id := cb.ensureVar(v, pos, true)
+		outerToInner[outerID] = id
+		innerToOuter[id] = outerID
+		if b.fn.Locals[outerID].IsGlobal {
+			cb.fn.Locals[id].IsGlobal = true
+		} else {
+			cb.fn.Locals[id].IsCapturedOuter = true
+		}
+		if b.scopedParam >= 0 && b.scopedAliases[outerID] {
+			cb.scopedAliases[id] = true
+			if cb.scopedParam < 0 {
+				cb.scopedParam = id
+			}
+		}
+		if b.readOnlyAliases[outerID] {
+			cb.readOnlyAliases[id] = true
+			cb.fn.Locals[id].Kind = KindRef
+			cb.fn.Locals[id].IsContainer = false
+		}
+		if scopedFirstParam || b.scopedParam < 0 || b.capturedOuter[outerID] {
+			cb.capturedOuter[id] = true
+		}
+		return id, true
+	}
 	ast.Inspect(fl.Body, func(n ast.Node) bool {
 		ident, ok := n.(*ast.Ident)
 		if !ok || ident.Name == "_" {
@@ -928,28 +1164,65 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 		}
 		if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
 			if outerID, existsInOuter := b.vars[v]; existsInOuter {
-				id := cb.ensureVar(v, ident.Pos(), true)
-				// Propagate enclosing scoped-callback aliases and outer-scope
-				// classification into nested closures (P01) so `func() { escaped = g }()`
-				// inside `WithLock` cannot smuggle guards or read-only aliases out.
-				if b.scopedParam >= 0 && b.scopedAliases[outerID] {
-					cb.scopedAliases[id] = true
-					if cb.scopedParam < 0 {
-						cb.scopedParam = id
-					}
-				}
-				if b.readOnlyAliases[outerID] {
-					cb.readOnlyAliases[id] = true
-					cb.fn.Locals[id].Kind = KindRef
-					cb.fn.Locals[id].IsContainer = false
-				}
-				if scopedFirstParam || b.scopedParam < 0 || b.capturedOuter[outerID] {
-					cb.capturedOuter[id] = true
-				}
+				ensureOuterCaptured(outerID, ident.Pos())
 			}
 		}
 		return true
 	})
+
+	// P123: Propagate enclosing closureEffects, methodVals, and methodExprs into
+	// nested closures so calling an outer closure/method-value/method-expr inside
+	// a nested closure (e.g. `func() { r := x.Borrow(); setX(99); r.Deref() }()`)
+	// enforces its read/write/drop effects against the nested closure's loans!
+	remapOuterPlace := func(p Place) (Place, bool) {
+		innerBase, ok := ensureOuterCaptured(p.Base, fl.Pos())
+		if !ok {
+			return Place{}, false
+		}
+		return Place{Base: innerBase, Projections: append([]Projection(nil), p.Projections...)}, true
+	}
+	remapOuterPlaces := func(ps []Place) []Place {
+		var out []Place
+		for _, p := range ps {
+			if rp, ok := remapOuterPlace(p); ok {
+				out = append(out, rp)
+			}
+		}
+		return out
+	}
+	initialOuterIDs := make([]LocalID, 0, len(outerToInner))
+	for oid := range outerToInner {
+		initialOuterIDs = append(initialOuterIDs, oid)
+	}
+	for _, oid := range initialOuterIDs {
+		innerID := outerToInner[oid]
+		if ce, hasCE := b.closureEffects[oid]; hasCE {
+			remapped := closureEffectSummary{
+				mustDrops:        remapOuterPlaces(ce.mustDrops),
+				mayDrops:         remapOuterPlaces(ce.mayDrops),
+				ownershipIntakes: remapOuterPlaces(ce.ownershipIntakes),
+				writes:           remapOuterPlaces(ce.writes),
+				reads:            remapOuterPlaces(ce.reads),
+			}
+			cb.closureEffects[innerID] = remapped
+		}
+		if mvs, hasMV := b.methodVals[oid]; hasMV {
+			var remappedMVs []boundMethodVal
+			for _, mv := range mvs {
+				if rp, ok := remapOuterPlace(mv.recvPlace); ok {
+					mvCopy := mv
+					mvCopy.recvPlace = rp
+					remappedMVs = append(remappedMVs, mvCopy)
+				}
+			}
+			if len(remappedMVs) > 0 {
+				cb.methodVals[innerID] = remappedMVs
+			}
+		}
+		if mes, hasME := b.methodExprs[oid]; hasME {
+			cb.methodExprs[innerID] = append([]boundMethodExpr(nil), mes...)
+		}
+	}
 
 	// Hold an active loan on each enclosing locked mutex's synthetic lock-state
 	// local so re-entrant `m.WithLock(...)` (including through a cloned handle
@@ -967,6 +1240,30 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 	}
 
 	cb.lowerBlockStmt(fl.Body)
+
+	// P123_b: Propagate scoped/read-only taint assigned to an outer local inside
+	// an inner closure (e.g. `var tmp own.Mut[int]; func() { tmp = g }()`) back
+	// to the enclosing scoped callback builder.
+	if b.scopedParam >= 0 && !scopedFirstParam {
+		for innerID := range cb.scopedAliases {
+			if oid, ok := innerToOuter[innerID]; ok && oid != b.scopedParam {
+				if b.scopedAliases == nil {
+					b.scopedAliases = make(map[LocalID]bool)
+				}
+				b.scopedAliases[oid] = true
+			}
+		}
+	}
+	if (len(b.readOnlyAliases) > 0 || len(b.readOnlyPlaces) > 0) && !readOnlyFirstParam {
+		for innerID := range cb.readOnlyAliases {
+			if oid, ok := innerToOuter[innerID]; ok && oid != b.scopedParam {
+				if b.readOnlyAliases == nil {
+					b.readOnlyAliases = make(map[LocalID]bool)
+				}
+				b.readOnlyAliases[oid] = true
+			}
+		}
+	}
 
 	if !cb.isTerminated() {
 		cb.emitEscapedBorrowReads(fl.Body.Rbrace)
@@ -995,8 +1292,193 @@ func (b *builder) buildClosureFuncCore(fl *ast.FuncLit, readOnlyFirstParam, scop
 }
 
 func (b *builder) emitEscapedBorrowReads(pos token.Pos) {
+	// P141: Replay deferred closure effects in reverse (LIFO) order so later
+	// defers run before earlier defers (catching mutate-before-read conflicts
+	// while allowing valid read-before-mutate LIFO ordering).
+	for i := len(b.deferredEffects) - 1; i >= 0; i-- {
+		de := b.deferredEffects[i]
+		p := de.pos
+		if !p.IsValid() {
+			p = pos
+		}
+		for _, wp := range de.writes {
+			b.emit(&StmtWrite{Place: wp, Pos: p})
+		}
+		for _, rp := range de.reads {
+			b.emit(&StmtRead{Place: rp, Pos: p})
+		}
+	}
 	for _, id := range b.escapedBorrows {
 		b.emit(&StmtRead{Place: LocalPlace(id), Pos: pos})
+	}
+}
+
+func (b *builder) replayDeferredNamedAssigns() {
+	for _, dna := range b.deferredNamedAssigns {
+		if len(dna.target.Projections) == 0 {
+			tp := dna.target
+			b.lowerExprInto(dna.rhs, &tp)
+		} else {
+			if tmpPlace, hasTmp := b.resolveOrMaterializePlace(dna.rhs); hasTmp {
+				b.assignTempToProjectedLHS(dna.target, tmpPlace, dna.pos)
+			} else {
+				b.lowerExpr(dna.rhs)
+			}
+		}
+	}
+}
+
+func (b *builder) isEscapedBorrow(id LocalID) bool {
+	for _, eid := range b.escapedBorrows {
+		if eid == id {
+			return true
+		}
+	}
+	for _, de := range b.deferredEffects {
+		for _, rp := range de.reads {
+			if rp.Base == id {
+				return true
+			}
+		}
+		for _, wp := range de.writes {
+			if wp.Base == id {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func mergeDeferredEffects(base, extra []deferredEffect) []deferredEffect {
+	if len(extra) == 0 {
+		return append([]deferredEffect(nil), base...)
+	}
+	if len(base) == 0 {
+		return append([]deferredEffect(nil), extra...)
+	}
+	out := append([]deferredEffect(nil), base...)
+	seen := make(map[token.Pos]bool, len(base))
+	for _, de := range base {
+		seen[de.pos] = true
+	}
+	for _, de := range extra {
+		if !seen[de.pos] {
+			seen[de.pos] = true
+			out = append(out, de)
+		}
+	}
+	return out
+}
+
+func mergeDeferredNamedAssigns(base, extra []deferredNamedAssign) []deferredNamedAssign {
+	if len(extra) == 0 {
+		return append([]deferredNamedAssign(nil), base...)
+	}
+	if len(base) == 0 {
+		return append([]deferredNamedAssign(nil), extra...)
+	}
+	out := append([]deferredNamedAssign(nil), base...)
+	type dnaKey struct {
+		target string
+		pos    token.Pos
+	}
+	seen := make(map[dnaKey]bool, len(base))
+	for _, d := range base {
+		seen[dnaKey{d.target.Key(), d.pos}] = true
+	}
+	for _, d := range extra {
+		k := dnaKey{d.target.Key(), d.pos}
+		if !seen[k] {
+			seen[k] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (b *builder) recordDeferredToBlock(targetBB BlockID) {
+	if len(b.escapedBorrows) > 0 {
+		if b.blockEscaped == nil {
+			b.blockEscaped = make(map[BlockID][]LocalID)
+		}
+		b.blockEscaped[targetBB] = mergeEscapedBorrows(b.blockEscaped[targetBB], b.escapedBorrows)
+	}
+	if len(b.deferredEffects) > 0 {
+		if b.blockDeferredEffects == nil {
+			b.blockDeferredEffects = make(map[BlockID][]deferredEffect)
+		}
+		b.blockDeferredEffects[targetBB] = mergeDeferredEffects(b.blockDeferredEffects[targetBB], b.deferredEffects)
+	}
+	if len(b.deferredNamedAssigns) > 0 {
+		if b.blockDeferredNamed == nil {
+			b.blockDeferredNamed = make(map[BlockID][]deferredNamedAssign)
+		}
+		b.blockDeferredNamed[targetBB] = mergeDeferredNamedAssigns(b.blockDeferredNamed[targetBB], b.deferredNamedAssigns)
+	}
+}
+
+func (b *builder) mergeDeferredFromBlock(bb BlockID) {
+	if esc := b.blockEscaped[bb]; len(esc) > 0 {
+		b.escapedBorrows = mergeEscapedBorrows(b.escapedBorrows, esc)
+	}
+	if eff := b.blockDeferredEffects[bb]; len(eff) > 0 {
+		b.deferredEffects = mergeDeferredEffects(b.deferredEffects, eff)
+	}
+	if dna := b.blockDeferredNamed[bb]; len(dna) > 0 {
+		b.deferredNamedAssigns = mergeDeferredNamedAssigns(b.deferredNamedAssigns, dna)
+	}
+}
+
+// spliceBackwardGotoDefers handles a backward `goto label` when defers were
+// registered before the jump (P140: GotoBeforeDeferBorrow / GotoBeforeDeferNamedReturn):
+// replays deferred named return assignments before the jump and splices deferred
+// borrow reads/effects into all return blocks reachable from labelBB.
+func (b *builder) spliceBackwardGotoDefers(labelBB BlockID, pos token.Pos) {
+	if len(b.deferredNamedAssigns) > 0 {
+		b.replayDeferredNamedAssigns()
+	}
+	if len(b.escapedBorrows) == 0 && len(b.deferredEffects) == 0 {
+		return
+	}
+	visited := make(map[BlockID]bool)
+	queue := []BlockID{labelBB}
+	visited[labelBB] = true
+	for len(queue) > 0 {
+		bid := queue[0]
+		queue = queue[1:]
+		if int(bid) < 0 || int(bid) >= len(b.fn.Blocks) {
+			continue
+		}
+		bb := b.fn.Blocks[bid]
+		if bb.Term == nil {
+			continue
+		}
+		switch bb.Term.(type) {
+		case *TermReturn, *TermUnreachable:
+			for i := len(b.deferredEffects) - 1; i >= 0; i-- {
+				de := b.deferredEffects[i]
+				p := de.pos
+				if !p.IsValid() {
+					p = pos
+				}
+				for _, wp := range de.writes {
+					bb.Stmts = append(bb.Stmts, &StmtWrite{Place: wp, Pos: p})
+				}
+				for _, rp := range de.reads {
+					bb.Stmts = append(bb.Stmts, &StmtRead{Place: rp, Pos: p})
+				}
+			}
+			for _, id := range b.escapedBorrows {
+				bb.Stmts = append(bb.Stmts, &StmtRead{Place: LocalPlace(id), Pos: pos})
+			}
+		default:
+			for _, succ := range bb.Term.Successors() {
+				if !visited[succ] {
+					visited[succ] = true
+					queue = append(queue, succ)
+				}
+			}
+		}
 	}
 }
 
@@ -1279,6 +1761,11 @@ func (b *builder) exprCarriesReadOnlyRef(expr ast.Expr) bool {
 	if !ContainsRefType(t) {
 		return false
 	}
+	// P159: Thread-safe shared handles (own.Shared, own.Mutex, own.RWMutex)
+	// whose inner type cannot hold a borrow are safe to clone/return from scoped callbacks.
+	if pkgPath, typeName, isPtr := namedTypeInfo(t); !isPtr && isOwnPkgPath(pkgPath) && (typeName == "Shared" || typeName == "Mutex" || typeName == "RWMutex") && !TypeCanHoldBorrow(t) {
+		return false
+	}
 	switch e := unwrapParens(expr).(type) {
 	case *ast.Ident:
 		if e.Name == "_" {
@@ -1316,7 +1803,15 @@ func (b *builder) exprCarriesReadOnlyRef(expr ast.Expr) bool {
 		if id, ok := unwrapParens(e.Fun).(*ast.Ident); ok {
 			if _, isBuiltin := b.info.ObjectOf(id).(*types.Builtin); isBuiltin {
 				switch id.Name {
-				case "make", "new", "len", "cap":
+				case "make", "len", "cap":
+					return false
+				case "new":
+					// P112: Go 1.26+ `new(expr)` copies a value expression into a new pointer.
+					if len(e.Args) == 1 {
+						if tv, ok := b.info.Types[e.Args[0]]; ok && !tv.IsType() {
+							return b.exprCarriesReadOnlyRef(e.Args[0])
+						}
+					}
 					return false
 				case "append":
 					if len(e.Args) == 0 {
@@ -1386,6 +1881,14 @@ func (b *builder) exprCarriesScopedRef(expr ast.Expr) bool {
 	}
 	t := b.info.TypeOf(expr)
 	if !ContainsRefType(t) {
+		k, _, _ := b.classifyTypeForBuilder(t)
+		if k != KindOwned && k != KindMut {
+			return false
+		}
+	}
+	// P159: Thread-safe shared handles (own.Shared, own.Mutex, own.RWMutex)
+	// whose inner type cannot hold a borrow are safe to clone/return from scoped callbacks.
+	if pkgPath, typeName, isPtr := namedTypeInfo(t); !isPtr && isOwnPkgPath(pkgPath) && (typeName == "Shared" || typeName == "Mutex" || typeName == "RWMutex") && !TypeCanHoldBorrow(t) {
 		return false
 	}
 	switch e := unwrapParens(expr).(type) {
@@ -1401,6 +1904,9 @@ func (b *builder) exprCarriesScopedRef(expr ast.Expr) bool {
 		return false
 	case *ast.UnaryExpr:
 		if e.Op == token.AND {
+			if _, isLit := unwrapParens(e.X).(*ast.CompositeLit); isLit {
+				return b.exprCarriesScopedRef(e.X)
+			}
 			return b.exprRootIsScopedAlias(e.X)
 		}
 		return b.exprCarriesScopedRef(e.X)
@@ -1426,7 +1932,15 @@ func (b *builder) exprCarriesScopedRef(expr ast.Expr) bool {
 		if id, ok := unwrapParens(e.Fun).(*ast.Ident); ok {
 			if _, isBuiltin := b.info.ObjectOf(id).(*types.Builtin); isBuiltin {
 				switch id.Name {
-				case "make", "new", "len", "cap":
+				case "make", "len", "cap":
+					return false
+				case "new":
+					// P112: Go 1.26+ `new(expr)` copies a value expression into a new pointer.
+					if len(e.Args) == 1 {
+						if tv, ok := b.info.Types[e.Args[0]]; ok && !tv.IsType() {
+							return b.exprCarriesScopedRef(e.Args[0])
+						}
+					}
 					return false
 				case "append":
 					if len(e.Args) == 0 {
@@ -1577,7 +2091,7 @@ func (b *builder) isOuterWriteTarget(lhs ast.Expr) bool {
 				// Package-level global or outer variable not declared locally.
 				return true
 			}
-			return b.capturedOuter[id]
+			return b.capturedOuter[id] || b.fn.Locals[id].IsGlobal
 		default:
 			return false
 		}
@@ -1597,8 +2111,10 @@ func (b *builder) checkScopedCallbackEscape(lhs, rhs ast.Expr, pos token.Pos) {
 			if p, ok := b.placeOf(lhs); ok {
 				if len(p.Projections) == 0 {
 					b.readOnlyAliases[p.Base] = true
-					b.fn.Locals[p.Base].Kind = KindRef
-					b.fn.Locals[p.Base].IsContainer = false
+					if b.branchDepth == 0 {
+						b.fn.Locals[p.Base].Kind = KindRef
+						b.fn.Locals[p.Base].IsContainer = false
+					}
 				} else {
 					if b.readOnlyPlaces == nil {
 						b.readOnlyPlaces = make(map[string]bool)
@@ -1606,16 +2122,45 @@ func (b *builder) checkScopedCallbackEscape(lhs, rhs ast.Expr, pos token.Pos) {
 					b.readOnlyPlaces[p.Key()] = true
 				}
 			}
-		} else if len(b.readOnlyPlaces) > 0 {
-			if p, ok := b.placeOf(lhs); ok && len(p.Projections) > 0 {
-				delete(b.readOnlyPlaces, p.Key())
+		} else {
+			if p, ok := b.placeOf(lhs); ok {
+				if len(p.Projections) == 0 {
+					// P152_b: Reassigning a read-only local alias (`s = []int{1, 2}`)
+					// to fresh non-read-only storage clears its read-only taint and
+					// restores its static Kind (any prior writes already emitted E004).
+					if p.Base != b.scopedParam && b.readOnlyAliases[p.Base] {
+						delete(b.readOnlyAliases, p.Base)
+						if b.branchDepth == 0 {
+							baseKind, _, _ := b.classifyTypeForBuilder(b.fn.Locals[p.Base].Type)
+							b.fn.Locals[p.Base].Kind = baseKind
+							b.fn.Locals[p.Base].IsContainer = (baseKind == KindRef || baseKind == KindMut) && isContainerType(b.fn.Locals[p.Base].Type, b.reg)
+						}
+					}
+				} else if len(b.readOnlyPlaces) > 0 {
+					delete(b.readOnlyPlaces, p.Key())
+				}
 			}
 		}
 	}
 	if b.scopedParam < 0 {
 		return
 	}
+	// P129_b: Track local aliases of outer slice/map/pointer variables inside a
+	// scoped callback (`local := dst; local[0] = g`) as outer write targets.
+	if p, ok := b.placeOf(lhs); ok && len(p.Projections) == 0 && p.Base != b.scopedParam && !b.fn.Locals[p.Base].IsParam {
+		if ContainsRefType(b.info.TypeOf(rhs)) && b.isOuterWriteTarget(rhs) {
+			if b.capturedOuter == nil {
+				b.capturedOuter = make(map[LocalID]bool)
+			}
+			b.capturedOuter[p.Base] = true
+		} else if b.capturedOuter[p.Base] && b.branchDepth == 0 {
+			delete(b.capturedOuter, p.Base)
+		}
+	}
 	if !b.exprCarriesScopedRef(rhs) {
+		if p, ok := b.placeOf(lhs); ok && len(p.Projections) == 0 && p.Base != b.scopedParam {
+			delete(b.scopedAliases, p.Base)
+		}
 		return
 	}
 	if b.isOuterWriteTarget(lhs) {
@@ -1695,6 +2240,12 @@ func (b *builder) writeTargetPlaceOf(expr ast.Expr) (Place, bool) {
 		if base, ok := b.writeTargetPlaceOf(e.X); ok {
 			return base.WithIndex(), true
 		}
+	case *ast.SliceExpr:
+		// P131: Subslice expressions like `(*p)[:1]` or `sh.Deref()[:1]` alias
+		// the underlying slice backing storage for `clear`/`copy`/`append`.
+		if base, ok := b.writeTargetPlaceOf(e.X); ok {
+			return base, true
+		}
 	case *ast.SelectorExpr:
 		if sel, ok := b.info.Selections[e]; ok && sel.Kind() == types.FieldVal {
 			if base, ok := b.writeTargetPlaceOf(e.X); ok {
@@ -1749,6 +2300,10 @@ func (b *builder) placeOf(expr ast.Expr) (Place, bool) {
 			return Place{}, false
 		}
 		if id, exists := b.vars[v]; exists {
+			return LocalPlace(id), true
+		}
+		if isPkgGlobalVar(v) {
+			id := b.ensureGlobalVar(v, e.Pos())
 			return LocalPlace(id), true
 		}
 		return Place{}, false
@@ -1865,10 +2420,26 @@ func (b *builder) lowerStmt(stmt ast.Stmt, label string) {
 		b.lowerBranchStmt(s)
 	case *ast.LabeledStmt:
 		labelBB := b.getOrCreateLabelBlock(s.Label.Name)
-		if !b.isTerminated() {
+		wasTerminated := b.isTerminated()
+		if !wasTerminated {
+			b.recordDeferredToBlock(labelBB)
 			b.terminate(&TermGoto{Target: labelBB})
 		}
 		b.cur = labelBB
+		if b.loweredBlocks == nil {
+			b.loweredBlocks = make(map[BlockID]bool)
+		}
+		b.loweredBlocks[labelBB] = true
+		if wasTerminated {
+			// P165 / P140: Previous block ended in return/goto/panic, so only
+			// deferred borrows/effects flowing into labelBB via explicit jumps
+			// are live at labelBB.
+			b.escapedBorrows = append([]LocalID(nil), b.blockEscaped[labelBB]...)
+			b.deferredEffects = append([]deferredEffect(nil), b.blockDeferredEffects[labelBB]...)
+			b.deferredNamedAssigns = append([]deferredNamedAssign(nil), b.blockDeferredNamed[labelBB]...)
+		} else {
+			b.mergeDeferredFromBlock(labelBB)
+		}
 		b.lowerStmt(s.Stmt, s.Label.Name)
 	case *ast.SendStmt:
 		b.lowerSendStmt(s)
@@ -1877,10 +2448,26 @@ func (b *builder) lowerStmt(stmt ast.Stmt, label string) {
 	}
 }
 
+func (b *builder) emitGenericStaticForExpr(expr ast.Expr, reason string, pos token.Pos) {
+	if !b.treatTypeParamsOwned || expr == nil {
+		return
+	}
+	for _, tp := range allTypeParamsInExpr(expr, b.info) {
+		b.emit(&StmtGenericBoundError{
+			Kind:      GenericStaticRequired,
+			FuncName:  reason,
+			TypeParam: tp.Obj().Name(),
+			TypeArg:   tp.Obj().Name(),
+			Pos:       pos,
+		})
+	}
+}
+
 func (b *builder) lowerSendStmt(s *ast.SendStmt) {
 	b.lowerExpr(s.Chan)
+	b.emitGenericStaticForExpr(s.Value, "chan send", s.Pos())
 	valType := b.info.TypeOf(s.Value)
-	if b.scopedParam >= 0 && ContainsRefType(valType) && b.exprMentionsScopedAlias(s.Value) {
+	if b.scopedParam >= 0 && ContainsRefType(valType) && b.exprCarriesScopedRef(s.Value) {
 		b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: s.Pos()})
 	}
 	valKind, _, _ := classifyType(valType, b.reg)
@@ -1907,7 +2494,7 @@ func (b *builder) lowerSendStmt(s *ast.SendStmt) {
 		if len(p.Projections) > 0 {
 			effKind = valKind
 		}
-		if effKind == KindRef || effKind == KindMut || (len(p.Projections) == 0 && b.localHoldsBorrow(p.Base)) {
+		if effKind == KindRef || effKind == KindMut || ((len(p.Projections) == 0 || TypeCanHoldBorrow(valType)) && b.localHoldsBorrow(p.Base)) {
 			if (effKind == KindRef || effKind == KindMut) && len(p.Projections) == 0 && b.fn.Locals[p.Base].Kind != KindRef && b.fn.Locals[p.Base].Kind != KindMut {
 				b.fn.Locals[p.Base].Kind = effKind
 			}
@@ -2031,6 +2618,15 @@ func (b *builder) lowerDeclStmt(s *ast.DeclStmt) {
 		}
 
 		if len(vs.Values) == 1 && len(vs.Names) > 1 {
+			// P130_b: Check scoped callback escape on multi-value `var g2, _ = passthrough(g)`.
+			for _, ident := range vs.Names {
+				if ident.Name == "_" {
+					continue
+				}
+				if ContainsRefType(b.info.TypeOf(ident)) {
+					b.checkScopedCallbackEscape(ident, vs.Values[0], s.Pos())
+				}
+			}
 			b.lowerMultiRHS(vs.Values[0], targets, s.Pos())
 			continue
 		}
@@ -2056,6 +2652,9 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 		b.lowerExpr(s.Rhs[0])
 		b.lowerIndexSubexprs(s.Lhs[0])
 		if p, ok := b.writeTargetPlaceOf(s.Lhs[0]); ok {
+			if b.isReadOnlyPlace(p) || (b.readOnlyAliases[p.Base] && p.Base != b.scopedParam && len(p.Projections) > 0) {
+				b.emitReadOnlyPlaceWrite(s.Pos())
+			}
 			b.emit(&StmtWrite{Place: p, Pos: s.Pos()})
 		} else {
 			b.lowerExpr(s.Lhs[0])
@@ -2107,6 +2706,11 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 				b.lowerDiscardedExpr(rhs)
 				continue
 			}
+			// P135: Reject escaping a raw pointer from `m.Ptr()` via parallel
+			// assignment (`p, _ := m.Ptr(), 0`).
+			if mp, ok := b.mutPtrCallPlace(rhs); ok {
+				b.emit(&StmtRawPtrEscape{Place: mp, Pos: rhs.Pos()})
+			}
 			b.lowerIndexSubexprs(lhs)
 			rhsType := b.info.TypeOf(rhs)
 			tmp := b.newTemp(rhsType, KindCopy, rhs.Pos())
@@ -2124,7 +2728,15 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 				b.lowerExpr(lhs)
 				continue
 			}
+			if b.fn.Locals[lhsPlace.Base].IsGlobal {
+				b.checkGlobalClosureOrMethodEscape(s.Rhs[i], s.Pos())
+				b.emitGenericStaticForExpr(s.Rhs[i], "package global", s.Pos())
+			}
 			if len(lhsPlace.Projections) > 0 {
+				// P131_b: Parallel assignment into a read-only place (`box.S[0], _ = 88, 0`).
+				if b.isReadOnlyPlacePrefix(lhsPlace) || (b.readOnlyAliases[lhsPlace.Base] && lhsPlace.Base != b.scopedParam) {
+					b.emitReadOnlyPlaceWrite(s.Pos())
+				}
 				b.assignTempToProjectedLHS(lhsPlace, tmpPlace, s.Pos())
 				continue
 			}
@@ -2140,7 +2752,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 			srcKind := b.fn.Locals[tmpPlace.Base].Kind
 			isMove := srcKind == KindOwned || srcKind == KindMut
 			if (srcKind == KindRef || srcKind == KindMut) && b.fn.Locals[lhsPlace.Base].Kind == KindCopy {
-				b.fn.Locals[lhsPlace.Base].Kind = srcKind
+				b.upgradeLocalKind(lhsPlace.Base, srcKind)
 			}
 			b.emit(&StmtAssign{
 				Target: lhsPlace,
@@ -2161,7 +2773,22 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 			b.lowerDiscardedExpr(rhs)
 			continue
 		}
-		b.lowerIndexSubexprs(lhs)
+		// P138: Map key ownership & borrow tracking for `m[key] = val`.
+		handledMapKey := false
+		if idxExpr, ok := unwrapParens(lhs).(*ast.IndexExpr); ok {
+			if xt := b.info.TypeOf(idxExpr.X); xt != nil {
+				if _, isMap := types.Unalias(xt).Underlying().(*types.Map); isMap {
+					if mp, okM := b.placeOf(idxExpr.X); okM {
+						b.lowerIndexSubexprs(idxExpr.X)
+						b.lowerMapKeyStore(mp, idxExpr.Index, s.Pos())
+						handledMapKey = true
+					}
+				}
+			}
+		}
+		if !handledMapKey {
+			b.lowerIndexSubexprs(lhs)
+		}
 		lhsPlace, ok := b.writeTargetPlaceOf(lhs)
 		if !ok {
 			// P90: Self-append through Mut.Ptr (`*ms.Ptr() = append(*ms.Ptr(), ...)`)
@@ -2187,6 +2814,10 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 			b.inEscaping = prevEsc
 			continue
 		}
+		if b.fn.Locals[lhsPlace.Base].IsGlobal {
+			b.checkGlobalClosureOrMethodEscape(rhs, s.Pos())
+			b.emitGenericStaticForExpr(rhs, "package global", s.Pos())
+		}
 		if len(lhsPlace.Projections) == 0 {
 			delete(b.errGuards, lhsPlace.Base)
 			b.checkGenericInterfaceConversion(b.fn.Locals[lhsPlace.Base].Type, b.info.TypeOf(rhs), rhs.Pos())
@@ -2210,8 +2841,8 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 				}
 			}
 			// ev_p08_field_alias: Writing through a read-only slice/map/pointer
-			// field stored in a local struct (e.g. `box.s = *p; box.s[0] = 9`).
-			if b.isReadOnlyPlacePrefix(lhsPlace) {
+			// field or local alias (e.g. `box.s = *p; box.s[0] = 9` or `s := *p; s[0] = 9`).
+			if b.isReadOnlyPlacePrefix(lhsPlace) || (b.readOnlyAliases[lhsPlace.Base] && lhsPlace.Base != b.scopedParam) {
 				b.emitReadOnlyPlaceWrite(s.Pos())
 			}
 			// P111: Recognize projected self-append (`s[0] = append(s[0], ...)` or
@@ -2229,7 +2860,7 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 				}
 			}
 			// Struct field, deref, or slice/map index write: s.A = v or sl[i] = v.
-			rhsKind, _, _ := classifyType(b.info.TypeOf(rhs), b.reg)
+			rhsKind, _, _ := b.classifyTypeForBuilder(b.info.TypeOf(rhs))
 			// P26: Assigning a closure or closure local into a struct field (`h.fn = func()...`).
 			if lhsPlace.Projections[len(lhsPlace.Projections)-1].Kind == ProjField {
 				if fl, ok := unwrapParens(rhs).(*ast.FuncLit); ok && fl.Body != nil {
@@ -2237,7 +2868,34 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 					b.buildClosureFunc(fl)
 					if len(b.closures) > prevClosures {
 						summary := b.summarizeClosure(fl, b.closures[prevClosures])
-						if len(summary.mustDrops) > 0 || len(summary.mayDrops) > 0 || len(summary.ownershipIntakes) > 0 || len(summary.writes) > 0 || len(summary.reads) > 0 {
+						// P126: Attach any local borrow captured by `h.fn = func() { ... r.Deref() ... }`
+						// onto `h` (`lhsPlace.Base`) so dropping `x` or returning `h` triggers E006/E007.
+						seenCap := make(map[LocalID]bool)
+						ast.Inspect(fl.Body, func(n ast.Node) bool {
+							id, ok := n.(*ast.Ident)
+							if !ok || id.Name == "_" {
+								return true
+							}
+							if v, ok := b.info.ObjectOf(id).(*types.Var); ok {
+								if cid, exists := b.vars[v]; exists && !seenCap[cid] {
+									ck := b.fn.Locals[cid].Kind
+									if ck == KindRef || ck == KindMut {
+										seenCap[cid] = true
+										bk := BorrowShared
+										if ck == KindMut {
+											bk = BorrowMut
+										}
+										b.addReborrowMerge(lhsPlace.Base, cid, bk, id.Pos(), true)
+										if summary.capturedBorrows == nil {
+											summary.capturedBorrows = make(map[string]bool)
+										}
+										summary.capturedBorrows[LocalPlace(cid).Key()] = true
+									}
+								}
+							}
+							return true
+						})
+						if len(summary.mustDrops) > 0 || len(summary.mayDrops) > 0 || len(summary.ownershipIntakes) > 0 || len(summary.writes) > 0 || len(summary.reads) > 0 || len(summary.returnedOrigins) > 0 {
 							if b.fieldClosureEffects == nil {
 								b.fieldClosureEffects = make(map[string]closureEffectSummary)
 							}
@@ -2286,6 +2944,15 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 					continue
 				}
 			}
+			// P144: Allow schema/directive calls returning borrows into a projected
+			// field (`p.A = FirstRef(a)` / `p.A = b1.Bytes()`) to merge borrow origins
+			// onto `lhsPlace.Base` via `tryLowerSchemaCall`.
+			if call, isCall := unwrapParens(rhs).(*ast.CallExpr); isCall {
+				if b.tryLowerSchemaCall(call, []*Place{&lhsPlace}) {
+					b.emit(&StmtWrite{Place: lhsPlace, Pos: s.Pos()})
+					continue
+				}
+			}
 			// P95: Catch storing a boxed/wrapped local borrow (`dst[0] = any(local.Borrow())`
 			// or `dst[0] = own.New(local.Borrow())`) into an out-parameter slot.
 			if bp, bk, hasBorrow := b.resolveBorrowArg(rhs); hasBorrow {
@@ -2316,9 +2983,9 @@ func (b *builder) lowerAssignStmt(s *ast.AssignStmt) {
 	}
 }
 
-// checkGlobalBorrowEscape rejects assigning a local borrow (`own.Ref`/`own.Mut`)
-// or a closure capturing a local borrow into a package-level global variable.
-func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
+// checkGlobalClosureOrMethodEscape rejects storing a closure capturing local
+// borrows/owned values or a bound method value on a borrow into a package global.
+func (b *builder) checkGlobalClosureOrMethodEscape(rhs ast.Expr, pos token.Pos) bool {
 	u := unwrapParens(rhs)
 	if fl, ok := u.(*ast.FuncLit); ok && fl.Body != nil {
 		seen := make(map[LocalID]bool)
@@ -2329,7 +2996,7 @@ func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
 				return true
 			}
 			if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
-				if id, exists := b.vars[v]; exists && !seen[id] {
+				if id, exists := b.vars[v]; exists && !b.fn.Locals[id].IsGlobal && !seen[id] {
 					seen[id] = true
 					k := b.fn.Locals[id].Kind
 					if k == KindRef || k == KindMut {
@@ -2348,21 +3015,38 @@ func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
 		if len(caps) > 0 {
 			b.emit(&StmtSpawn{Captured: caps, EscapeCallee: "package global", Pos: pos})
 		}
-		return
+		return true
 	}
-	// P102: Reject storing a closure variable capturing a local KindOwned value
-	// into a package global (`GlobalFn = f`).
-	if p, ok := b.placeOf(u); ok && len(p.Projections) == 0 {
+	// P102 / P119: Reject storing or passing a closure variable capturing a
+	// local KindOwned value or local borrow into a package global / 'static sink.
+	if p, ok := b.placeOf(u); ok && len(p.Projections) == 0 && !b.fn.Locals[p.Base].IsGlobal {
 		if ce, hasCE := b.closureEffects[p.Base]; hasCE {
 			var caps []Place
+			seenCap := make(map[LocalID]bool)
 			for _, cp := range b.closureCapturedOwnedPlaces(ce) {
+				if b.fn.Locals[cp.Base].IsGlobal || seenCap[cp.Base] {
+					continue
+				}
+				seenCap[cp.Base] = true
 				btmp := b.newTemp(nil, KindRef, pos)
 				b.addBorrow(btmp, cp, BorrowShared, pos)
 				caps = append(caps, LocalPlace(btmp))
 			}
+			for _, list := range [][]Place{ce.reads, ce.writes} {
+				for _, cp := range list {
+					if b.fn.Locals[cp.Base].IsGlobal || seenCap[cp.Base] {
+						continue
+					}
+					k := b.fn.Locals[cp.Base].Kind
+					if k == KindRef || k == KindMut || b.localHoldsBorrow(cp.Base) {
+						seenCap[cp.Base] = true
+						caps = append(caps, LocalPlace(cp.Base))
+					}
+				}
+			}
 			if len(caps) > 0 {
 				b.emit(&StmtSpawn{Captured: caps, EscapeCallee: "package global", Pos: pos})
-				return
+				return true
 			}
 		}
 	}
@@ -2370,11 +3054,20 @@ func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
 	// into a package-level global variable.
 	if selExpr, ok := u.(*ast.SelectorExpr); ok {
 		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
-			if rp, ok := b.placeOf(selExpr.X); ok && b.localHoldsBorrow(rp.Base) {
+			if rp, ok := b.placeOf(selExpr.X); ok && !b.fn.Locals[rp.Base].IsGlobal && b.localHoldsBorrow(rp.Base) {
 				b.emit(&StmtSpawn{Captured: []Place{rp}, EscapeCallee: "package global", Pos: pos})
-				return
+				return true
 			}
 		}
+	}
+	return false
+}
+
+// checkGlobalBorrowEscape rejects assigning a local borrow (`own.Ref`/`own.Mut`)
+// or a closure capturing a local borrow into a package-level global variable.
+func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
+	if b.checkGlobalClosureOrMethodEscape(rhs, pos) {
+		return
 	}
 	if p, _, hasBorrow := b.resolveBorrowArg(rhs); hasBorrow {
 		b.emit(&StmtSpawn{Captured: []Place{p}, EscapeCallee: "package global", Pos: pos})
@@ -2400,6 +3093,14 @@ func (b *builder) checkGlobalBorrowEscape(rhs ast.Expr, pos token.Pos) {
 
 func (b *builder) assignTempToProjectedLHS(lhsPlace, srcPlace Place, pos token.Pos) {
 	srcKind := b.fn.Locals[srcPlace.Base].Kind
+	if len(srcPlace.Projections) > 0 {
+		// P162: For projected sources (e.g. `dst.R = src.R` where `src` is a
+		// mixed struct holding both Own and Ref fields), classify the projected
+		// field type instead of inheriting the outer struct's KindOwned.
+		if ft := ResolvePlaceType(b.fn, srcPlace); ft != nil {
+			srcKind, _, _ = b.classifyTypeForBuilder(ft)
+		}
+	}
 	if srcKind == KindRef || srcKind == KindMut {
 		bkind := BorrowShared
 		if srcKind == KindMut {
@@ -2512,13 +3213,105 @@ func (b *builder) lowerMultiRHS(rhs ast.Expr, targets []*Place, pos token.Pos) {
 	}
 }
 
+// typeMayCarryOwnHandle reports whether values of type t could hold an own.*
+// handle or schema-owned/borrowed value (directly, via an interface, or inside
+// a composite/container type). Concrete copyable types like `int`, `string`,
+// `[]int`, or `map[string]int` return false so asserting `any` to them neither
+// moves an owned/mut interface nor taints them as read-only borrows (P152/P153).
+func typeMayCarryOwnHandle(t types.Type, reg *schema.Registry) bool {
+	return typeMayCarryOwnHandleVisited(t, reg, make(map[types.Type]bool))
+}
+
+func typeMayCarryOwnHandleVisited(t types.Type, reg *schema.Registry, visited map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+	if named, ok := t.(*types.Named); ok {
+		if _, _, _, matched := classifyNamed(named, reg); matched {
+			return true
+		}
+		if named.TypeArgs() != nil {
+			for i := 0; i < named.TypeArgs().Len(); i++ {
+				if typeMayCarryOwnHandleVisited(named.TypeArgs().At(i), reg, visited) {
+					return true
+				}
+			}
+		}
+	}
+	switch u := t.Underlying().(type) {
+	case *types.Interface, *types.TypeParam, *types.Signature:
+		return true
+	case *types.Slice:
+		return typeMayCarryOwnHandleVisited(u.Elem(), reg, visited)
+	case *types.Array:
+		return typeMayCarryOwnHandleVisited(u.Elem(), reg, visited)
+	case *types.Pointer:
+		return typeMayCarryOwnHandleVisited(u.Elem(), reg, visited)
+	case *types.Chan:
+		return typeMayCarryOwnHandleVisited(u.Elem(), reg, visited)
+	case *types.Map:
+		return typeMayCarryOwnHandleVisited(u.Key(), reg, visited) || typeMayCarryOwnHandleVisited(u.Elem(), reg, visited)
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if typeMayCarryOwnHandleVisited(u.Field(i).Type(), reg, visited) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *builder) assignTypeAssertInto(srcPlace Place, target *Place, pos token.Pos) {
 	srcKind := b.fn.Locals[srcPlace.Base].Kind
 	tgtLoc := b.fn.Locals[target.Base]
 	tgtKind := tgtLoc.Kind
-	if tgtKind == KindRef || tgtKind == KindMut || ((srcKind == KindRef || srcKind == KindMut) && ContainsRefType(tgtLoc.Type)) {
+	// P125: Preserve bound method values / closure effects across interface
+	// boxing and type assertions (`var a any = x.Set; a.(func(int))(99)`).
+	if len(srcPlace.Projections) == 0 && len(target.Projections) == 0 {
+		if mvs, hasMV := b.methodVals[srcPlace.Base]; hasMV {
+			b.methodVals[target.Base] = append([]boundMethodVal(nil), mvs...)
+		}
+		if mes, hasME := b.methodExprs[srcPlace.Base]; hasME {
+			b.methodExprs[target.Base] = append([]boundMethodExpr(nil), mes...)
+		}
+		if ce, hasCE := b.closureEffects[srcPlace.Base]; hasCE {
+			b.closureEffects[target.Base] = ce
+		}
+	}
+	// P130: Propagate scopedAliases across type assertions (if-comma-ok,
+	// type switches, and multi-value var decls).
+	if b.scopedParam >= 0 && b.scopedAliases[srcPlace.Base] && (ContainsRefType(tgtLoc.Type) || tgtKind == KindOwned || tgtKind == KindMut || tgtKind == KindRef) {
+		if b.scopedAliases == nil {
+			b.scopedAliases = make(map[LocalID]bool)
+		}
+		b.scopedAliases[target.Base] = true
+	}
+	// P131_b: Propagate read-only taint when asserting out of a read-only
+	// projected field (`box.A = *p; switch v := box.A.(type) { case []int: ... }`).
+	srcIsReadOnly := b.readOnlyAliases[srcPlace.Base] || b.isReadOnlyPlace(srcPlace)
+	if srcIsReadOnly && ContainsRefType(tgtLoc.Type) {
+		if b.readOnlyAliases == nil {
+			b.readOnlyAliases = make(map[LocalID]bool)
+		}
+		b.readOnlyAliases[target.Base] = true
+		b.fn.Locals[target.Base].Kind = KindRef
+		b.fn.Locals[target.Base].IsContainer = false
+	}
+	tgtCanCarry := typeMayCarryOwnHandle(tgtLoc.Type, b.reg)
+	if tgtKind == KindRef || tgtKind == KindMut || ((srcKind == KindRef || srcKind == KindMut) && (tgtCanCarry || (srcIsReadOnly && ContainsRefType(tgtLoc.Type)))) {
 		if tgtKind == KindCopy && (srcKind == KindRef || srcKind == KindMut) {
-			b.fn.Locals[target.Base].Kind = srcKind
+			if srcIsReadOnly {
+				if b.readOnlyAliases == nil {
+					b.readOnlyAliases = make(map[LocalID]bool)
+				}
+				b.readOnlyAliases[target.Base] = true
+			}
+			b.upgradeLocalKind(target.Base, srcKind)
 		}
 		b.emit(&StmtAssign{
 			Target: *target,
@@ -2528,7 +3321,10 @@ func (b *builder) assignTypeAssertInto(srcPlace Place, target *Place, pos token.
 		})
 		return
 	}
-	if srcKind == KindOwned || tgtKind == KindOwned {
+	if tgtKind == KindOwned || (srcKind == KindOwned && tgtCanCarry) {
+		if tgtKind == KindCopy && srcKind == KindOwned {
+			b.fn.Locals[target.Base].Kind = KindOwned
+		}
 		// P21: Asserting an interface (e.g. `any`) to a move-only owned type
 		// consumes/moves the interface value so it cannot be downcast twice.
 		b.emit(&StmtAssign{
@@ -2638,6 +3434,64 @@ func (b *builder) lowerIndexSubexprs(expr ast.Expr) {
 	}
 }
 
+// lowerMapKeyStore handles storing a key expression into a map (`m[key] = val`):
+// moves KindOwned / KindMut keys and attaches KindRef / KindMut borrow origins
+// onto the map container so dangling/aliased map keys are caught (P138).
+func (b *builder) lowerMapKeyStore(mapPlace Place, keyExpr ast.Expr, pos token.Pos) {
+	keyType := b.info.TypeOf(keyExpr)
+	keyKind, _, _ := b.classifyTypeForBuilder(keyType)
+	if kp, ok := b.placeOf(keyExpr); ok {
+		if len(kp.Projections) > 0 {
+			b.lowerIndexSubexprs(keyExpr)
+		}
+		effKind := b.fn.Locals[kp.Base].Kind
+		if len(kp.Projections) > 0 {
+			effKind = keyKind
+		}
+		if effKind == KindMut {
+			b.emit(&StmtReborrow{
+				LoanID: -1,
+				Target: mapPlace.Base,
+				Source: kp.Base,
+				Kind:   BorrowMut,
+				Merge:  true,
+				Pos:    pos,
+			})
+			b.emit(&StmtMove{Place: kp, Reason: "map key", Pos: keyExpr.Pos()})
+			return
+		}
+		if effKind == KindRef || b.localHoldsBorrow(kp.Base) {
+			b.addReborrowMerge(mapPlace.Base, kp.Base, b.borrowKindOfLocal(kp.Base), pos, true)
+			if effKind == KindOwned {
+				b.emit(&StmtMove{Place: kp, Reason: "map key", Pos: keyExpr.Pos()})
+			} else {
+				b.emit(&StmtRead{Place: kp, Pos: keyExpr.Pos()})
+			}
+			return
+		}
+		if effKind == KindOwned {
+			b.emit(&StmtMove{Place: kp, Reason: "map key", Pos: keyExpr.Pos()})
+			return
+		}
+		b.emit(&StmtRead{Place: kp, Pos: keyExpr.Pos()})
+		return
+	}
+	if keyKind == KindRef || keyKind == KindMut {
+		if kp, ok := b.resolveOrMaterializePlace(keyExpr); ok {
+			bk := BorrowShared
+			if keyKind == KindMut {
+				bk = BorrowMut
+			}
+			b.addReborrowMerge(mapPlace.Base, kp.Base, bk, pos, true)
+			return
+		}
+	}
+	if bp, bk, hasBorrow := b.resolveBorrowArg(keyExpr); hasBorrow {
+		b.addReborrowMerge(mapPlace.Base, bp.Base, bk, pos, true)
+	}
+	b.lowerValueArg(keyExpr, "map key")
+}
+
 func (b *builder) lowerExprStmt(s *ast.ExprStmt) {
 	if call, ok := unwrapParens(s.X).(*ast.CallExpr); ok {
 		targets := b.materializeDiscardedMustDropTargets(call, nil)
@@ -2652,7 +3506,8 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 		return
 	}
 	if p, ok := b.placeOf(s.Call.Fun); ok && len(p.Projections) == 0 {
-		if mv, hasMV := b.methodVals[p.Base]; hasMV {
+		if mvs, hasMV := b.methodVals[p.Base]; hasMV && len(mvs) == 1 {
+			mv := mvs[0]
 			if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
 				b.emit(&StmtDrop{
 					Place:    mv.recvPlace,
@@ -2665,9 +3520,14 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 			}
 		}
 		if ce, hasCE := b.closureEffects[p.Base]; hasCE {
-			// P19/P20/P101: Keep the deferred closure (if it captures borrows),
+			// P19/P20/P101/P141: Keep the deferred closure (if it captures borrows),
 			// any borrow arguments, and any captured KindOwned locals read/written
-			// (not unconditionally dropped) by the closure live until function exit.
+			// (not unconditionally dropped) by the closure live until function exit,
+			// and replay closure reads/writes in LIFO order.
+			namedSet := make(map[LocalID]bool, len(b.namedResults))
+			for _, nr := range b.namedResults {
+				namedSet[nr] = true
+			}
 			if b.localHoldsBorrow(p.Base) {
 				b.escapedBorrows = append(b.escapedBorrows, p.Base)
 			}
@@ -2675,18 +3535,27 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 			for _, dp := range ce.mustDrops {
 				mustDropBases[dp.Base] = true
 			}
+			var de deferredEffect
+			de.pos = s.Pos()
 			seenEsc := make(map[LocalID]bool)
 			for _, wp := range ce.writes {
-				if !mustDropBases[wp.Base] && !seenEsc[wp.Base] && b.fn.Locals[wp.Base].Kind == KindOwned {
-					seenEsc[wp.Base] = true
-					b.escapedBorrows = append(b.escapedBorrows, wp.Base)
+				if !mustDropBases[wp.Base] && !namedSet[wp.Base] {
+					de.writes = append(de.writes, wp)
+					if !seenEsc[wp.Base] && b.fn.Locals[wp.Base].Kind == KindOwned {
+						seenEsc[wp.Base] = true
+					}
 				}
 			}
 			for _, rp := range ce.reads {
-				if !mustDropBases[rp.Base] && !seenEsc[rp.Base] && b.fn.Locals[rp.Base].Kind == KindOwned {
-					seenEsc[rp.Base] = true
-					b.escapedBorrows = append(b.escapedBorrows, rp.Base)
+				if !mustDropBases[rp.Base] && !namedSet[rp.Base] {
+					de.reads = append(de.reads, rp)
+					if !seenEsc[rp.Base] && b.fn.Locals[rp.Base].Kind == KindOwned {
+						seenEsc[rp.Base] = true
+					}
 				}
+			}
+			if len(de.writes) > 0 || len(de.reads) > 0 {
+				b.deferredEffects = append(b.deferredEffects, de)
 			}
 			if len(ce.namedAssigns) > 0 {
 				b.deferredNamedAssigns = append(b.deferredNamedAssigns, ce.namedAssigns...)
@@ -2807,9 +3676,78 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 			b.lowerValueArg(arg, "defer func()")
 		}
 		b.inDeferCall = prevDefer
+		// P55 / P141 / P165_b: Record assignments to outer named result variables
+		// (including struct fields like `res.R = x.Borrow()`) inside a deferred
+		// closure so `lowerReturnStmt` replays them at return. Track locals
+		// participating in those assignments so we do not falsely keep moved
+		// locals live past the replayed assignment or double-drop them.
+		namedSet := make(map[LocalID]bool, len(b.namedResults))
+		for _, nr := range b.namedResults {
+			namedSet[nr] = true
+		}
+		namedAssignStmts := make(map[*ast.AssignStmt]bool)
+		namedAssignVars := make(map[LocalID]bool)
+		if len(b.namedResults) > 0 {
+			ast.Inspect(fl.Body, func(n ast.Node) bool {
+				as, ok := n.(*ast.AssignStmt)
+				if !ok || as.Tok != token.ASSIGN {
+					return true
+				}
+				for i := 0; i < len(as.Lhs) && i < len(as.Rhs); i++ {
+					if lp, ok := b.placeOf(as.Lhs[i]); ok && namedSet[lp.Base] {
+						namedAssignStmts[as] = true
+						namedAssignVars[lp.Base] = true
+						ast.Inspect(as.Rhs[i], func(rn ast.Node) bool {
+							if ident, ok := rn.(*ast.Ident); ok && ident.Name != "_" {
+								if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
+									if rid, exists := b.vars[v]; exists {
+										if b.fn.Locals[rid].Kind == KindOwned {
+											namedAssignVars[rid] = true
+										}
+									}
+								}
+							}
+							return true
+						})
+						b.deferredNamedAssigns = append(b.deferredNamedAssigns, deferredNamedAssign{
+							target: lp,
+							rhs:    as.Rhs[i],
+							pos:    as.Pos(),
+						})
+					}
+				}
+				return true
+			})
+		}
+		prevClosures := len(b.closures)
+		b.buildClosureFuncWithCallArgs(fl, s.Call.Args)
+		var summary closureEffectSummary
+		if len(b.closures) > prevClosures {
+			summary = b.summarizeClosure(fl, b.closures[prevClosures])
+		}
 		candidates := make(map[LocalID]bool)
-		seenDeferredKeep := make(map[LocalID]bool)
+		var de deferredEffect
+		de.pos = s.Pos()
+		seenRead := make(map[string]bool)
+		seenWrite := make(map[string]bool)
+		addRead := func(p Place) {
+			k := p.Key()
+			if !seenRead[k] {
+				seenRead[k] = true
+				de.reads = append(de.reads, p)
+			}
+		}
+		addWrite := func(p Place) {
+			k := p.Key()
+			if !seenWrite[k] {
+				seenWrite[k] = true
+				de.writes = append(de.writes, p)
+			}
+		}
 		ast.Inspect(fl.Body, func(n ast.Node) bool {
+			if as, ok := n.(*ast.AssignStmt); ok && namedAssignStmts[as] {
+				return false
+			}
 			if id, ok := b.dropCallLocal(n); ok {
 				candidates[id] = true
 			}
@@ -2817,26 +3755,9 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 			// closure stays live until function exit, when the defer runs.
 			if ident, ok := n.(*ast.Ident); ok && ident.Name != "_" {
 				if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
-					if id, exists := b.vars[v]; exists && !seenDeferredKeep[id] {
+					if id, exists := b.vars[v]; exists && !namedSet[id] {
 						if b.localHoldsBorrow(id) {
-							seenDeferredKeep[id] = true
-							b.escapedBorrows = append(b.escapedBorrows, id)
-						}
-					}
-				}
-			}
-			return true
-		})
-		// Also keep captured KindOwned locals that are read/used (not dropped)
-		// by the deferred closure alive until exit so dropping them before
-		// return triggers E001 (ev_p19_defer_drop).
-		ast.Inspect(fl.Body, func(n ast.Node) bool {
-			if ident, ok := n.(*ast.Ident); ok && ident.Name != "_" {
-				if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
-					if id, exists := b.vars[v]; exists && !seenDeferredKeep[id] && !candidates[id] {
-						if b.fn.Locals[id].Kind == KindOwned {
-							seenDeferredKeep[id] = true
-							b.escapedBorrows = append(b.escapedBorrows, id)
+							addRead(LocalPlace(id))
 						}
 					}
 				}
@@ -2858,32 +3779,74 @@ func (b *builder) lowerDeferStmt(s *ast.DeferStmt) {
 				Pos:          s.Pos(),
 			})
 		}
-		// P55: Record assignments to outer named result variables inside a
-		// deferred closure (e.g. `defer func() { r = x.Borrow() }()`) so
-		// `lowerReturnStmt` detects returning a borrow of a local variable.
-		if len(b.namedResults) > 0 {
-			namedSet := make(map[LocalID]bool, len(b.namedResults))
-			for _, nr := range b.namedResults {
-				namedSet[nr] = true
+		// P141: Also record deferred drops/consumes from helper calls inside the
+		// deferred closure (e.g. `defer func() { consumeOwn(x) }()`), skipping
+		// locals already handled by `candidates` or `namedAssignVars`.
+		droppedBySummary := make(map[LocalID]bool)
+		for _, dp := range summary.mustDrops {
+			if candidates[dp.Base] || namedAssignVars[dp.Base] {
+				continue
 			}
-			ast.Inspect(fl.Body, func(n ast.Node) bool {
-				as, ok := n.(*ast.AssignStmt)
-				if !ok || as.Tok != token.ASSIGN {
-					return true
-				}
-				for i := 0; i < len(as.Lhs) && i < len(as.Rhs); i++ {
-					if lp, ok := b.placeOf(as.Lhs[i]); ok && len(lp.Projections) == 0 && namedSet[lp.Base] {
-						b.deferredNamedAssigns = append(b.deferredNamedAssigns, deferredNamedAssign{
-							target: lp.Base,
-							rhs:    as.Rhs[i],
-							pos:    as.Pos(),
-						})
-					}
-				}
-				return true
+			droppedBySummary[dp.Base] = true
+			b.emit(&StmtDrop{
+				Place:        dp,
+				Explicit:     true,
+				Deferred:     true,
+				ByRefCapture: true,
+				Conditional:  false,
+				Reason:       "defer func()",
+				Pos:          s.Pos(),
 			})
 		}
-		b.buildClosureFunc(fl)
+		for _, dp := range summary.mayDrops {
+			if candidates[dp.Base] || droppedBySummary[dp.Base] || namedAssignVars[dp.Base] {
+				continue
+			}
+			droppedBySummary[dp.Base] = true
+			b.emit(&StmtDrop{
+				Place:        dp,
+				Explicit:     true,
+				Deferred:     true,
+				ByRefCapture: true,
+				Conditional:  true,
+				Reason:       "defer func()",
+				Pos:          s.Pos(),
+			})
+		}
+		// P141: Record closure writes and reads into LIFO deferredEffects so
+		// `defer func() { seen = r.Deref() }()` followed by `defer func() { x.Set(99) }()`
+		// replays `x.Set(99)` before `r.Deref()` at function exit.
+		for _, wp := range summary.writes {
+			if !namedSet[wp.Base] && !namedAssignVars[wp.Base] && !candidates[wp.Base] && !droppedBySummary[wp.Base] {
+				addWrite(wp)
+			}
+		}
+		for _, rp := range summary.reads {
+			if !namedSet[rp.Base] && !namedAssignVars[rp.Base] && !candidates[rp.Base] && !droppedBySummary[rp.Base] {
+				addRead(rp)
+			}
+		}
+		// Also keep captured KindOwned locals that are read/used (not dropped)
+		// by the deferred closure alive until exit so dropping them before
+		// return triggers E001 (ev_p19_defer_drop).
+		ast.Inspect(fl.Body, func(n ast.Node) bool {
+			if as, ok := n.(*ast.AssignStmt); ok && namedAssignStmts[as] {
+				return false
+			}
+			if ident, ok := n.(*ast.Ident); ok && ident.Name != "_" {
+				if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
+					if id, exists := b.vars[v]; exists && !candidates[id] && !droppedBySummary[id] && !namedSet[id] && !namedAssignVars[id] {
+						if b.fn.Locals[id].Kind == KindOwned {
+							addRead(LocalPlace(id))
+						}
+					}
+				}
+			}
+			return true
+		})
+		if len(de.writes) > 0 || len(de.reads) > 0 {
+			b.deferredEffects = append(b.deferredEffects, de)
+		}
 		return
 	}
 	// P20 / P55 / P74: General `defer call(args...)` evaluates arguments (and
@@ -3076,6 +4039,9 @@ func (b *builder) isDropMethod(localID LocalID, recvType types.Type, sel *types.
 		if pkgPath, typeName, _ := namedTypeInfo(recvType); isOwnPkgPath(pkgPath) && typeName == "Own" {
 			return true
 		}
+		if typeName, _, isOwn := resolveOwnMethodSelection(sel); isOwn && typeName == "Own" {
+			return true
+		}
 	}
 	if spec, ok := b.lookupMethodSpec(recvType, sel, methodName); ok {
 		if spec.Receiver == schema.ModeMove && (methodName == "Close" || methodName == "Stop") {
@@ -3134,6 +4100,7 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 	if s.Call == nil {
 		return
 	}
+	b.emitGenericStaticForExpr(s.Call, "go", s.Pos())
 	seen := make(map[string]bool)
 	var captured []Place
 	recordCap := func(p Place) {
@@ -3145,49 +4112,71 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 	}
 
 	_, isFuncLitGo := unwrapParens(s.Call.Fun).(*ast.FuncLit)
-	ast.Inspect(s.Call, func(n ast.Node) bool {
-		// P83: For direct `go consume(p.A)` (non-FuncLit), preserve field projections
-		// on selector expressions so moving `p.A` does not conflict with sibling `p.B`.
-		if !isFuncLitGo {
-			if selExpr, ok := n.(*ast.SelectorExpr); ok {
-				if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.FieldVal {
-					if p, ok := b.placeOf(selExpr); ok && len(p.Projections) > 0 {
-						recordCap(p)
-						return false
+	inspectNodeForCaps := func(root ast.Node) {
+		ast.Inspect(root, func(n ast.Node) bool {
+			// P83: For direct `go consume(p.A)` (non-FuncLit), preserve field projections
+			// on selector expressions so moving `p.A` does not conflict with sibling `p.B`.
+			if !isFuncLitGo {
+				if selExpr, ok := n.(*ast.SelectorExpr); ok {
+					if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.FieldVal {
+						if p, ok := b.placeOf(selExpr); ok && len(p.Projections) > 0 {
+							recordCap(p)
+							return false
+						}
 					}
 				}
 			}
-		}
-		ident, ok := n.(*ast.Ident)
-		if !ok || ident.Name == "_" {
-			return true
-		}
-		obj := b.info.ObjectOf(ident)
-		v, ok := obj.(*types.Var)
-		if !ok {
-			return true
-		}
-		if id, exists := b.vars[v]; exists {
-			lp := LocalPlace(id)
-			if !seen[lp.Key()] {
-				recordCap(lp)
-				if ce, hasCE := b.closureEffects[id]; hasCE {
-					allCE := make([]Place, 0, len(ce.mustDrops)+len(ce.mayDrops)+len(ce.writes)+len(ce.reads))
-					allCE = append(allCE, ce.mustDrops...)
-					allCE = append(allCE, ce.mayDrops...)
-					allCE = append(allCE, ce.writes...)
-					allCE = append(allCE, ce.reads...)
-					for _, cp := range allCE {
-						recordCap(cp)
+			ident, ok := n.(*ast.Ident)
+			if !ok || ident.Name == "_" {
+				return true
+			}
+			obj := b.info.ObjectOf(ident)
+			v, ok := obj.(*types.Var)
+			if !ok {
+				return true
+			}
+			if id, exists := b.vars[v]; exists {
+				lp := LocalPlace(id)
+				if !seen[lp.Key()] {
+					recordCap(lp)
+					if ce, hasCE := b.closureEffects[id]; hasCE {
+						allCE := make([]Place, 0, len(ce.mustDrops)+len(ce.mayDrops)+len(ce.writes)+len(ce.reads))
+						allCE = append(allCE, ce.mustDrops...)
+						allCE = append(allCE, ce.mayDrops...)
+						allCE = append(allCE, ce.writes...)
+						allCE = append(allCE, ce.reads...)
+						for _, cp := range allCE {
+							recordCap(cp)
+						}
+					}
+					if mvs, hasMV := b.methodVals[id]; hasMV {
+						for _, mv := range mvs {
+							recordCap(mv.recvPlace)
+						}
 					}
 				}
-				if mv, hasMV := b.methodVals[id]; hasMV {
-					recordCap(mv.recvPlace)
-				}
 			}
+			return true
+		})
+	}
+	if isFuncLitGo {
+		inspectNodeForCaps(s.Call)
+	} else {
+		// P158: For direct `go fn(args...)`, arguments are evaluated synchronously
+		// in the caller goroutine before spawning. Purely copyable scalar args
+		// (e.g. `go notify(g.Deref())` or `go notify(p.Val)`) are copied by value
+		// and do not capture `g` or move `p.Val`.
+		inspectNodeForCaps(s.Call.Fun)
+		for _, arg := range s.Call.Args {
+			argType := b.info.TypeOf(arg)
+			argKind, _, _ := b.classifyTypeForBuilder(argType)
+			if argKind == KindCopy && !ContainsRefType(argType) {
+				b.lowerExpr(arg)
+				continue
+			}
+			inspectNodeForCaps(arg)
 		}
-		return true
-	})
+	}
 
 	// P35/P36: Validate call arguments on `go f(args...)`:
 	// - Unwrap inline boxed borrows (`go sink(any(x.BorrowMut()))`) into `captured`.
@@ -3238,12 +4227,12 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 
 	var mutated []Place
 	seenMut := make(map[LocalID]bool)
-	recordMutated := func(id LocalID) {
+	recordMutated := func(id LocalID, forceValueStruct bool) {
 		if seenMut[id] || int(id) < 0 || int(id) >= len(b.fn.Locals) {
 			return
 		}
 		loc := b.fn.Locals[id]
-		if loc.Kind == KindCopy && isMutableRefType(loc.Type) {
+		if loc.Kind == KindCopy && !isSyncOrReadOnlyStdType(loc.Type) && (forceValueStruct || typeContainsMutableRef(loc.Type)) {
 			seenMut[id] = true
 			mutated = append(mutated, LocalPlace(id))
 		}
@@ -3260,7 +4249,7 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 		if len(b.closures) > prevClosures {
 			summary := b.summarizeClosure(fl, b.closures[prevClosures])
 			for _, wp := range summary.writes {
-				recordMutated(wp.Base)
+				recordMutated(wp.Base, false)
 			}
 		}
 		if fl.Body != nil {
@@ -3281,25 +4270,95 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 				return true
 			})
 		}
-	} else if selExpr, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
-		// Direct `go c.Inc()` on an unannotated pointer-receiver method of a raw pointer.
-		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
-			if recvPlace, hasRecv := b.placeOf(selExpr.X); hasRecv {
-				if fnObj, ok := sel.Obj().(*types.Func); ok {
-					if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
-						if _, isPtr := types.Unalias(msig.Recv().Type()).(*types.Pointer); isPtr {
-							if _, hasSpec := b.lookupMethodSpec(sel.Recv(), sel, selExpr.Sel.Name); !hasSpec {
-								recordMutated(recvPlace.Base)
+	} else {
+		if selExpr, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
+			// Direct `go c.Inc()` on an unannotated pointer-receiver method of a raw pointer or value struct (P143).
+			if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+				if recvPlace, hasRecv := b.placeOf(selExpr.X); hasRecv {
+					if fnObj, ok := sel.Obj().(*types.Func); ok {
+						if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+							if _, isPtr := types.Unalias(msig.Recv().Type()).(*types.Pointer); isPtr {
+								if _, hasSpec := b.lookupMethodSpec(sel.Recv(), sel, selExpr.Sel.Name); !hasSpec {
+									recordMutated(recvPlace.Base, true)
+								}
+							}
+						}
+					}
+				}
+			}
+		} else if p, ok := b.placeOf(s.Call.Fun); ok && len(p.Projections) == 0 {
+			if ce, hasCE := b.closureEffects[p.Base]; hasCE {
+				for _, wp := range ce.writes {
+					recordMutated(wp.Base, false)
+				}
+			}
+			// P143: Bound pointer-receiver method value (`f := c.Inc; go f()`).
+			if mvs, hasMV := b.methodVals[p.Base]; hasMV {
+				for _, mv := range mvs {
+					if mv.sel != nil {
+						if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
+							if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+								if _, isPtr := types.Unalias(msig.Recv().Type()).(*types.Pointer); isPtr {
+									if _, hasSpec := b.lookupMethodSpec(mv.recvType, mv.sel, mv.methodName); !hasSpec {
+										recordMutated(mv.recvPlace.Base, true)
+									}
+								}
 							}
 						}
 					}
 				}
 			}
 		}
-	} else if p, ok := b.placeOf(s.Call.Fun); ok && len(p.Projections) == 0 {
-		if ce, hasCE := b.closureEffects[p.Base]; hasCE {
-			for _, wp := range ce.writes {
-				recordMutated(wp.Base)
+		// P143: Direct `go f(s)` passing a mutable ref (slice/map/*T) to an
+		// unannotated function/method or a schema `mut` parameter can mutate `s`
+		// concurrently with subsequent uses in the parent goroutine.
+		var callSig *types.Signature
+		if ft := b.info.TypeOf(s.Call.Fun); ft != nil {
+			callSig, _ = types.Unalias(ft).Underlying().(*types.Signature)
+		}
+		var calleeSpec *schema.FuncSpec
+		hasCalleeSpec := false
+		if selExpr, ok := unwrapParens(s.Call.Fun).(*ast.SelectorExpr); ok {
+			if sel, ok := b.info.Selections[selExpr]; ok && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
+				if ms, okM := b.lookupMethodSpec(sel.Recv(), sel, selExpr.Sel.Name); okM {
+					calleeSpec = &schema.FuncSpec{Params: ms.Params}
+					hasCalleeSpec = true
+				}
+			}
+		}
+		if !hasCalleeSpec {
+			if fnObj, _ := b.calleeFunc(s.Call.Fun); fnObj != nil && fnObj.Pkg() != nil {
+				if fs, okF := b.reg.LookupFunc(fnObj.Pkg().Path(), fnObj.Name()); okF {
+					fsCopy := fs
+					calleeSpec = &fsCopy
+					hasCalleeSpec = true
+				}
+			}
+		}
+		for i, arg := range s.Call.Args {
+			if hasCalleeSpec {
+				if paramSpecAt(calleeSpec.Params, i).Mode != schema.ModeMut {
+					continue
+				}
+				if ap, ok := b.placeOf(arg); ok {
+					recordMutated(ap.Base, false)
+				}
+				continue
+			}
+			var paramType types.Type
+			if callSig != nil && callSig.Params().Len() > 0 {
+				if callSig.Variadic() && !s.Call.Ellipsis.IsValid() && i >= callSig.Params().Len()-1 {
+					if sl, ok := callSig.Params().At(callSig.Params().Len() - 1).Type().(*types.Slice); ok {
+						paramType = sl.Elem()
+					}
+				} else if i < callSig.Params().Len() {
+					paramType = callSig.Params().At(i).Type()
+				}
+			}
+			if paramType != nil && isMutableRefType(paramType) && !isSyncOrReadOnlyStdType(paramType) {
+				if ap, ok := b.placeOf(arg); ok {
+					recordMutated(ap.Base, false)
+				}
 			}
 		}
 	}
@@ -3310,8 +4369,28 @@ func (b *builder) lowerGoStmt(s *ast.GoStmt) {
 		Mutated:       mutated,
 		Pos:           s.Pos(),
 	})
-	if b.scopedParam >= 0 && b.exprMentionsScopedAlias(s.Call) {
-		b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: s.Pos()})
+	if b.scopedParam >= 0 {
+		// P158: Inline goroutine closures (`go func() { ... }()`) run concurrently
+		// after unlock so any mention of a scoped alias escapes; direct calls
+		// (`go notify(g.Deref())` / `go notify(p.Val)`) only escape if the callee
+		// or an argument actually carries a scoped reference (not a copied scalar).
+		scopedEscapes := false
+		if _, isLit := unwrapParens(s.Call.Fun).(*ast.FuncLit); isLit {
+			scopedEscapes = b.exprMentionsScopedAlias(s.Call.Fun)
+		} else {
+			scopedEscapes = b.exprCarriesScopedRef(s.Call.Fun)
+		}
+		if !scopedEscapes {
+			for _, arg := range s.Call.Args {
+				if b.exprCarriesScopedRef(arg) {
+					scopedEscapes = true
+					break
+				}
+			}
+		}
+		if scopedEscapes {
+			b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: s.Pos()})
+		}
 	}
 }
 
@@ -3330,6 +4409,47 @@ func isMutableRefType(t types.Type) bool {
 	return false
 }
 
+func typeContainsMutableRef(t types.Type) bool {
+	return typeContainsMutableRefVisited(t, make(map[types.Type]bool))
+}
+
+func typeContainsMutableRefVisited(t types.Type, visited map[types.Type]bool) bool {
+	if t == nil {
+		return false
+	}
+	t = types.Unalias(t)
+	if isMutableRefType(t) {
+		return true
+	}
+	if visited[t] {
+		return false
+	}
+	visited[t] = true
+	switch u := t.Underlying().(type) {
+	case *types.Struct:
+		for i := 0; i < u.NumFields(); i++ {
+			if typeContainsMutableRefVisited(u.Field(i).Type(), visited) {
+				return true
+			}
+		}
+	case *types.Array:
+		return typeContainsMutableRefVisited(u.Elem(), visited)
+	}
+	return false
+}
+
+func isSyncOrReadOnlyStdType(t types.Type) bool {
+	if t == nil {
+		return false
+	}
+	pkgPath, _, _ := namedTypeInfo(t)
+	switch pkgPath {
+	case "sync", "sync/atomic", "context", "testing":
+		return true
+	}
+	return isOwnPkgPath(pkgPath)
+}
+
 func mergeEscapedBorrows(base, extra []LocalID) []LocalID {
 	seen := make(map[LocalID]bool, len(base))
 	out := append([]LocalID(nil), base...)
@@ -3343,6 +4463,267 @@ func mergeEscapedBorrows(base, extra []LocalID) []LocalID {
 		}
 	}
 	return out
+}
+
+type builderBranchState struct {
+	closureEffects       map[LocalID]closureEffectSummary
+	methodVals           map[LocalID][]boundMethodVal
+	methodExprs          map[LocalID][]boundMethodExpr
+	mutexAliases         map[lockKey]lockKey
+	readOnlyAliases      map[LocalID]bool
+	readOnlyPlaces       map[string]bool
+	scopedAliases        map[LocalID]bool
+	escapedBorrows       []LocalID
+	deferredEffects      []deferredEffect
+	deferredNamedAssigns []deferredNamedAssign
+}
+
+func (b *builder) snapshotBranchState() builderBranchState {
+	st := builderBranchState{
+		closureEffects:       make(map[LocalID]closureEffectSummary, len(b.closureEffects)),
+		methodVals:           make(map[LocalID][]boundMethodVal, len(b.methodVals)),
+		methodExprs:          make(map[LocalID][]boundMethodExpr, len(b.methodExprs)),
+		mutexAliases:         make(map[lockKey]lockKey, len(b.mutexAliases)),
+		readOnlyAliases:      make(map[LocalID]bool, len(b.readOnlyAliases)),
+		readOnlyPlaces:       make(map[string]bool, len(b.readOnlyPlaces)),
+		scopedAliases:        make(map[LocalID]bool, len(b.scopedAliases)),
+		escapedBorrows:       append([]LocalID(nil), b.escapedBorrows...),
+		deferredEffects:      append([]deferredEffect(nil), b.deferredEffects...),
+		deferredNamedAssigns: append([]deferredNamedAssign(nil), b.deferredNamedAssigns...),
+	}
+	for k, v := range b.closureEffects {
+		st.closureEffects[k] = v
+	}
+	for k, v := range b.methodVals {
+		st.methodVals[k] = append([]boundMethodVal(nil), v...)
+	}
+	for k, v := range b.methodExprs {
+		st.methodExprs[k] = append([]boundMethodExpr(nil), v...)
+	}
+	for k, v := range b.mutexAliases {
+		st.mutexAliases[k] = v
+	}
+	for k, v := range b.readOnlyAliases {
+		st.readOnlyAliases[k] = v
+	}
+	for k, v := range b.readOnlyPlaces {
+		st.readOnlyPlaces[k] = v
+	}
+	for k, v := range b.scopedAliases {
+		st.scopedAliases[k] = v
+	}
+	return st
+}
+
+func (b *builder) restoreBranchState(st builderBranchState) {
+	b.closureEffects = make(map[LocalID]closureEffectSummary, len(st.closureEffects))
+	for k, v := range st.closureEffects {
+		b.closureEffects[k] = v
+	}
+	b.methodVals = make(map[LocalID][]boundMethodVal, len(st.methodVals))
+	for k, v := range st.methodVals {
+		b.methodVals[k] = append([]boundMethodVal(nil), v...)
+	}
+	b.methodExprs = make(map[LocalID][]boundMethodExpr, len(st.methodExprs))
+	for k, v := range st.methodExprs {
+		b.methodExprs[k] = append([]boundMethodExpr(nil), v...)
+	}
+	b.mutexAliases = make(map[lockKey]lockKey, len(st.mutexAliases))
+	for k, v := range st.mutexAliases {
+		b.mutexAliases[k] = v
+	}
+	b.readOnlyAliases = make(map[LocalID]bool, len(st.readOnlyAliases))
+	for k, v := range st.readOnlyAliases {
+		b.readOnlyAliases[k] = v
+	}
+	if len(st.readOnlyPlaces) > 0 {
+		b.readOnlyPlaces = make(map[string]bool, len(st.readOnlyPlaces))
+		for k, v := range st.readOnlyPlaces {
+			b.readOnlyPlaces[k] = v
+		}
+	} else {
+		b.readOnlyPlaces = nil
+	}
+	b.scopedAliases = make(map[LocalID]bool, len(st.scopedAliases))
+	for k, v := range st.scopedAliases {
+		b.scopedAliases[k] = v
+	}
+	b.escapedBorrows = append([]LocalID(nil), st.escapedBorrows...)
+	b.deferredEffects = append([]deferredEffect(nil), st.deferredEffects...)
+	b.deferredNamedAssigns = append([]deferredNamedAssign(nil), st.deferredNamedAssigns...)
+}
+
+func mergeMethodValSlices(a, b []boundMethodVal) []boundMethodVal {
+	out := append([]boundMethodVal(nil), a...)
+	for _, mv := range b {
+		dup := false
+		for _, cur := range out {
+			if cur.recvPlace.Key() == mv.recvPlace.Key() && cur.methodName == mv.methodName && cur.ownType == mv.ownType {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, mv)
+		}
+	}
+	return out
+}
+
+func mergeMethodExprSlices(a, b []boundMethodExpr) []boundMethodExpr {
+	out := append([]boundMethodExpr(nil), a...)
+	for _, me := range b {
+		dup := false
+		for _, cur := range out {
+			if cur.typeName == me.typeName && cur.methodName == me.methodName && cur.isOwn == me.isOwn {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			out = append(out, me)
+		}
+	}
+	return out
+}
+
+func mergeBranchStates(a, b builderBranchState) builderBranchState {
+	out := builderBranchState{
+		closureEffects:       make(map[LocalID]closureEffectSummary, len(a.closureEffects)+len(b.closureEffects)),
+		methodVals:           make(map[LocalID][]boundMethodVal, len(a.methodVals)+len(b.methodVals)),
+		methodExprs:          make(map[LocalID][]boundMethodExpr, len(a.methodExprs)+len(b.methodExprs)),
+		mutexAliases:         make(map[lockKey]lockKey, len(a.mutexAliases)+len(b.mutexAliases)),
+		readOnlyAliases:      make(map[LocalID]bool, len(a.readOnlyAliases)+len(b.readOnlyAliases)),
+		readOnlyPlaces:       make(map[string]bool, len(a.readOnlyPlaces)+len(b.readOnlyPlaces)),
+		scopedAliases:        make(map[LocalID]bool, len(a.scopedAliases)+len(b.scopedAliases)),
+		escapedBorrows:       mergeEscapedBorrows(a.escapedBorrows, b.escapedBorrows),
+		deferredEffects:      mergeDeferredEffects(a.deferredEffects, b.deferredEffects),
+		deferredNamedAssigns: mergeDeferredNamedAssigns(a.deferredNamedAssigns, b.deferredNamedAssigns),
+	}
+	allCE := make(map[LocalID]bool, len(a.closureEffects)+len(b.closureEffects))
+	for k := range a.closureEffects {
+		allCE[k] = true
+	}
+	for k := range b.closureEffects {
+		allCE[k] = true
+	}
+	for k := range allCE {
+		va, oka := a.closureEffects[k]
+		vb, okb := b.closureEffects[k]
+		if oka && okb {
+			out.closureEffects[k] = mergeClosureSummaries(va, vb)
+		} else if oka {
+			out.closureEffects[k] = mergeClosureSummaries(va, closureEffectSummary{})
+		} else {
+			out.closureEffects[k] = mergeClosureSummaries(closureEffectSummary{}, vb)
+		}
+	}
+	for k, v := range a.methodVals {
+		out.methodVals[k] = mergeMethodValSlices(v, b.methodVals[k])
+	}
+	for k, v := range b.methodVals {
+		if _, ok := out.methodVals[k]; !ok {
+			out.methodVals[k] = append([]boundMethodVal(nil), v...)
+		}
+	}
+	for k, v := range a.methodExprs {
+		out.methodExprs[k] = mergeMethodExprSlices(v, b.methodExprs[k])
+	}
+	for k, v := range b.methodExprs {
+		if _, ok := out.methodExprs[k]; !ok {
+			out.methodExprs[k] = append([]boundMethodExpr(nil), v...)
+		}
+	}
+	for k, v := range a.mutexAliases {
+		out.mutexAliases[k] = v
+	}
+	for k, v := range b.mutexAliases {
+		if _, ok := out.mutexAliases[k]; !ok {
+			out.mutexAliases[k] = v
+		}
+	}
+	for k, v := range a.readOnlyAliases {
+		if v {
+			out.readOnlyAliases[k] = true
+		}
+	}
+	for k, v := range b.readOnlyAliases {
+		if v {
+			out.readOnlyAliases[k] = true
+		}
+	}
+	for k, v := range a.readOnlyPlaces {
+		if v {
+			out.readOnlyPlaces[k] = true
+		}
+	}
+	for k, v := range b.readOnlyPlaces {
+		if v {
+			out.readOnlyPlaces[k] = true
+		}
+	}
+	for k, v := range a.scopedAliases {
+		if v {
+			out.scopedAliases[k] = true
+		}
+	}
+	for k, v := range b.scopedAliases {
+		if v {
+			out.scopedAliases[k] = true
+		}
+	}
+	return out
+}
+
+func (b *builder) prescanGotoFuncAssigns(body *ast.BlockStmt) {
+	if body == nil || b.info == nil {
+		return
+	}
+	hasGoto := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if br, ok := n.(*ast.BranchStmt); ok && br.Tok == token.GOTO {
+			hasGoto = true
+			return false
+		}
+		return true
+	})
+	if !hasGoto {
+		return
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		if _, isFL := n.(*ast.FuncLit); isFL {
+			return false
+		}
+		as, ok := n.(*ast.AssignStmt)
+		if !ok || (as.Tok != token.ASSIGN && as.Tok != token.DEFINE) {
+			return true
+		}
+		for i := 0; i < len(as.Lhs) && i < len(as.Rhs); i++ {
+			id, ok := unwrapParens(as.Lhs[i]).(*ast.Ident)
+			if !ok || id.Name == "_" {
+				continue
+			}
+			v, ok := b.info.ObjectOf(id).(*types.Var)
+			if !ok {
+				continue
+			}
+			rhs := unwrapParens(as.Rhs[i])
+			if fl, ok := rhs.(*ast.FuncLit); ok && fl.Body != nil {
+				if b.preScannedClosures == nil {
+					b.preScannedClosures = make(map[*types.Var]*ast.FuncLit)
+				}
+				b.preScannedClosures[v] = fl
+			} else if selExpr, ok := rhs.(*ast.SelectorExpr); ok {
+				if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+					if b.preScannedMethodVals == nil {
+						b.preScannedMethodVals = make(map[*types.Var]*ast.SelectorExpr)
+					}
+					b.preScannedMethodVals[v] = selExpr
+				}
+			}
+		}
+		return true
+	})
 }
 
 // matchCommaOkTypeAssert checks if `if a, ok := i.(T); ok` (or `!ok`) is a
@@ -3424,10 +4805,22 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 		delete(b.errGuards, guardedErrID)
 	}
 
-	// P75: Save escapedBorrows before branching so a `defer` inside an
-	// early-return branch does not leak onto the non-taken path.
-	savedEscaped := append([]LocalID(nil), b.escapedBorrows...)
-	mergedEscaped := append([]LocalID(nil), savedEscaped...)
+	// P75 / P126 / P155: Snapshot branch-sensitive builder state before branching
+	// so early-return branches do not leak closure/methodVal/methodExpr/mutexAlias/
+	// readOnly/escapedBorrows updates onto non-taken paths, and joining branches
+	// accurately merge effects.
+	savedState := b.snapshotBranchState()
+	hasMerged := false
+	var mergedState builderBranchState
+	mergeCurrent := func() {
+		cur := b.snapshotBranchState()
+		if !hasMerged {
+			mergedState = cur
+			hasMerged = true
+		} else {
+			mergedState = mergeBranchStates(mergedState, cur)
+		}
+	}
 
 	if s.Else != nil {
 		elseBB := b.fn.NewBlock("if.else")
@@ -3435,7 +4828,7 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 
 		b.branchDepth++
 		b.cur = thenBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		if isCommaOkTA && taOnThen {
 			b.assignTypeAssertInto(taSrc, &taLhs0, taPos)
 		}
@@ -3446,12 +4839,12 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 		}
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 
 		b.cur = elseBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		if isCommaOkTA && !taOnThen {
 			b.assignTypeAssertInto(taSrc, &taLhs0, taPos)
 		}
@@ -3462,7 +4855,7 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 		}
 		b.lowerStmt(s.Else, "")
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 		b.branchDepth--
@@ -3474,21 +4867,22 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 
 		b.branchDepth++
 		b.cur = thenBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		if isCommaOkTA && taOnThen {
 			b.assignTypeAssertInto(taSrc, &taLhs0, taPos)
 		}
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 
 		b.cur = elseBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		for _, resID := range guarded {
 			b.emit(&StmtDrop{Place: LocalPlace(resID), Explicit: false, Reason: "unacquired on error path", Pos: s.Pos()})
 		}
+		mergeCurrent()
 		b.terminate(&TermGoto{Target: afterBB})
 		b.branchDepth--
 	} else if isCommaOkTA && !taOnThen {
@@ -3497,24 +4891,28 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 
 		b.branchDepth++
 		b.cur = thenBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 
 		b.cur = elseBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		b.assignTypeAssertInto(taSrc, &taLhs0, taPos)
+		mergeCurrent()
 		b.terminate(&TermGoto{Target: afterBB})
 		b.branchDepth--
 	} else {
 		b.terminate(&TermBranch{True: thenBB, False: afterBB})
+		// Implicit false branch preserves savedState onto afterBB.
+		mergedState = savedState
+		hasMerged = true
 
 		b.branchDepth++
 		b.cur = thenBB
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		if isCommaOkTA && taOnThen {
 			b.assignTypeAssertInto(taSrc, &taLhs0, taPos)
 		}
@@ -3525,13 +4923,17 @@ func (b *builder) lowerIfStmt(s *ast.IfStmt) {
 		}
 		b.lowerBlockStmt(s.Body)
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: afterBB})
 		}
 		b.branchDepth--
 	}
 
-	b.escapedBorrows = mergedEscaped
+	if hasMerged {
+		b.restoreBranchState(mergedState)
+	} else {
+		b.restoreBranchState(savedState)
+	}
 	b.cur = afterBB
 }
 
@@ -3595,27 +4997,40 @@ func (b *builder) lowerForStmt(s *ast.ForStmt, label string) {
 		b.terminate(&TermGoto{Target: bodyBB})
 	}
 
+	bodyLocalStart := len(b.fn.Locals)
 	b.targets = append(b.targets, branchTarget{
-		label:      label,
-		breakBB:    exitBB,
-		continueBB: continueBB,
+		label:          label,
+		breakBB:        exitBB,
+		continueBB:     continueBB,
+		bodyLocalStart: bodyLocalStart,
 	})
 
+	savedLoopState := b.snapshotBranchState()
 	b.cur = bodyBB
-	bodyLocalStart := len(b.fn.Locals)
 	b.lowerBlockStmt(s.Body)
-	if !b.isTerminated() {
-		// P76: Emit StmtStorageDead for locals declared inside the loop body
-		// so each iteration gets a fresh storage cell (clearing spawnedByRef).
+	bodyFellThrough := !b.isTerminated()
+	if bodyFellThrough {
+		// P76 / P140: Emit StmtStorageDead for locals declared inside the loop body
+		// so each iteration gets a fresh storage cell (clearing spawnedByRef),
+		// EXCEPT locals kept alive by a defer registered inside the loop body.
 		endPos := s.Body.Rbrace
 		for i := bodyLocalStart; i < len(b.fn.Locals); i++ {
 			loc := b.fn.Locals[i]
-			if !loc.IsTemp && !loc.IsParam {
+			if !loc.IsTemp && !loc.IsParam && !b.isEscapedBorrow(loc.ID) {
 				b.emit(&StmtStorageDead{Local: loc.ID, Pos: endPos})
 			}
 		}
 		b.terminate(&TermGoto{Target: continueBB})
 	}
+	// P165 / P140: Only merge body deferred state into post-loop state if the
+	// loop body can actually reach exit (via fallthrough or break), preventing
+	// an unconditional early `return` inside the loop from leaking defers.
+	postLoopState := savedLoopState
+	if bodyFellThrough {
+		postLoopState = mergeBranchStates(postLoopState, b.snapshotBranchState())
+	}
+	b.restoreBranchState(postLoopState)
+	b.mergeDeferredFromBlock(exitBB)
 
 	b.targets = b.targets[:len(b.targets)-1]
 
@@ -3642,37 +5057,82 @@ func (b *builder) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			isRangeFunc = true
 		}
 	}
+	rangeMovesSrc := false
+	rangeOriginSrc := rangeSrc
 	if isRangeFunc {
 		if hasRangeSrc && len(rangeSrc.Projections) == 0 {
 			if ce, hasCE := b.closureEffects[rangeSrc.Base]; hasCE {
 				rangeFuncSummary = ce
 				hasRangeFuncSummary = true
 			}
-		} else if fl, ok := unwrapParens(s.X).(*ast.FuncLit); ok && fl.Body != nil {
-			prevClosures := len(b.closures)
-			b.buildClosureFunc(fl)
-			if len(b.closures) > prevClosures {
-				rangeFuncSummary = b.summarizeClosure(fl, b.closures[prevClosures])
+		} else if hasRangeSrc && len(rangeSrc.Projections) > 0 {
+			// P127: Range over closure stored in struct field (`h.it`) or slice (`its[0]`).
+			if ce, hasCE := b.fieldClosureEffects[rangeSrc.Key()]; hasCE {
+				rangeFuncSummary = ce
+				hasRangeFuncSummary = true
+			} else if ce, hasCE := b.elemClosureEffects[rangeSrc.Base]; hasCE {
+				rangeFuncSummary = ce
 				hasRangeFuncSummary = true
 			}
+		} else if fl, ok := unwrapParens(s.X).(*ast.FuncLit); ok && fl.Body != nil {
+			// P127: Materialize inline range-over-func FuncLit into a temp so
+			// captured borrows stay live across the loop body and summary applies.
+			tmp := b.newTemp(b.info.TypeOf(s.X), KindCopy, s.X.Pos())
+			tp := LocalPlace(tmp)
+			b.lowerFuncLitInto(fl, &tp)
+			rangeSrc = tp
+			rangeOriginSrc = tp
+			hasRangeSrc = true
+			if ce, hasCE := b.closureEffects[tmp]; hasCE {
+				rangeFuncSummary = ce
+				hasRangeFuncSummary = true
+			}
+			goto rangeBlocks
+		} else {
+			// P127: Materialize call-returned iterator (`for range makeIter(x.Borrow())`
+			// or `for r := range makeRefIter(x.Borrow())`) into a temp so its
+			// borrow origins stay live across the loop body and propagate to yielded vars.
+			tmp := b.newTemp(b.info.TypeOf(s.X), KindCopy, s.X.Pos())
+			tp := LocalPlace(tmp)
+			b.lowerExprInto(s.X, &tp)
+			rangeSrc = tp
+			rangeOriginSrc = tp
+			hasRangeSrc = true
+			goto rangeBlocks
 		}
 	}
 	// P11: Ranging by value (`for _, x := range xs`) over a slice/array/map of
 	// move-only owned elements copies every element into x, consuming xs so a
 	// second value-range loop cannot drop the same elements twice.
 	// Index-only iteration (`for i := range xs`) and channel ranges do not move xs.
-	rangeMovesSrc := false
-	if hasRangeSrc && s.Value != nil {
-		if ident, isBlank := s.Value.(*ast.Ident); !isBlank || ident.Name != "_" {
-			isChan := false
-			if xt := b.info.TypeOf(s.X); xt != nil {
-				_, isChan = types.Unalias(xt).Underlying().(*types.Chan)
+	if hasRangeSrc && !isRangeFunc {
+		isChan := false
+		isMap := false
+		if xt := b.info.TypeOf(s.X); xt != nil {
+			switch types.Unalias(xt).Underlying().(type) {
+			case *types.Chan:
+				isChan = true
+			case *types.Map:
+				isMap = true
 			}
-			if !isChan && !isRangeFunc {
+		}
+		if !isChan && s.Value != nil {
+			if ident, isBlank := s.Value.(*ast.Ident); !isBlank || ident.Name != "_" {
 				if valType := b.info.TypeOf(s.Value); valType != nil {
 					// P103: Use classifyTypeForBuilder so `for _, x := range xs`
 					// inside generic `DrainTwice[T](xs []T)` moves `xs`.
-					if vk, _, _ := b.classifyTypeForBuilder(valType); vk == KindOwned {
+					if vk, _, _ := b.classifyTypeForBuilder(valType); vk == KindOwned || vk == KindMut {
+						rangeMovesSrc = true
+					}
+				}
+			}
+		}
+		// P136_b: Ranging over a map with move-only owned/mut keys (`for k := range m`)
+		// copies every key out of the map, consuming `m`.
+		if isMap && s.Key != nil {
+			if ident, isBlank := s.Key.(*ast.Ident); !isBlank || ident.Name != "_" {
+				if keyType := b.info.TypeOf(s.Key); keyType != nil {
+					if kk, _, _ := b.classifyTypeForBuilder(keyType); kk == KindOwned || kk == KindMut {
 						rangeMovesSrc = true
 					}
 				}
@@ -3680,7 +5140,38 @@ func (b *builder) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		}
 	}
 	if rangeMovesSrc {
-		b.emit(&StmtMove{Place: rangeSrc, Reason: "consumed", Pos: s.Value.Pos()})
+		// P136_b: Always lower index subexpressions (e.g. `matrix[consumeIdx(x)]`)
+		// before emitting the move of the ranged place.
+		if len(rangeSrc.Projections) > 0 {
+			b.lowerIndexSubexprs(s.X)
+		}
+		// Capture any borrow origins held by `rangeSrc` (e.g. `[]own.Mut[int]`)
+		// BEFORE emitting `StmtMove{rangeSrc}` so `initRangeVar` can propagate
+		// those origins to loop elements without triggering E001 on moved `rangeSrc`.
+		srcKind := b.fn.Locals[rangeSrc.Base].Kind
+		if srcKind == KindRef || srcKind == KindMut || b.localHoldsBorrow(rangeSrc.Base) {
+			bk := b.borrowKindOfLocal(rangeSrc.Base)
+			tmpKind := KindRef
+			if bk == BorrowMut {
+				tmpKind = KindMut
+			}
+			origTmp := b.newTemp(b.info.TypeOf(s.X), tmpKind, s.X.Pos())
+			b.emit(&StmtReborrow{
+				LoanID: -1,
+				Target: origTmp,
+				Source: rangeSrc.Base,
+				Kind:   bk,
+				Pos:    s.X.Pos(),
+			})
+			rangeOriginSrc = LocalPlace(origTmp)
+		}
+		movePos := s.X.Pos()
+		if s.Value != nil {
+			movePos = s.Value.Pos()
+		} else if s.Key != nil {
+			movePos = s.Key.Pos()
+		}
+		b.emit(&StmtMove{Place: rangeSrc, Reason: "consumed", Pos: movePos})
 		goto rangeBlocks
 	}
 	// If ranging over an escaping call like `sh.Deref()` / `x.Get()` whose
@@ -3716,32 +5207,63 @@ rangeBlocks:
 	b.cur = headerBB
 	b.terminate(&TermBranch{True: bodyBB, False: exitBB})
 
+	bodyLocalStart := len(b.fn.Locals)
 	b.targets = append(b.targets, branchTarget{
-		label:      label,
-		breakBB:    exitBB,
-		continueBB: headerBB,
+		label:          label,
+		breakBB:        exitBB,
+		continueBB:     headerBB,
+		bodyLocalStart: bodyLocalStart,
 	})
 
+	savedRangeState := b.snapshotBranchState()
 	b.cur = bodyBB
-	bodyLocalStart := len(b.fn.Locals)
-	b.initRangeVar(s.Key, s.Tok == token.DEFINE, rangeSrc, hasRangeSrc)
-	b.initRangeVar(s.Value, s.Tok == token.DEFINE, rangeSrc, hasRangeSrc)
+	rangeCarriesScoped := b.scopedParam >= 0 && b.exprCarriesScopedRef(s.X)
+	rangeCarriesReadOnly := (len(b.readOnlyAliases) > 0 || len(b.readOnlyPlaces) > 0) && b.exprCarriesReadOnlyRef(s.X)
+	b.initRangeVar(s.Key, s.Tok == token.DEFINE, rangeOriginSrc, hasRangeSrc, rangeCarriesScoped, rangeCarriesReadOnly, isRangeFunc, rangeFuncSummary, hasRangeFuncSummary)
+	b.initRangeVar(s.Value, s.Tok == token.DEFINE, rangeOriginSrc, hasRangeSrc, rangeCarriesScoped, rangeCarriesReadOnly, isRangeFunc, rangeFuncSummary, hasRangeFuncSummary)
+	if isRangeFunc && hasRangeSrc {
+		b.activeRangeFuncIters = append(b.activeRangeFuncIters, rangeSrc)
+	}
 	b.lowerBlockStmt(s.Body)
-	if !b.isTerminated() {
+	if isRangeFunc && hasRangeSrc {
+		b.activeRangeFuncIters = b.activeRangeFuncIters[:len(b.activeRangeFuncIters)-1]
+	}
+	bodyFellThrough := !b.isTerminated()
+	if bodyFellThrough {
 		if isRangeFunc && hasRangeSrc {
 			// Keep the range-over-func iterator and its captured borrows live
 			// across every iteration of the loop body (P57).
 			b.emit(&StmtRead{Place: rangeSrc, Pos: s.Body.Rbrace})
 		}
+		if isRangeFunc && hasRangeFuncSummary {
+			// P127: Re-apply iterator reads/writes on the loop back-edge to model
+			// code running inside the iterator between consecutive `yield` calls.
+			for _, wp := range rangeFuncSummary.writes {
+				if !rangeFuncSummary.capturedBorrows[wp.Key()] {
+					b.emit(&StmtWrite{Place: wp, Pos: s.Body.Rbrace})
+				}
+			}
+			for _, rp := range rangeFuncSummary.reads {
+				if !rangeFuncSummary.capturedBorrows[rp.Key()] {
+					b.emit(&StmtRead{Place: rp, Pos: s.Body.Rbrace})
+				}
+			}
+		}
 		endPos := s.Body.Rbrace
 		for i := bodyLocalStart; i < len(b.fn.Locals); i++ {
 			loc := b.fn.Locals[i]
-			if !loc.IsTemp && !loc.IsParam {
+			if !loc.IsTemp && !loc.IsParam && !b.isEscapedBorrow(loc.ID) {
 				b.emit(&StmtStorageDead{Local: loc.ID, Pos: endPos})
 			}
 		}
 		b.terminate(&TermGoto{Target: headerBB})
 	}
+	postRangeState := savedRangeState
+	if bodyFellThrough {
+		postRangeState = mergeBranchStates(postRangeState, b.snapshotBranchState())
+	}
+	b.restoreBranchState(postRangeState)
+	b.mergeDeferredFromBlock(exitBB)
 
 	b.targets = b.targets[:len(b.targets)-1]
 	b.cur = exitBB
@@ -3750,7 +5272,7 @@ rangeBlocks:
 	}
 }
 
-func (b *builder) initRangeVar(expr ast.Expr, isDef bool, rangeSrc Place, hasRangeSrc bool) {
+func (b *builder) initRangeVar(expr ast.Expr, isDef bool, rangeSrc Place, hasRangeSrc bool, rangeCarriesScoped bool, rangeCarriesReadOnly bool, isRangeFunc bool, rfSummary closureEffectSummary, hasRFSummary bool) {
 	if expr == nil {
 		return
 	}
@@ -3779,6 +5301,23 @@ func (b *builder) initRangeVar(expr ast.Expr, isDef bool, rangeSrc Place, hasRan
 	}
 	if len(targetPlace.Projections) == 0 {
 		delete(b.errGuards, targetPlace.Base)
+		tgtLoc := b.fn.Locals[targetPlace.Base]
+		// P130: Propagate scopedAliases/readOnlyAliases even when ranging over
+		// a composite literal (`for _, g2 := range []own.Mut[int]{g}`).
+		if rangeCarriesScoped && (ContainsRefType(tgtLoc.Type) || tgtLoc.Kind == KindRef || tgtLoc.Kind == KindMut || tgtLoc.Kind == KindOwned) {
+			if b.scopedAliases == nil {
+				b.scopedAliases = make(map[LocalID]bool)
+			}
+			b.scopedAliases[targetPlace.Base] = true
+		}
+		if rangeCarriesReadOnly && ContainsRefType(tgtLoc.Type) {
+			if b.readOnlyAliases == nil {
+				b.readOnlyAliases = make(map[LocalID]bool)
+			}
+			b.readOnlyAliases[targetPlace.Base] = true
+			b.fn.Locals[targetPlace.Base].Kind = KindRef
+			b.fn.Locals[targetPlace.Base].IsContainer = false
+		}
 	}
 	if hasRangeSrc && len(targetPlace.Projections) == 0 {
 		srcKind := b.fn.Locals[rangeSrc.Base].Kind
@@ -3791,6 +5330,37 @@ func (b *builder) initRangeVar(expr ast.Expr, isDef bool, rangeSrc Place, hasRan
 				b.scopedAliases = make(map[LocalID]bool)
 			}
 			b.scopedAliases[targetPlace.Base] = true
+		}
+		if isRangeFunc {
+			// P127 / P157: For range-over-func iterators with a known closure body,
+			// tie yielded loop variables ONLY to explicit `yield(...)` borrow origins
+			// (never falsely tainting freshly yielded `own.Own[[]int]` or `[]int`).
+			// For opaque call-returned iterators (e.g. `makeRefIter(x.Borrow())`),
+			// propagate `rangeSrc` origins when the yielded type can carry a borrow.
+			if hasRFSummary {
+				if len(rfSummary.yieldedOrigins) > 0 && (tgtKind == KindRef || tgtKind == KindMut || typeContainsBorrow(tgtLoc.Type, b.reg) || isInterfaceType(tgtLoc.Type)) {
+					for i, yo := range rfSummary.yieldedOrigins {
+						if yo.isBorrow {
+							b.addBorrow(targetPlace.Base, yo.place, yo.kind, expr.Pos())
+						} else {
+							b.addReborrowMerge(targetPlace.Base, yo.place.Base, yo.kind, expr.Pos(), i > 0)
+						}
+					}
+					return
+				}
+				b.emit(&StmtInit{Target: targetPlace, Pos: expr.Pos()})
+				return
+			}
+			if (tgtKind == KindRef || tgtKind == KindMut || typeContainsBorrow(tgtLoc.Type, b.reg)) && (srcKind == KindRef || srcKind == KindMut || b.localHoldsBorrow(rangeSrc.Base)) {
+				bk := b.borrowKindOfLocal(rangeSrc.Base)
+				if tgtKind == KindMut {
+					bk = BorrowMut
+				}
+				b.addReborrow(targetPlace.Base, rangeSrc.Base, bk, expr.Pos())
+				return
+			}
+			b.emit(&StmtInit{Target: targetPlace, Pos: expr.Pos()})
+			return
 		}
 		// P39 / P34: Only emit a reborrow when the range target itself can carry
 		// a borrow/reference; never treat scalar loop indices (`int`) or copied
@@ -3871,8 +5441,18 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 		}
 	}
 
-	savedEscaped := append([]LocalID(nil), b.escapedBorrows...)
-	mergedEscaped := append([]LocalID(nil), savedEscaped...)
+	savedState := b.snapshotBranchState()
+	hasMerged := defaultIdx < 0
+	mergedState := savedState
+	mergeCurrent := func() {
+		cur := b.snapshotBranchState()
+		if !hasMerged {
+			mergedState = cur
+			hasMerged = true
+		} else {
+			mergedState = mergeBranchStates(mergedState, cur)
+		}
+	}
 
 	if hasTypeSwitchSrc {
 		// Type switch: case lists are types, not evaluated expressions.
@@ -3884,15 +5464,17 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 		b.terminate(&TermSwitch{Targets: switchTargets})
 
 		b.targets = append(b.targets, branchTarget{
-			label:      label,
-			breakBB:    exitBB,
-			continueBB: -1,
+			label:          label,
+			breakBB:        exitBB,
+			continueBB:     -1,
+			bodyLocalStart: -1,
 		})
 
 		prevFallthrough := b.fallthroughB
 		for i, cc := range clauses {
 			b.cur = bodyBBs[i]
-			b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+			b.restoreBranchState(savedState)
+			b.mergeDeferredFromBlock(bodyBBs[i])
 			if i+1 < len(bodyBBs) {
 				b.fallthroughB = bodyBBs[i+1]
 			} else {
@@ -3910,13 +5492,18 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 				b.lowerStmt(st, "")
 			}
 			if !b.isTerminated() {
-				mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+				mergeCurrent()
 				b.terminate(&TermGoto{Target: exitBB})
 			}
 		}
 		b.fallthroughB = prevFallthrough
 		b.targets = b.targets[:len(b.targets)-1]
-		b.escapedBorrows = mergedEscaped
+		if hasMerged {
+			b.restoreBranchState(mergedState)
+		} else {
+			b.restoreBranchState(savedState)
+		}
+		b.mergeDeferredFromBlock(exitBB)
 		b.cur = exitBB
 		return
 	}
@@ -3944,14 +5531,15 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 	}
 
 	b.targets = append(b.targets, branchTarget{
-		label:      label,
-		breakBB:    exitBB,
-		continueBB: -1,
+		label:          label,
+		breakBB:        exitBB,
+		continueBB:     -1,
+		bodyLocalStart: -1,
 	})
 
 	for idxPos, clauseIdx := range nonDefaultIndices {
 		b.cur = condBBs[clauseIdx]
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		for _, e := range clauses[clauseIdx].List {
 			b.lowerExpr(e)
 		}
@@ -3967,7 +5555,8 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 	prevFallthrough := b.fallthroughB
 	for i, cc := range clauses {
 		b.cur = bodyBBs[i]
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
+		b.mergeDeferredFromBlock(bodyBBs[i])
 		if i+1 < len(bodyBBs) {
 			b.fallthroughB = bodyBBs[i+1]
 		} else {
@@ -3980,14 +5569,19 @@ func (b *builder) lowerSwitchBody(body *ast.BlockStmt, label string, typeSwitchS
 			b.lowerStmt(st, "")
 		}
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: exitBB})
 		}
 	}
 	b.fallthroughB = prevFallthrough
 
 	b.targets = b.targets[:len(b.targets)-1]
-	b.escapedBorrows = mergedEscaped
+	if hasMerged {
+		b.restoreBranchState(mergedState)
+	} else {
+		b.restoreBranchState(savedState)
+	}
+	b.mergeDeferredFromBlock(exitBB)
 	b.cur = exitBB
 }
 
@@ -4024,6 +5618,7 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		place     Place
 		kind      OwnershipKind
 		hasBorrow bool
+		extraCaps []Place
 		pos       token.Pos
 	}
 	pendingSends := make(map[int]pendingSend)
@@ -4031,14 +5626,25 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		switch comm := cc.Comm.(type) {
 		case *ast.SendStmt:
 			b.lowerExpr(comm.Chan)
+			b.emitGenericStaticForExpr(comm.Value, "chan send", comm.Pos())
 			valType := b.info.TypeOf(comm.Value)
-			if b.scopedParam >= 0 && ContainsRefType(valType) && b.exprMentionsScopedAlias(comm.Value) {
+			if b.scopedParam >= 0 && ContainsRefType(valType) && b.exprCarriesScopedRef(comm.Value) {
 				b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: comm.Pos()})
 			}
 			valKind, _, _ := classifyType(valType, b.reg)
 			if p, ok := b.placeOf(comm.Value); ok {
 				if len(p.Projections) > 0 {
 					b.lowerIndexSubexprs(comm.Value)
+				}
+				var extraCaps []Place
+				if len(p.Projections) == 0 {
+					if ce, hasCE := b.closureEffects[p.Base]; hasCE {
+						for _, cp := range b.closureCapturedOwnedPlaces(ce) {
+							btmp := b.newTemp(nil, KindRef, comm.Value.Pos())
+							b.addBorrow(btmp, cp, BorrowShared, comm.Value.Pos())
+							extraCaps = append(extraCaps, LocalPlace(btmp))
+						}
+					}
 				}
 				effKind := b.fn.Locals[p.Base].Kind
 				if len(p.Projections) > 0 {
@@ -4049,7 +5655,8 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 				pendingSends[i] = pendingSend{
 					place:     p,
 					kind:      effKind,
-					hasBorrow: len(p.Projections) == 0 && b.localHoldsBorrow(p.Base),
+					hasBorrow: (len(p.Projections) == 0 || TypeCanHoldBorrow(valType)) && b.localHoldsBorrow(p.Base),
+					extraCaps: extraCaps,
 					pos:       comm.Value.Pos(),
 				}
 			} else if valKind == KindRef || valKind == KindMut {
@@ -4062,6 +5669,35 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 					k = KindMut
 				}
 				pendingSends[i] = pendingSend{place: p, kind: k, pos: comm.Value.Pos()}
+			} else if fl, ok := unwrapParens(comm.Value).(*ast.FuncLit); ok && fl.Body != nil {
+				// P142_b / P142_c: Reject sending an inline closure literal capturing
+				// a local borrow or owned value over a channel in a select case.
+				b.buildClosureFunc(fl)
+				var caps []Place
+				seenCap := make(map[LocalID]bool)
+				ast.Inspect(fl.Body, func(n ast.Node) bool {
+					ident, ok := n.(*ast.Ident)
+					if !ok || ident.Name == "_" {
+						return true
+					}
+					if v, ok := b.info.ObjectOf(ident).(*types.Var); ok {
+						if id, exists := b.vars[v]; exists && !seenCap[id] {
+							if b.localHoldsBorrow(id) {
+								seenCap[id] = true
+								caps = append(caps, LocalPlace(id))
+							} else if b.fn.Locals[id].Kind == KindOwned {
+								seenCap[id] = true
+								btmp := b.newTemp(nil, KindRef, ident.Pos())
+								b.addBorrow(btmp, LocalPlace(id), BorrowShared, ident.Pos())
+								caps = append(caps, LocalPlace(btmp))
+							}
+						}
+					}
+					return true
+				})
+				if len(caps) > 0 {
+					pendingSends[i] = pendingSend{extraCaps: caps, pos: comm.Pos()}
+				}
 			} else {
 				prevEsc := b.inEscaping
 				b.inEscaping = true
@@ -4084,19 +5720,33 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 	b.terminate(&TermSwitch{Targets: caseBBs})
 
 	b.targets = append(b.targets, branchTarget{
-		label:      label,
-		breakBB:    exitBB,
-		continueBB: -1,
+		label:          label,
+		breakBB:        exitBB,
+		continueBB:     -1,
+		bodyLocalStart: -1,
 	})
 
-	savedEscaped := append([]LocalID(nil), b.escapedBorrows...)
-	mergedEscaped := append([]LocalID(nil), savedEscaped...)
+	savedState := b.snapshotBranchState()
+	hasMerged := false
+	var mergedState builderBranchState
+	mergeCurrent := func() {
+		cur := b.snapshotBranchState()
+		if !hasMerged {
+			mergedState = cur
+			hasMerged = true
+		} else {
+			mergedState = mergeBranchStates(mergedState, cur)
+		}
+	}
 	b.branchDepth++
 	for i, cc := range clauses {
 		b.cur = caseBBs[i]
-		b.escapedBorrows = append([]LocalID(nil), savedEscaped...)
+		b.restoreBranchState(savedState)
 		// Transfer ownership / check borrow escape on the selected send case.
 		if ps, hasSend := pendingSends[i]; hasSend {
+			if len(ps.extraCaps) > 0 {
+				b.emit(&StmtSpawn{Captured: ps.extraCaps, ViaChannel: true, Pos: ps.pos})
+			}
 			if ps.kind == KindRef || ps.kind == KindMut || ps.hasBorrow || (b.treatTypeParamsOwned && ps.kind == KindOwned) {
 				b.emit(&StmtSpawn{Captured: []Place{ps.place}, ViaChannel: true, Pos: ps.pos})
 			}
@@ -4115,15 +5765,35 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 					}
 				}
 			}
-			for _, lhs := range as.Lhs {
+			for lhsIdx, lhs := range as.Lhs {
 				if ident, ok := lhs.(*ast.Ident); ok && ident.Name == "_" {
 					continue
 				}
 				b.lowerIndexSubexprs(lhs)
 				if p, ok := b.writeTargetPlaceOf(lhs); ok {
 					if len(p.Projections) == 0 {
+						// P142_c: Upgrade an `any`/interface LHS when receiving an owned/mut
+						// value from a channel in `select` (`case a = <-ch:`).
+						if lhsIdx == 0 && len(as.Rhs) > 0 && isInterfaceType(b.fn.Locals[p.Base].Type) {
+							rhsType := b.info.TypeOf(as.Rhs[0])
+							if u, ok := unwrapParens(as.Rhs[0]).(*ast.UnaryExpr); ok && u.Op == token.ARROW {
+								if ct := b.info.TypeOf(u.X); ct != nil {
+									if chT, ok := types.Unalias(ct).Underlying().(*types.Chan); ok {
+										rhsType = chT.Elem()
+									}
+								}
+							}
+							if rk, _, _ := b.classifyTypeForBuilder(rhsType); rk == KindOwned || rk == KindMut {
+								b.upgradeLocalKind(p.Base, rk)
+							}
+						}
 						b.emit(&StmtInit{Target: p, Pos: as.Pos()})
 					} else {
+						// P167: Reinitializing a dropped struct field via `case p.A = <-ch:`
+						// restores `p.A` to initialized state.
+						if p.Projections[len(p.Projections)-1].Kind == ProjField {
+							b.emit(&StmtInit{Target: p, Pos: as.Pos()})
+						}
 						b.emit(&StmtWrite{Place: p, Pos: as.Pos()})
 					}
 				}
@@ -4136,14 +5806,19 @@ func (b *builder) lowerSelectStmt(s *ast.SelectStmt, label string) {
 			b.lowerStmt(st, "")
 		}
 		if !b.isTerminated() {
-			mergedEscaped = mergeEscapedBorrows(mergedEscaped, b.escapedBorrows)
+			mergeCurrent()
 			b.terminate(&TermGoto{Target: exitBB})
 		}
 	}
 	b.branchDepth--
 
 	b.targets = b.targets[:len(b.targets)-1]
-	b.escapedBorrows = mergedEscaped
+	if hasMerged {
+		b.restoreBranchState(mergedState)
+	} else {
+		b.restoreBranchState(savedState)
+	}
+	b.mergeDeferredFromBlock(exitBB)
 	b.cur = exitBB
 }
 
@@ -4175,10 +5850,26 @@ func (b *builder) lowerReturnStmt(s *ast.ReturnStmt) {
 					b.emit(&StmtRawPtrEscape{Place: escPlace, Pos: res.Pos()})
 				}
 			} else if b.ownsScopedParam && b.scopedParam >= 0 && b.exprCarriesScopedRef(res) && !b.isFreshCloneStructReturn(res) {
-				// P04 / P109: Reject returning any reference-bearing value carrying the scoped
-				// param/guard, except a by-value struct in `own.Clone` whose ref fields were cloned.
-				b.returnedScopedRef = true
-				b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: res.Pos()})
+				// P120: Returning `*p` (or a value containing type param T) out of
+				// `own.With` / `own.WithMut` during generic body inference records
+				// `RequiresValueCopy[T]` rather than rejecting the generic definition itself.
+				if b.treatTypeParamsOwned && len(allTypeParamsInType(resType)) > 0 {
+					for _, tp := range allTypeParamsInType(resType) {
+						b.emit(&StmtGenericBoundError{
+							Kind:      GenericValueCopyRequired,
+							FuncName:  "With",
+							TypeParam: tp.Obj().Name(),
+							TypeArg:   tp.Obj().Name(),
+							Pos:       res.Pos(),
+						})
+					}
+				} else {
+					// P04 / P109: Reject returning any reference-bearing or move-only value
+					// carrying the scoped param/guard, except a by-value struct in `own.Clone`
+					// whose ref fields were cloned.
+					b.returnedScopedRef = true
+					b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: res.Pos()})
+				}
 			}
 			if p, ok := b.placeOf(res); ok {
 				if len(p.Projections) > 0 {
@@ -4206,13 +5897,10 @@ func (b *builder) lowerReturnStmt(s *ast.ReturnStmt) {
 		}
 		b.inReturn = prevInReturn
 	}
-	// P55: Replay any deferred assignments to named return variables right before
-	// StmtReturn so returning a local borrow via `defer func() { r = x.Borrow() }()`
-	// triggers E007.
-	for _, dna := range b.deferredNamedAssigns {
-		tp := LocalPlace(dna.target)
-		b.lowerExprInto(dna.rhs, &tp)
-	}
+	// P55 / P141: Replay any deferred assignments to named return variables
+	// (including struct fields like `res.R = x.Borrow()`) right before
+	// StmtReturn so returning a local borrow triggers E007.
+	b.replayDeferredNamedAssigns()
 	// P102: Escaping a mutating/dropping closure that captures a local KindOwned
 	// value via `return f` or `return f, x` attaches a borrow of each captured
 	// owned place onto `f` right before StmtReturn (catching E007 / E006 / E001).
@@ -4224,6 +5912,12 @@ func (b *builder) lowerReturnStmt(s *ast.ReturnStmt) {
 				}
 			}
 		}
+	}
+	// P127_b: Returning from inside a `for ... := range it` body resumes the
+	// iterator closure (`yield` returns false) before the outer function returns,
+	// so the iterator and its captured borrows remain live up to the return.
+	for _, iterPlace := range b.activeRangeFuncIters {
+		b.emit(&StmtRead{Place: iterPlace, Pos: s.Pos()})
 	}
 	// P55: Emit StmtReturn BEFORE emitEscapedBorrowReads so any active deferred
 	// borrows remain live across `return x`, catching `r := x.Borrow(); defer read(r); return x` (E006).
@@ -4253,6 +5947,7 @@ func (b *builder) lowerBranchStmt(s *ast.BranchStmt) {
 		}
 		for i := len(b.targets) - 1; i >= 0; i-- {
 			if lbl == "" || b.targets[i].label == lbl {
+				b.recordDeferredToBlock(b.targets[i].breakBB)
 				b.terminate(&TermGoto{Target: b.targets[i].breakBB})
 				return
 			}
@@ -4267,17 +5962,34 @@ func (b *builder) lowerBranchStmt(s *ast.BranchStmt) {
 				continue
 			}
 			if lbl == "" || b.targets[i].label == lbl {
+				// P166: Emit StmtStorageDead for locals declared inside the loop
+				// body before jumping to the next iteration (skipping locals kept
+				// live by a defer registered in the loop body).
+				if b.targets[i].bodyLocalStart >= 0 {
+					for j := b.targets[i].bodyLocalStart; j < len(b.fn.Locals); j++ {
+						loc := b.fn.Locals[j]
+						if !loc.IsTemp && !loc.IsParam && !b.isEscapedBorrow(loc.ID) {
+							b.emit(&StmtStorageDead{Local: loc.ID, Pos: s.Pos()})
+						}
+					}
+				}
 				b.terminate(&TermGoto{Target: b.targets[i].continueBB})
 				return
 			}
 		}
 	case token.FALLTHROUGH:
 		if b.fallthroughB >= 0 {
+			b.recordDeferredToBlock(b.fallthroughB)
 			b.terminate(&TermGoto{Target: b.fallthroughB})
 		}
 	case token.GOTO:
 		if s.Label != nil {
-			b.terminate(&TermGoto{Target: b.getOrCreateLabelBlock(s.Label.Name)})
+			labelBB := b.getOrCreateLabelBlock(s.Label.Name)
+			b.recordDeferredToBlock(labelBB)
+			if b.loweredBlocks[labelBB] {
+				b.spliceBackwardGotoDefers(labelBB, s.Pos())
+			}
+			b.terminate(&TermGoto{Target: labelBB})
 		}
 	}
 }
@@ -4356,10 +6068,27 @@ func isInterfaceType(t types.Type) bool {
 func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	rhs = unwrapParens(rhs)
 
-	if target != nil && len(target.Projections) == 0 && b.branchDepth == 0 {
+	if target != nil && len(target.Projections) == 0 {
 		delete(b.methodVals, target.Base)
 		delete(b.methodExprs, target.Base)
 		delete(b.closureEffects, target.Base)
+		// P155 / P160: Reassigning a closure/method-value/method-expr/cloned-mutex
+		// variable clears any stale binding even inside branches (since lowerIfStmt
+		// snapshots, restores, and merges branch state cleanly).
+		b.clearMutexAlias(*target)
+	}
+
+	// P152 / P155_b: Reassigning a local interface or non-readOnly slice/map/ptr
+	// variable at top level resets any sticky KindOwned/KindRef/KindMut from a
+	// previous boxed value or terminated branch.
+	if target != nil && len(target.Projections) == 0 && b.branchDepth == 0 && !b.fn.Locals[target.Base].IsParam {
+		if !b.readOnlyAliases[target.Base] && b.fn.Locals[target.Base].Kind != KindCopy {
+			baseKind, _, _ := b.classifyTypeForBuilder(b.fn.Locals[target.Base].Type)
+			if baseKind == KindCopy {
+				b.fn.Locals[target.Base].Kind = KindCopy
+				b.fn.Locals[target.Base].IsContainer = false
+			}
+		}
 	}
 
 	// P21: When a move-only owned value (e.g. `own.Own[T]`) is boxed into an
@@ -4367,7 +6096,7 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	// to KindOwned so copying, passing twice, or asserting twice is rejected.
 	if target != nil && len(target.Projections) == 0 {
 		if b.fn.Locals[target.Base].Kind == KindCopy && isInterfaceType(b.fn.Locals[target.Base].Type) {
-			rhsKind, _, _ := classifyType(b.info.TypeOf(rhs), b.reg)
+			rhsKind, _, _ := b.classifyTypeForBuilder(b.info.TypeOf(rhs))
 			if rhsKind == KindOwned {
 				b.fn.Locals[target.Base].Kind = KindOwned
 			} else if sp, ok := b.placeOf(rhs); ok && len(sp.Projections) == 0 && b.fn.Locals[sp.Base].Kind == KindOwned {
@@ -4383,30 +6112,37 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 	if selExpr, ok := rhs.(*ast.SelectorExpr); ok && target != nil && len(target.Projections) == 0 {
 		b.checkGenericInstantiation(selExpr, rhs.Pos())
 		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodExpr {
-			pkgPath, typeName, _ := namedTypeInfo(sel.Recv())
-			b.methodExprs[target.Base] = boundMethodExpr{
+			ownTypeName, _, isOwn := resolveOwnMethodSelection(sel)
+			if !isOwn {
+				_, ownTypeName, _ = namedTypeInfo(sel.Recv())
+			}
+			b.methodExprs[target.Base] = []boundMethodExpr{{
 				recvType:   sel.Recv(),
 				sel:        sel,
-				typeName:   typeName,
+				typeName:   ownTypeName,
 				methodName: selExpr.Sel.Name,
-				isOwn:      isOwnPkgPath(pkgPath),
-			}
+				isOwn:      isOwn,
+			}}
 			b.emit(&StmtInit{Target: *target, Pos: rhs.Pos()})
 			return
 		}
 		if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
 			if recvPlace, hasRecv := b.resolveOrMaterializePlace(selExpr.X); hasRecv {
-				ownType := ""
-				if pkgPath, typeName, _ := namedTypeInfo(sel.Recv()); isOwnPkgPath(pkgPath) {
-					ownType = typeName
+				ownType, embFields, isOwn := resolveOwnMethodSelection(sel)
+				if isOwn {
+					for _, ef := range embFields {
+						recvPlace = recvPlace.WithField(ef)
+					}
+				} else {
+					ownType = ""
 				}
-				b.methodVals[target.Base] = boundMethodVal{
+				b.methodVals[target.Base] = []boundMethodVal{{
 					recvPlace:  recvPlace,
 					recvType:   sel.Recv(),
 					sel:        sel,
 					methodName: selExpr.Sel.Name,
 					ownType:    ownType,
-				}
+				}}
 				recvKind := b.fn.Locals[recvPlace.Base].Kind
 				if recvKind == KindRef || recvKind == KindMut {
 					bk := BorrowShared
@@ -4414,6 +6150,14 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 						bk = BorrowMut
 					}
 					b.addReborrow(target.Base, recvPlace.Base, bk, rhs.Pos())
+					return
+				}
+				// P125: Binding a read-only method value on a local Own (e.g. `f := x.Get`)
+				// captures `&x` as a shared borrow so dropping `x`, returning `(f, x)`, or
+				// storing `x.Get` in a global triggers E006/E007 while P91 (`r := x.Borrow();
+				// get := x.Get`) remains valid because both are shared borrows!
+				if recvKind == KindOwned && isOwn && ownType == "Own" && isReadOnlyOwnMethod(sel.Recv(), selExpr.Sel.Name) {
+					b.addBorrow(target.Base, recvPlace, BorrowShared, rhs.Pos())
 					return
 				}
 				b.emit(&StmtInit{Target: *target, Pos: rhs.Pos()})
@@ -4452,6 +6196,11 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 
 	// Address-of `&x` or `&s.Field`: native Go pointer borrow, or `&View{...}`.
 	if unary, ok := rhs.(*ast.UnaryExpr); ok && unary.Op == token.AND {
+		// P135: Reject escaping a field/element pointer derived from `m.Ptr()`
+		// (e.g. `p := &m.Ptr().A`).
+		if mp, okMP := b.mutPtrRootPlace(unary.X); okMP {
+			b.emit(&StmtRawPtrEscape{Place: mp, Pos: rhs.Pos()})
+		}
 		if p, ok := b.placeOf(unary.X); ok {
 			bkind := BorrowMut
 			// P93: Only treat `&x` as a read-only shared borrow when the base is
@@ -4461,10 +6210,27 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 				bkind = BorrowShared
 			}
 			b.addBorrow(target.Base, p, bkind, rhs.Pos())
+			// P133: Taking `&s.R` where `s` holds an inner borrow (e.g. `y.Borrow()`)
+			// must also propagate `s`'s inner borrow origins to `p` so mutating `y`
+			// while `*p` is live is caught.
+			if len(p.Projections) > 0 && b.localHoldsBorrow(p.Base) && TypeCanHoldBorrow(b.info.TypeOf(unary.X)) {
+				b.emit(&StmtReborrow{
+					LoanID: -1,
+					Target: target.Base,
+					Source: p.Base,
+					Kind:   b.borrowKindOfLocal(p.Base),
+					Merge:  true,
+					Pos:    rhs.Pos(),
+				})
+			}
 			return
 		}
 		if lit, ok := unwrapParens(unary.X).(*ast.CompositeLit); ok {
 			b.lowerCompositeLitInto(lit, target)
+			// P139: `&OwnedStruct{...}` owns a fresh heap-allocated owned value.
+			if litKind, _, _ := b.classifyTypeForBuilder(b.info.TypeOf(lit)); litKind == KindOwned && len(target.Projections) == 0 && b.fn.Locals[target.Base].Kind == KindCopy {
+				b.fn.Locals[target.Base].Kind = KindOwned
+			}
 			return
 		}
 		b.lowerExpr(unary.X)
@@ -4528,7 +6294,7 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 			srcKind := b.fn.Locals[srcPlace.Base].Kind
 			if srcKind == KindRef || srcKind == KindMut || srcKind == KindOwned || b.localHoldsBorrow(srcPlace.Base) {
 				if (srcKind == KindRef || srcKind == KindMut) && b.fn.Locals[target.Base].Kind == KindCopy {
-					b.fn.Locals[target.Base].Kind = srcKind
+					b.upgradeLocalKind(target.Base, srcKind)
 				}
 				b.emit(&StmtAssign{
 					Target: *target,
@@ -4560,10 +6326,10 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 		}
 		if len(srcPlace.Projections) == 0 && len(target.Projections) == 0 {
 			if mv, hasMV := b.methodVals[srcPlace.Base]; hasMV {
-				b.methodVals[target.Base] = mv
+				b.methodVals[target.Base] = append([]boundMethodVal(nil), mv...)
 			}
 			if me, hasME := b.methodExprs[srcPlace.Base]; hasME {
-				b.methodExprs[target.Base] = me
+				b.methodExprs[target.Base] = append([]boundMethodExpr(nil), me...)
 			}
 			if ce, hasCE := b.closureEffects[srcPlace.Base]; hasCE {
 				b.recordClosureEffect(target.Base, ce)
@@ -4590,7 +6356,12 @@ func (b *builder) lowerExprInto(rhs ast.Expr, target *Place) {
 		}
 		isMove := effKind == KindOwned || effKind == KindMut
 		if (effKind == KindRef || effKind == KindMut) && b.fn.Locals[target.Base].Kind == KindCopy {
-			b.fn.Locals[target.Base].Kind = effKind
+			// P155_b: Inside a branch, read-only slice/map aliases (`s = *p`) are
+			// tracked flow-sensitively via `readOnlyAliases`, so do not permanently
+			// mutate `s.Kind` if the branch may terminate early.
+			if !(b.branchDepth > 0 && effKind == KindRef && b.readOnlyAliases[target.Base]) {
+				b.upgradeLocalKind(target.Base, effKind)
+			}
 		}
 		if pkgPath, typeName, _ := namedTypeInfo(rhsType); isOwnPkgPath(pkgPath) && (typeName == "Mutex" || typeName == "RWMutex") {
 			b.recordMutexAlias(*target, srcPlace)
@@ -4653,7 +6424,7 @@ func (b *builder) lowerCompositeLitInto(lit *ast.CompositeLit, target *Place) {
 
 	lowerElem := func(expr ast.Expr, fieldName string) {
 		elemType := b.info.TypeOf(expr)
-		elemKind, _, _ := classifyType(elemType, b.reg)
+		elemKind, _, _ := b.classifyTypeForBuilder(elemType)
 		if isStructLit && fieldName != "" && isInterfaceType(structFieldTypes[fieldName]) {
 			if elemKind == KindOwned {
 				storesOwnedInIfaceField = true
@@ -4704,27 +6475,99 @@ func (b *builder) lowerCompositeLitInto(lit *ast.CompositeLit, target *Place) {
 			b.lowerValueArg(expr, "composite literal")
 			return
 		}
-		// P26 / P58 / P59: Record inline closure literals stored directly in
+		// P139: Composite literal elements taking `&StructLit{...}` or `&local`
+		// (e.g. `[]*RefBox{&RefBox{R: x.Borrow()}}`, `MutPairPtr{A: &MutBox{M: m}, B: &MutBox{M: m}}`,
+		// `OwnPtrBox{P: &x}`, `EmbPtrOuter{EmbInner: &EmbInner{A: own.New(1)}}`).
+		if unary, ok := unwrapParens(expr).(*ast.UnaryExpr); ok && unary.Op == token.AND {
+			if innerLit, isLit := unwrapParens(unary.X).(*ast.CompositeLit); isLit {
+				tmp := b.newTemp(b.info.TypeOf(innerLit), KindCopy, expr.Pos())
+				tp := LocalPlace(tmp)
+				b.lowerCompositeLitInto(innerLit, &tp)
+				if b.localHoldsBorrow(tmp) || b.fn.Locals[tmp].Kind == KindRef || b.fn.Locals[tmp].Kind == KindMut {
+					bk := b.borrowKindOfLocal(tmp)
+					borrows = append(borrows, borrowElem{local: tmp, place: tp, kind: bk, move: bk == BorrowMut, pos: expr.Pos()})
+				}
+				if innerKind, _, _ := b.classifyTypeForBuilder(b.info.TypeOf(innerLit)); innerKind == KindOwned {
+					storesOwnedInIfaceField = true
+				}
+				return
+			}
+			if p, okP := b.placeOf(unary.X); okP {
+				baseKind := b.fn.Locals[p.Base].Kind
+				if baseKind == KindOwned || baseKind == KindMut || baseKind == KindRef {
+					bk := BorrowMut
+					tmpKind := KindMut
+					if baseKind == KindRef && !b.fn.Locals[p.Base].IsContainer {
+						bk = BorrowShared
+						tmpKind = KindRef
+					}
+					tmp := b.newTemp(elemType, tmpKind, expr.Pos())
+					b.addBorrow(tmp, p, bk, expr.Pos())
+					borrows = append(borrows, borrowElem{local: tmp, place: LocalPlace(tmp), kind: bk, pos: expr.Pos()})
+					return
+				}
+			}
+		}
+		// P125: Record bound method values stored in struct fields or slices
+		// (`GetterHolder{fn: r.Deref}`, `SetterHolder{fn: x.Set}`, `[]func(int){x.Set}`).
+		if selExpr, ok := unwrapParens(expr).(*ast.SelectorExpr); ok {
+			if sel, ok := b.info.Selections[selExpr]; ok && sel.Kind() == types.MethodVal {
+				if recvPlace, hasRecv := b.resolveOrMaterializePlace(selExpr.X); hasRecv {
+					ownType, embFields, isOwn := resolveOwnMethodSelection(sel)
+					if isOwn {
+						for _, ef := range embFields {
+							recvPlace = recvPlace.WithField(ef)
+						}
+					} else {
+						ownType = ""
+					}
+					mv := boundMethodVal{
+						recvPlace:  recvPlace,
+						recvType:   sel.Recv(),
+						sel:        sel,
+						methodName: selExpr.Sel.Name,
+						ownType:    ownType,
+					}
+					if len(target.Projections) == 0 {
+						if isStructLit && fieldName != "" {
+							if b.fieldMethodVals == nil {
+								b.fieldMethodVals = make(map[string]boundMethodVal)
+							}
+							b.fieldMethodVals[target.WithField(fieldName).Key()] = mv
+						} else {
+							if b.elemMethodVals == nil {
+								b.elemMethodVals = make(map[LocalID]boundMethodVal)
+							}
+							b.elemMethodVals[target.Base] = mv
+						}
+					}
+					recvKind := b.fn.Locals[recvPlace.Base].Kind
+					if recvKind == KindRef || recvKind == KindMut {
+						bk := BorrowShared
+						if recvKind == KindMut {
+							bk = BorrowMut
+						}
+						borrows = append(borrows, borrowElem{local: recvPlace.Base, place: recvPlace, kind: bk, pos: expr.Pos()})
+					} else if recvKind == KindOwned && isOwn && ownType == "Own" && isReadOnlyOwnMethod(sel.Recv(), selExpr.Sel.Name) {
+						tmp := b.newTemp(elemType, KindRef, expr.Pos())
+						b.addBorrow(tmp, recvPlace, BorrowShared, expr.Pos())
+						borrows = append(borrows, borrowElem{local: tmp, place: LocalPlace(tmp), kind: BorrowShared, pos: expr.Pos()})
+					}
+					return
+				}
+			}
+		}
+		// P26 / P58 / P59 / P154_B: Record inline closure literals stored directly in
 		// struct fields (`Holder{fn: func()...}`) or slices/maps (`[]func(){func()...}`),
 		// and propagate any local borrow origins captured by the closure.
 		if fl, ok := unwrapParens(expr).(*ast.FuncLit); ok && fl.Body != nil {
 			prevClosures := len(b.closures)
 			b.buildClosureFunc(fl)
+			var summary closureEffectSummary
+			hasSummary := false
 			if len(b.closures) > prevClosures && len(target.Projections) == 0 {
-				summary := b.summarizeClosure(fl, b.closures[prevClosures])
-				if isStructLit && fieldName != "" {
-					if b.fieldClosureEffects == nil {
-						b.fieldClosureEffects = make(map[string]closureEffectSummary)
-					}
-					b.fieldClosureEffects[target.WithField(fieldName).Key()] = summary
-				} else {
-					// Slice/array/map of closures (P58: `fs := []func(){func() { x.Set(88) }}; fs[0]()`).
-					if prev, exists := b.closureEffects[target.Base]; exists {
-						b.closureEffects[target.Base] = mergeClosureSummaries(prev, summary)
-					} else {
-						b.recordClosureEffect(target.Base, summary)
-					}
-				}
+				summary = b.summarizeClosure(fl, b.closures[prevClosures])
+				hasSummary = true
 			}
 			// P59: Any borrow captured by an inline closure inside a composite
 			// literal ties the composite literal to that borrow origin.
@@ -4744,22 +6587,53 @@ func (b *builder) lowerCompositeLitInto(lit *ast.CompositeLit, target *Place) {
 								kind:  b.borrowKindOfLocal(id),
 								pos:   ident.Pos(),
 							})
+							// P154_B: Record captured borrow in summary.capturedBorrows so
+							// invoking `h.fn()` or `fs[0]()` uses the container's own capture loan.
+							if summary.capturedBorrows == nil {
+								summary.capturedBorrows = make(map[string]bool)
+							}
+							summary.capturedBorrows[LocalPlace(id).Key()] = true
 						}
 					}
 				}
 				return true
 			})
+			if hasSummary {
+				if isStructLit && fieldName != "" {
+					if b.fieldClosureEffects == nil {
+						b.fieldClosureEffects = make(map[string]closureEffectSummary)
+					}
+					b.fieldClosureEffects[target.WithField(fieldName).Key()] = summary
+				} else {
+					// Slice/array/map of closures (P58 / P127 / P154_B).
+					if b.elemClosureEffects == nil {
+						b.elemClosureEffects = make(map[LocalID]closureEffectSummary)
+					}
+					if prev, exists := b.elemClosureEffects[target.Base]; exists {
+						b.elemClosureEffects[target.Base] = mergeClosureSummaries(prev, summary)
+					} else {
+						b.elemClosureEffects[target.Base] = summary
+					}
+					if prev, exists := b.closureEffects[target.Base]; exists {
+						b.closureEffects[target.Base] = mergeClosureSummaries(prev, summary)
+					} else {
+						b.recordClosureEffect(target.Base, summary)
+					}
+				}
+			}
 			return
 		}
-		if elemKind == KindRef || elemKind == KindMut {
+			if elemKind == KindRef || elemKind == KindMut || typeContainsBorrow(elemType, b.reg) {
 			tmp := b.newTemp(elemType, elemKind, expr.Pos())
 			tp := LocalPlace(tmp)
 			b.lowerExprInto(expr, &tp)
-			bkind := BorrowShared
-			if elemKind == KindMut {
-				bkind = BorrowMut
+			if elemKind == KindRef || elemKind == KindMut || b.localHoldsBorrow(tmp) {
+				bkind := b.borrowKindOfLocal(tmp)
+				if elemKind == KindMut {
+					bkind = BorrowMut
+				}
+				borrows = append(borrows, borrowElem{local: tmp, kind: bkind, pos: expr.Pos()})
 			}
-			borrows = append(borrows, borrowElem{local: tmp, kind: bkind, pos: expr.Pos()})
 			return
 		}
 		prevEsc := b.inEscaping
@@ -4804,7 +6678,7 @@ func (b *builder) lowerCompositeLitInto(lit *ast.CompositeLit, target *Place) {
 				// its underlying loan origins without issuing a self-conflicting loan
 				// on the moved variable itself.
 				if b.fn.Locals[target.Base].Kind == KindCopy || b.fn.Locals[target.Base].Kind == KindRef {
-					b.fn.Locals[target.Base].Kind = KindMut
+					b.upgradeLocalKind(target.Base, KindMut)
 				}
 				b.emit(&StmtReborrow{
 					LoanID: -1,
@@ -4884,6 +6758,22 @@ func (b *builder) summarizeClosure(fl *ast.FuncLit, cfn *Function) closureEffect
 		}
 		return true
 	})
+	// P123: Also map transitively captured outer variables (e.g. `x` referenced
+	// indirectly via an outer closure `dropX` passed to `call(dropX)` inside `fl`).
+	for _, cl := range cfn.Locals {
+		if !cl.IsCapturedOuter {
+			continue
+		}
+		if _, already := closureToOuter[cl.ID]; already {
+			continue
+		}
+		for v, oid := range b.vars {
+			if v.Name() == cl.Name {
+				closureToOuter[cl.ID] = oid
+				break
+			}
+		}
+	}
 
 	seenMustDrop := make(map[string]bool)
 	seenMayDrop := make(map[string]bool)
@@ -4994,19 +6884,95 @@ func (b *builder) summarizeClosure(fl *ast.FuncLit, cfn *Function) closureEffect
 		}
 	}
 	for _, oid := range calledOuterMethods {
-		mv := b.methodVals[oid]
-		if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
-			recordDrop(mv.recvPlace, false)
-		} else if isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
-			if !seenRead[mv.recvPlace.Key()] {
-				seenRead[mv.recvPlace.Key()] = true
-				summary.reads = append(summary.reads, mv.recvPlace)
+		for _, mv := range b.methodVals[oid] {
+			if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+				recordDrop(mv.recvPlace, false)
+			} else if isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
+				if !seenRead[mv.recvPlace.Key()] {
+					seenRead[mv.recvPlace.Key()] = true
+					summary.reads = append(summary.reads, mv.recvPlace)
+				}
+			} else if !seenWrite[mv.recvPlace.Key()] {
+				seenWrite[mv.recvPlace.Key()] = true
+				summary.writes = append(summary.writes, mv.recvPlace)
 			}
-		} else if !seenWrite[mv.recvPlace.Key()] {
-			seenWrite[mv.recvPlace.Key()] = true
-			summary.writes = append(summary.writes, mv.recvPlace)
 		}
 	}
+	// P124 / P127 / P157: Collect outer borrow/owner origins returned by `return ...`
+	// or passed to `yield(...)` inside range-over-func closures.
+	var yieldVar *types.Var
+	if fl.Type != nil && fl.Type.Params != nil && len(fl.Type.Params.List) == 1 && len(fl.Type.Params.List[0].Names) == 1 {
+		if v, ok := b.info.Defs[fl.Type.Params.List[0].Names[0]].(*types.Var); ok {
+			if _, isSig := types.Unalias(v.Type()).Underlying().(*types.Signature); isSig {
+				yieldVar = v
+			}
+		}
+	}
+	extractOuterOrigin := func(expr ast.Expr) (returnedOrigin, bool) {
+		u := unwrapParens(expr)
+		if op, ok := b.directOwnBorrowArg(u); ok {
+			bk := BorrowShared
+			if call, okC := u.(*ast.CallExpr); okC {
+				if sel, okS := unwrapParens(call.Fun).(*ast.SelectorExpr); okS && sel.Sel.Name == "BorrowMut" {
+					bk = BorrowMut
+				}
+			}
+			return returnedOrigin{place: op, kind: bk, isBorrow: true}, true
+		}
+		if rp, ok := b.directOwnReborrowArg(u); ok {
+			bk := b.borrowKindOfLocal(rp.Base)
+			if call, okC := u.(*ast.CallExpr); okC {
+				if sel, okS := unwrapParens(call.Fun).(*ast.SelectorExpr); okS {
+					if sel.Sel.Name == "ReborrowMut" {
+						bk = BorrowMut
+					} else if sel.Sel.Name == "AsRef" || sel.Sel.Name == "Reborrow" {
+						bk = BorrowShared
+					}
+				}
+			}
+			return returnedOrigin{place: rp, kind: bk, isBorrow: false}, true
+		}
+		if p, ok := b.placeOf(u); ok {
+			if b.localHoldsBorrow(p.Base) || b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut {
+				return returnedOrigin{place: p, kind: b.borrowKindOfLocal(p.Base), isBorrow: false}, true
+			}
+		}
+		return returnedOrigin{}, false
+	}
+	seenRetOrig := make(map[string]bool)
+	seenYieldOrig := make(map[string]bool)
+	ast.Inspect(fl.Body, func(n ast.Node) bool {
+		if _, isInnerFL := n.(*ast.FuncLit); isInnerFL {
+			return false
+		}
+		if ret, ok := n.(*ast.ReturnStmt); ok {
+			for _, res := range ret.Results {
+				if ro, ok := extractOuterOrigin(res); ok {
+					k := ro.place.Key()
+					if !seenRetOrig[k] {
+						seenRetOrig[k] = true
+						summary.returnedOrigins = append(summary.returnedOrigins, ro)
+					}
+				}
+			}
+		}
+		if yieldVar != nil {
+			if call, ok := n.(*ast.CallExpr); ok {
+				if id, ok := unwrapParens(call.Fun).(*ast.Ident); ok && b.info.ObjectOf(id) == yieldVar {
+					for _, arg := range call.Args {
+						if yo, ok := extractOuterOrigin(arg); ok {
+							k := yo.place.Key()
+							if !seenYieldOrig[k] {
+								seenYieldOrig[k] = true
+								summary.yieldedOrigins = append(summary.yieldedOrigins, yo)
+							}
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
 	// P101: Record assignments to enclosing named result variables so `f := func() { r = x.Borrow() }; defer f()`
 	// replays them at return sites.
 	if len(b.namedResults) > 0 {
@@ -5020,9 +6986,9 @@ func (b *builder) summarizeClosure(fl *ast.FuncLit, cfn *Function) closureEffect
 				return true
 			}
 			for i := 0; i < len(as.Lhs) && i < len(as.Rhs); i++ {
-				if lp, ok := b.placeOf(as.Lhs[i]); ok && len(lp.Projections) == 0 && namedSet[lp.Base] {
+				if lp, ok := b.placeOf(as.Lhs[i]); ok && namedSet[lp.Base] {
 					summary.namedAssigns = append(summary.namedAssigns, deferredNamedAssign{
-						target: lp.Base,
+						target: lp,
 						rhs:    as.Rhs[i],
 						pos:    as.Pos(),
 					})
@@ -5065,16 +7031,10 @@ func (b *builder) closureCapturedOwnedPlaces(ce closureEffectSummary) []Place {
 }
 
 func (b *builder) recordClosureEffect(target LocalID, summary closureEffectSummary) {
-	if b.branchDepth > 0 {
-		if prev, exists := b.closureEffects[target]; exists {
-			b.closureEffects[target] = mergeClosureSummaries(prev, summary)
-			return
-		}
-		// Assigning a closure inside a single branch (e.g. `if cond { fn = ... }`):
-		// any drop is conditional when merging with an unassigned/empty path.
-	}
-	if len(summary.mustDrops) > 0 || len(summary.mayDrops) > 0 || len(summary.ownershipIntakes) > 0 || len(summary.writes) > 0 || len(summary.reads) > 0 || len(summary.namedAssigns) > 0 {
+	if len(summary.mustDrops) > 0 || len(summary.mayDrops) > 0 || len(summary.ownershipIntakes) > 0 || len(summary.writes) > 0 || len(summary.reads) > 0 || len(summary.namedAssigns) > 0 || len(summary.returnedOrigins) > 0 || len(summary.yieldedOrigins) > 0 {
 		b.closureEffects[target] = summary
+	} else {
+		delete(b.closureEffects, target)
 	}
 }
 
@@ -5141,9 +7101,26 @@ func mergeClosureSummaries(a, b closureEffectSummary) closureEffectSummary {
 	if len(a.capturedBorrows) > 0 || len(b.capturedBorrows) > 0 {
 		out.capturedBorrows = make(map[string]bool, len(a.capturedBorrows)+len(b.capturedBorrows))
 		for k := range a.capturedBorrows {
-			if len(b.capturedBorrows) == 0 || b.capturedBorrows[k] {
-				out.capturedBorrows[k] = true
-			}
+			out.capturedBorrows[k] = true
+		}
+		for k := range b.capturedBorrows {
+			out.capturedBorrows[k] = true
+		}
+	}
+	seenRet := make(map[string]bool)
+	for _, ro := range append(append([]returnedOrigin(nil), a.returnedOrigins...), b.returnedOrigins...) {
+		k := ro.place.Key()
+		if !seenRet[k] {
+			seenRet[k] = true
+			out.returnedOrigins = append(out.returnedOrigins, ro)
+		}
+	}
+	seenYield := make(map[string]bool)
+	for _, yo := range append(append([]returnedOrigin(nil), a.yieldedOrigins...), b.yieldedOrigins...) {
+		k := yo.place.Key()
+		if !seenYield[k] {
+			seenYield[k] = true
+			out.yieldedOrigins = append(out.yieldedOrigins, yo)
 		}
 	}
 	return out
@@ -5275,7 +7252,39 @@ func canRetainScopedGuardVisited(t, guardType, guardInner types.Type, visited ma
 			typeCanHoldGuard(ut.Elem(), guardType, guardInner, make(map[types.Type]bool))
 	case *types.Chan:
 		return typeCanHoldGuard(ut.Elem(), guardType, guardInner, make(map[types.Type]bool))
-	case *types.Interface, *types.Signature, *types.TypeParam:
+	case *types.Interface:
+		// P151_b: context.Context is a read-only cancellation/deadline interface
+		// whose methods cannot store a scoped guard. Other non-empty interfaces
+		// can only retain the guard if at least one method accepts a guard-capable
+		// parameter (empty interface `any` can always retain).
+		if pkgPath, typeName, _ := namedTypeInfo(t); pkgPath == "context" && typeName == "Context" {
+			return false
+		}
+		if ut.NumMethods() == 0 {
+			return true
+		}
+		for i := 0; i < ut.NumMethods(); i++ {
+			if sig, ok := ut.Method(i).Type().(*types.Signature); ok && sig.Params() != nil {
+				for j := 0; j < sig.Params().Len(); j++ {
+					if typeCanHoldGuard(sig.Params().At(j).Type(), guardType, guardInner, make(map[types.Type]bool)) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	case *types.Signature:
+		// P151_b: A callback parameter like `func(int) int` can only retain a
+		// scoped guard if one of its own parameters can accept the guard.
+		if ut.Params() != nil {
+			for i := 0; i < ut.Params().Len(); i++ {
+				if typeCanHoldGuard(ut.Params().At(i).Type(), guardType, guardInner, make(map[types.Type]bool)) {
+					return true
+				}
+			}
+		}
+		return false
+	case *types.TypeParam:
 		return true
 	case *types.Struct:
 		for i := 0; i < ut.NumFields(); i++ {
@@ -5415,6 +7424,47 @@ func (b *builder) lowerFuncLitInto(fl *ast.FuncLit, target *Place) {
 	if len(b.closures) > prevClosures {
 		summary = b.summarizeClosure(fl, b.closures[prevClosures])
 		hasSummary = true
+		// P123: Recursive self-calling closure that drops/moves a captured outer
+		// variable (`var f func(int); f = func(n int) { if n > 0 { f(n-1) }; x.Drop() }`):
+		// a single call `f(2)` invokes `x.Drop()` more than once, so emit a second
+		// drop inside the closure's CFG to catch double-drop at definition/call!
+		if target != nil && len(target.Projections) == 0 && (len(summary.mustDrops) > 0 || len(summary.mayDrops) > 0) {
+			if targetVar := b.varOfLocal(target.Base); targetVar != nil {
+				callsSelf := false
+				ast.Inspect(fl.Body, func(n ast.Node) bool {
+					if call, ok := n.(*ast.CallExpr); ok {
+						if id, ok := unwrapParens(call.Fun).(*ast.Ident); ok && b.info.ObjectOf(id) == targetVar {
+							callsSelf = true
+							return false
+						}
+					}
+					return true
+				})
+				if callsSelf {
+					// Record an extra drop in the outer summary so calling `f(2)`
+					// double-drops the captured owner.
+					cfn := b.closures[prevClosures]
+					if len(cfn.Blocks) > 0 {
+						lastBB := cfn.Blocks[len(cfn.Blocks)-1]
+						for _, dp := range append(append([]Place(nil), summary.mustDrops...), summary.mayDrops...) {
+							if dv := b.varOfLocal(dp.Base); dv != nil {
+								for _, cl := range cfn.Locals {
+									if cl.Name == dv.Name() && cl.IsCapturedOuter {
+										lastBB.Stmts = append(lastBB.Stmts, &StmtDrop{
+											Place:    LocalPlace(cl.ID),
+											Explicit: true,
+											Reason:   "recursive closure call",
+											Pos:      fl.Pos(),
+										})
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 
 	// Collect borrow locals (Ref/Mut) captured by fl, and field-precise KindOwned
@@ -5647,14 +7697,64 @@ func (b *builder) lowerCall(call *ast.CallExpr, targets []*Place) {
 	b.lowerUserCall(call, targets)
 }
 
+// resolveOwnMethodSelection checks whether sel resolves to an `own.*` method —
+// either directly on `own.Own/Ref/Mut/Shared/Mutex/RWMutex` or promoted through
+// struct embedding (`type WrapOwn struct{ own.Own[T] }`, P113).
+func resolveOwnMethodSelection(sel *types.Selection) (typeName string, embeddedFields []string, ok bool) {
+	if sel == nil {
+		return "", nil, false
+	}
+	if pkgPath, tn, _ := namedTypeInfo(sel.Recv()); isOwnPkgPath(pkgPath) {
+		return tn, nil, true
+	}
+	fnObj, isFn := sel.Obj().(*types.Func)
+	if !isFn || fnObj == nil {
+		return "", nil, false
+	}
+	msig, isSig := fnObj.Type().(*types.Signature)
+	if !isSig || msig.Recv() == nil {
+		return "", nil, false
+	}
+	pkgPath, tn, _ := namedTypeInfo(msig.Recv().Type())
+	if !isOwnPkgPath(pkgPath) {
+		return "", nil, false
+	}
+	// Collect promoted embedded field names along sel.Index()[:len-1].
+	recv := types.Unalias(sel.Recv())
+	idxPath := sel.Index()
+	for step := 0; step+1 < len(idxPath); step++ {
+		if ptr, isPtr := recv.(*types.Pointer); isPtr {
+			recv = types.Unalias(ptr.Elem())
+		}
+		st, isSt := recv.Underlying().(*types.Struct)
+		if !isSt || idxPath[step] < 0 || idxPath[step] >= st.NumFields() {
+			break
+		}
+		f := st.Field(idxPath[step])
+		embeddedFields = append(embeddedFields, f.Name())
+		recv = types.Unalias(f.Type())
+	}
+	return tn, embeddedFields, true
+}
+
 func (b *builder) tryLowerOwnCall(call *ast.CallExpr, targets []*Place) bool {
-	// Check method calls and method expressions on own.Own[T], own.Ref[T], own.Mut[T], own.Shared[T].
+	// Check method calls and method expressions on own.Own[T], own.Ref[T], own.Mut[T], own.Shared[T],
+	// including promoted methods on structs embedding an `own.*` type (P113).
 	if selExpr, ok := unwrapParens(call.Fun).(*ast.SelectorExpr); ok {
 		if sel, ok := b.info.Selections[selExpr]; ok {
-			pkgPath, typeName, _ := namedTypeInfo(sel.Recv())
-			if isOwnPkgPath(pkgPath) {
+			if typeName, embFields, isOwn := resolveOwnMethodSelection(sel); isOwn {
 				if sel.Kind() == types.MethodVal {
-					return b.lowerOwnMethod(call, selExpr, typeName, selExpr.Sel.Name, targets)
+					if len(embFields) == 0 {
+						return b.lowerOwnMethod(call, selExpr, typeName, selExpr.Sel.Name, targets)
+					}
+					recvPlace, hasRecv := b.resolveOrMaterializePlace(selExpr.X)
+					if !hasRecv {
+						return false
+					}
+					for _, ef := range embFields {
+						recvPlace = recvPlace.WithField(ef)
+					}
+					return b.lowerOwnMethodWithRecv(call, call.Args, recvPlace, typeName, selExpr.Sel.Name, targets)
 				}
 				if sel.Kind() == types.MethodExpr && len(call.Args) >= 1 {
 					recvPlace, hasRecv := b.argPlaceUnwrappingAddr(call.Args[0])
@@ -5662,6 +7762,9 @@ func (b *builder) tryLowerOwnCall(call *ast.CallExpr, targets []*Place) bool {
 						recvPlace, hasRecv = b.resolveOrMaterializePlace(call.Args[0])
 					}
 					if hasRecv {
+						for _, ef := range embFields {
+							recvPlace = recvPlace.WithField(ef)
+						}
 						return b.lowerOwnMethodWithRecv(call, call.Args[1:], recvPlace, typeName, selExpr.Sel.Name, targets)
 					}
 				}
@@ -5671,9 +7774,50 @@ func (b *builder) tryLowerOwnCall(call *ast.CallExpr, targets []*Place) bool {
 
 	// Check bound method values on `own` types (e.g. `dropFn := x.Drop; dropFn()`).
 	if p, ok := b.placeOf(call.Fun); ok && len(p.Projections) == 0 {
-		if mv, hasMV := b.methodVals[p.Base]; hasMV && mv.ownType != "" {
-			b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
-			return b.lowerOwnMethodWithRecv(call, call.Args, mv.recvPlace, mv.ownType, mv.methodName, targets)
+		if mvs, hasMV := b.methodVals[p.Base]; hasMV && len(mvs) > 0 {
+			hasOwnMV := false
+			for _, mv := range mvs {
+				if mv.ownType != "" {
+					hasOwnMV = true
+					break
+				}
+			}
+			if hasOwnMV {
+				b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
+				if len(mvs) == 1 {
+					mv := mvs[0]
+					// P154: Calling a bound method value on `own.Mut` (`set := m.Set;
+					// set(2); set(3)`, `deref := m.Deref`, `asRef := m.AsRef`,
+					// `rb := m.ReborrowMut`): `p` already holds the exclusive reborrow
+					// loan on `m`, so operate through `p` instead of `m` to avoid
+					// self-conflicting with `p`'s own capture loan while still
+					// conflicting with any external access to `m` or `x`!
+					if mv.ownType == "Mut" {
+						return b.lowerOwnMethodWithRecv(call, call.Args, p, mv.ownType, mv.methodName, targets)
+					}
+					return b.lowerOwnMethodWithRecv(call, call.Args, mv.recvPlace, mv.ownType, mv.methodName, targets)
+				}
+				// P126: Branch-merged bound method values (e.g. `if cond { fn = x.Set } else { fn = y.Set }`):
+				// apply writes/reads unconditionally and drops/moves conditionally across all candidates.
+				for _, mv := range mvs {
+					if mv.ownType == "" {
+						continue
+					}
+					if mv.methodName == "Drop" || mv.methodName == "IntoInner" {
+						mvCopy := mv
+						b.emitConditionalEffect(func() {
+							b.lowerOwnMethodWithRecv(call, call.Args, mvCopy.recvPlace, mvCopy.ownType, mvCopy.methodName, nil)
+						})
+					} else {
+						recv := mv.recvPlace
+						if mv.ownType == "Mut" {
+							recv = p
+						}
+						b.lowerOwnMethodWithRecv(call, call.Args, recv, mv.ownType, mv.methodName, targets)
+					}
+				}
+				return true
+			}
 		}
 	}
 
@@ -5700,10 +7844,14 @@ func (b *builder) isNonCopyableValueType(t types.Type) bool {
 	if t == nil {
 		return false
 	}
-	// P42: Immutable shared references `own.Ref[T]` are copyable (like Rust `&T`),
-	// even though their Go struct representation contains `*T`.
-	if pkgPath, typeName, _ := namedTypeInfo(t); isOwnPkgPath(pkgPath) && typeName == "Ref" {
-		return false
+	// P42 / P159: Immutable shared references (`own.Ref[T]`) and thread-safe
+	// shared handles (`own.Shared[T]`, `own.Mutex[T]`, `own.RWMutex[T]`) are
+	// copyable/shareable handles, not unsafe shallow-copy aliases.
+	if pkgPath, typeName, _ := namedTypeInfo(t); isOwnPkgPath(pkgPath) {
+		switch typeName {
+		case "Ref", "Shared", "Mutex", "RWMutex":
+			return false
+		}
 	}
 	if ContainsRefType(t) {
 		return true
@@ -5798,6 +7946,44 @@ func (b *builder) maybeEmitShallowCopy(call *ast.CallExpr, recvPlace Place, targ
 }
 
 func (b *builder) lowerOwnMethod(call *ast.CallExpr, selExpr *ast.SelectorExpr, typeName, methodName string, targets []*Place) bool {
+	// P135_b: Direct own.* method calls on `m.Ptr()` where `m` is `own.Mut[own.Mut[T]]`
+	// or `own.Mut[own.Own[T]]` (e.g. `mm.Ptr().ReborrowMut()`, `mo.Ptr().Borrow()`,
+	// `mo.Ptr().BorrowMut()`, `mo.Ptr().IntoInner()`).
+	if mp, ok := b.mutPtrCallPlace(selExpr.X); ok {
+		var firstTarget *Place
+		if len(targets) > 0 {
+			firstTarget = targets[0]
+		}
+		switch typeName {
+		case "Mut":
+			return b.lowerOwnMethodWithRecv(call, call.Args, mp, typeName, methodName, targets)
+		case "Own":
+			derefPlace := mp.WithDeref()
+			switch methodName {
+			case "Borrow", "BorrowMut":
+				bkind := BorrowShared
+				tkind := KindRef
+				if methodName == "BorrowMut" {
+					bkind = BorrowMut
+					tkind = KindMut
+				}
+				tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), tkind, call.Pos())
+				b.addBorrow(tgt, derefPlace, bkind, call.Pos())
+				b.emit(&StmtReborrow{
+					LoanID: -1,
+					Target: tgt,
+					Source: mp.Base,
+					Kind:   bkind,
+					Merge:  true,
+					Pos:    call.Pos(),
+				})
+				return true
+			case "IntoInner", "Drop":
+				return b.lowerOwnMethodWithRecv(call, call.Args, derefPlace, typeName, methodName, targets)
+			}
+			return b.lowerOwnMethodWithRecv(call, call.Args, derefPlace, typeName, methodName, targets)
+		}
+	}
 	recvPlace, hasRecv := b.resolveOrMaterializePlace(selExpr.X)
 	if !hasRecv {
 		return false
@@ -5805,15 +7991,10 @@ func (b *builder) lowerOwnMethod(call *ast.CallExpr, selExpr *ast.SelectorExpr, 
 	return b.lowerOwnMethodWithRecv(call, call.Args, recvPlace, typeName, methodName, targets)
 }
 
-// mutPtrDerefPlace matches `*m.Ptr()` where `m` is an `own.Mut[T]` place,
-// returning `placeOf(m)` so self-append `*ms.Ptr() = append(*ms.Ptr(), ...)`
-// can recognize an in-place slice header update without false E011 (P90).
-func (b *builder) mutPtrDerefPlace(expr ast.Expr) (Place, bool) {
-	star, ok := unwrapParens(expr).(*ast.StarExpr)
-	if !ok {
-		return Place{}, false
-	}
-	call, ok := unwrapParens(star.X).(*ast.CallExpr)
+// mutPtrCallPlace matches `m.Ptr()` where `m` is an `own.Mut[T]` place,
+// returning `placeOf(m)` (P135 / P135_b / P164).
+func (b *builder) mutPtrCallPlace(expr ast.Expr) (Place, bool) {
+	call, ok := unwrapParens(expr).(*ast.CallExpr)
 	if !ok || len(call.Args) != 0 {
 		return Place{}, false
 	}
@@ -5825,11 +8006,44 @@ func (b *builder) mutPtrDerefPlace(expr ast.Expr) (Place, bool) {
 	if !ok || sel.Kind() != types.MethodVal {
 		return Place{}, false
 	}
-	pkgPath, typeName, _ := namedTypeInfo(sel.Recv())
-	if !isOwnPkgPath(pkgPath) || typeName != "Mut" {
+	ownType, _, isOwn := resolveOwnMethodSelection(sel)
+	if !isOwn || ownType != "Mut" {
 		return Place{}, false
 	}
 	return b.placeOf(selExpr.X)
+}
+
+// mutPtrRootPlace checks if expr is rooted at an `m.Ptr()` call (through field
+// selectors, index expressions, or derefs, e.g. `m.Ptr().A`), returning `m`.
+func (b *builder) mutPtrRootPlace(expr ast.Expr) (Place, bool) {
+	cur := unwrapParens(expr)
+	for cur != nil {
+		if mp, ok := b.mutPtrCallPlace(cur); ok {
+			return mp, true
+		}
+		switch e := cur.(type) {
+		case *ast.SelectorExpr:
+			cur = unwrapParens(e.X)
+		case *ast.IndexExpr:
+			cur = unwrapParens(e.X)
+		case *ast.StarExpr:
+			cur = unwrapParens(e.X)
+		default:
+			return Place{}, false
+		}
+	}
+	return Place{}, false
+}
+
+// mutPtrDerefPlace matches `*m.Ptr()` where `m` is an `own.Mut[T]` place,
+// returning `placeOf(m)` so self-append `*ms.Ptr() = append(*ms.Ptr(), ...)`
+// can recognize an in-place slice header update without false E011 (P90).
+func (b *builder) mutPtrDerefPlace(expr ast.Expr) (Place, bool) {
+	star, ok := unwrapParens(expr).(*ast.StarExpr)
+	if !ok {
+		return Place{}, false
+	}
+	return b.mutPtrCallPlace(star.X)
 }
 
 // emitDerefInnerTransfer propagates inner borrow origins from a wrapper
@@ -5993,6 +8207,11 @@ func (b *builder) lowerOwnMethodWithRecv(call *ast.CallExpr, args []ast.Expr, re
 			return true
 		case "Set":
 			if len(args) > 0 {
+				// P132: Reject storing a closure capturing a local borrow or owned
+				// local into a Mutex/RWMutex guard via `g.Set(func() { ... })`.
+				if b.inMutexLock {
+					b.checkGlobalClosureOrMethodEscape(args[0], args[0].Pos())
+				}
 				// P48 / P95 / P96: Reject storing a local borrow into a Mutex/RWMutex
 				// guard or a mutable out-parameter (`dst.Set(local.Borrow())`), and
 				// propagate borrow origins through `m` into `m`'s borrowed owner.
@@ -6252,7 +8471,11 @@ func (b *builder) lowerOwnLockCallback(call *ast.CallExpr, recvPlace Place, cbEx
 		if fnObj, _ := b.calleeFunc(cbExpr); fnObj != nil {
 			isTopLevelFunc = true
 		}
-		if !isTopLevelFunc {
+		// P128: Top-level functions passed to WithLock/WithRLock cannot be
+		// statically verified not to return the guard (directly or wrapped in
+		// an error/interface/struct) whenever the return type can carry a ref/borrow.
+		retType := b.info.TypeOf(call)
+		if !isTopLevelFunc || ContainsRefType(retType) || TypeCanHoldBorrow(retType) {
 			b.emit(&StmtRawPtrEscape{Place: recvPlace, Pos: cbExpr.Pos()})
 		}
 		b.lowerExpr(cbExpr)
@@ -6309,7 +8532,7 @@ func (b *builder) resolveBorrowArg(arg ast.Expr) (Place, BorrowKind, bool) {
 	u := unwrapParens(arg)
 	argKind, _, _ := classifyType(b.info.TypeOf(u), b.reg)
 	if p, ok := b.placeOf(u); ok {
-		if argKind == KindRef || argKind == KindMut || b.localHoldsBorrow(p.Base) {
+		if argKind == KindRef || argKind == KindMut || (b.localHoldsBorrow(p.Base) && (len(p.Projections) == 0 || TypeCanHoldBorrow(b.info.TypeOf(u)))) {
 			bk := b.borrowKindOfLocal(p.Base)
 			if argKind == KindMut {
 				bk = BorrowMut
@@ -6327,9 +8550,13 @@ func (b *builder) resolveBorrowArg(arg ast.Expr) (Place, BorrowKind, bool) {
 			return p, bk, true
 		}
 	}
-	// Handle explicit interface/type conversions like `any(x.BorrowMut())`.
+	// Handle explicit interface/type conversions like `any(x.BorrowMut())` and
+	// inline ownership wrappers like `own.New(x.Borrow())` / `own.NewShared(x.Borrow())` (P142).
 	if call, ok := u.(*ast.CallExpr); ok && len(call.Args) == 1 {
 		if tv, ok := b.info.Types[call.Fun]; ok && tv.IsType() {
+			return b.resolveBorrowArg(call.Args[0])
+		}
+		if fnObj, _ := b.calleeFunc(call.Fun); fnObj != nil && fnObj.Pkg() != nil && isOwnPkgPath(fnObj.Pkg().Path()) && (fnObj.Name() == "New" || fnObj.Name() == "NewShared") {
 			return b.resolveBorrowArg(call.Args[0])
 		}
 	}
@@ -6356,11 +8583,29 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 
 	switch funcName {
 	case "New":
-		// P28 / P98: Preserve borrow origins when wrapping a borrowed value inside
-		// own.New (e.g. `own.New(x.BorrowMut())` or `own.New(mixed)`), and move
-		// move-only values (`BorrowMut` or `KindOwned` carrying a shared borrow).
+		// P28 / P98 / P137: Preserve borrow origins when wrapping a borrowed value
+		// inside own.New (including inline composite literals with multiple refs
+		// and owned fields like `own.New(MixTwoRefsOwn{R1: a.Borrow(), R2: b.Borrow(), O: z})`).
 		attachedBorrow := false
 		for _, arg := range call.Args {
+			if lit, isLit := unwrapParens(arg).(*ast.CompositeLit); isLit {
+				tmp := b.newTemp(b.info.TypeOf(lit), KindCopy, arg.Pos())
+				tp := LocalPlace(tmp)
+				b.lowerCompositeLitInto(lit, &tp)
+				if b.localHoldsBorrow(tmp) || b.fn.Locals[tmp].Kind == KindRef || b.fn.Locals[tmp].Kind == KindMut {
+					tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindOwned, call.Pos())
+					b.emit(&StmtReborrow{
+						LoanID: -1,
+						Target: tgt,
+						Source: tmp,
+						Kind:   b.borrowKindOfLocal(tmp),
+						Merge:  attachedBorrow,
+						Pos:    arg.Pos(),
+					})
+					attachedBorrow = true
+				}
+				continue
+			}
 			if p, bk, hasBorrow := b.resolveBorrowArg(arg); hasBorrow {
 				tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindOwned, call.Pos())
 				isMove := bk == BorrowMut || b.fn.Locals[p.Base].Kind == KindOwned
@@ -6389,10 +8634,39 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		return true
 
 	case "NewShared":
-		// P05 / P98: Preserve borrow origins when wrapping a borrowed value inside
-		// own.Shared and move move-only values (`BorrowMut` or `KindOwned`).
+		// P05 / P98 / P132 / P137: Preserve borrow origins when wrapping a borrowed value
+		// inside own.Shared (including inline composite literals and closures capturing borrows).
 		attachedBorrow := false
 		for _, arg := range call.Args {
+			if fl, isFL := unwrapParens(arg).(*ast.FuncLit); isFL && fl.Body != nil {
+				tmp := b.newTemp(b.info.TypeOf(fl), KindCopy, arg.Pos())
+				tp := LocalPlace(tmp)
+				b.lowerFuncLitInto(fl, &tp)
+				if b.localHoldsBorrow(tmp) {
+					tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindShared, call.Pos())
+					b.addReborrowMerge(tgt, tmp, b.borrowKindOfLocal(tmp), arg.Pos(), attachedBorrow)
+					attachedBorrow = true
+				}
+				continue
+			}
+			if lit, isLit := unwrapParens(arg).(*ast.CompositeLit); isLit {
+				tmp := b.newTemp(b.info.TypeOf(lit), KindCopy, arg.Pos())
+				tp := LocalPlace(tmp)
+				b.lowerCompositeLitInto(lit, &tp)
+				if b.localHoldsBorrow(tmp) || b.fn.Locals[tmp].Kind == KindRef || b.fn.Locals[tmp].Kind == KindMut {
+					tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindShared, call.Pos())
+					b.emit(&StmtReborrow{
+						LoanID: -1,
+						Target: tgt,
+						Source: tmp,
+						Kind:   b.borrowKindOfLocal(tmp),
+						Merge:  attachedBorrow,
+						Pos:    arg.Pos(),
+					})
+					attachedBorrow = true
+				}
+				continue
+			}
 			if p, bk, hasBorrow := b.resolveBorrowArg(arg); hasBorrow {
 				tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindShared, call.Pos())
 				isMove := bk == BorrowMut || b.fn.Locals[p.Base].Kind == KindOwned
@@ -6423,6 +8697,10 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 	case "NewMutex", "NewRWMutex":
 		reason := "own." + funcName + "()"
 		for _, arg := range call.Args {
+			b.emitGenericStaticForExpr(arg, reason, arg.Pos())
+			// P132: Reject storing a closure capturing local borrows or local owned
+			// values into a Mutex/RWMutex (`own.NewMutex(func() int { return r.Deref() })`).
+			b.checkGlobalClosureOrMethodEscape(arg, arg.Pos())
 			// P06: Catch both directly typed borrows AND borrows boxed in `any`/interfaces.
 			if p, _, hasBorrow := b.resolveBorrowArg(arg); hasBorrow {
 				b.emit(&StmtSpawn{Captured: []Place{p}, EscapeCallee: reason, Pos: arg.Pos()})
@@ -6562,6 +8840,7 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		}
 		isInlineLit := false
 		returnedScoped := false
+		var withSummary closureEffectSummary
 		for i := 1; i < len(call.Args); i++ {
 			if i == 1 {
 				if fl, ok := unwrapParens(call.Args[i]).(*ast.FuncLit); ok {
@@ -6569,8 +8848,8 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 					prevClosures := len(b.closures)
 					returnedScoped = b.buildClosureFuncWithOpts(fl, true, true, false)
 					if len(b.closures) > prevClosures {
-						summary := b.summarizeClosure(fl, b.closures[prevClosures])
-						b.applyClosureSummary(summary, call.Pos(), false)
+						withSummary = b.summarizeClosure(fl, b.closures[prevClosures])
+						b.applyClosureSummary(withSummary, call.Pos(), false)
 					}
 					continue
 				}
@@ -6589,7 +8868,19 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 			}
 		}
 		if firstTarget != nil {
-			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			// P124 / P156: Propagate outer borrow/owner origins returned by the
+			// `own.With` callback (e.g. `return ry` or `return y.Borrow()`) onto target.
+			if len(withSummary.returnedOrigins) > 0 {
+				for idx, ro := range withSummary.returnedOrigins {
+					if ro.isBorrow {
+						b.addBorrow(firstTarget.Base, ro.place, ro.kind, call.Pos())
+					} else {
+						b.addReborrowMerge(firstTarget.Base, ro.place.Base, ro.kind, call.Pos(), idx > 0)
+					}
+				}
+			} else {
+				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			}
 		}
 		return true
 
@@ -6601,6 +8892,7 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		}
 		isInlineLit := false
 		returnedScoped := false
+		var withMutSummary closureEffectSummary
 		for i := 1; i < len(call.Args); i++ {
 			if i == 1 {
 				if fl, ok := unwrapParens(call.Args[i]).(*ast.FuncLit); ok {
@@ -6608,8 +8900,8 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 					prevClosures := len(b.closures)
 					returnedScoped = b.buildClosureFuncWithOpts(fl, false, true, false)
 					if len(b.closures) > prevClosures {
-						summary := b.summarizeClosure(fl, b.closures[prevClosures])
-						b.applyClosureSummary(summary, call.Pos(), false)
+						withMutSummary = b.summarizeClosure(fl, b.closures[prevClosures])
+						b.applyClosureSummary(withMutSummary, call.Pos(), false)
 					}
 					continue
 				}
@@ -6626,7 +8918,17 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 			}
 		}
 		if firstTarget != nil {
-			b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			if len(withMutSummary.returnedOrigins) > 0 {
+				for idx, ro := range withMutSummary.returnedOrigins {
+					if ro.isBorrow {
+						b.addBorrow(firstTarget.Base, ro.place, ro.kind, call.Pos())
+					} else {
+						b.addReborrowMerge(firstTarget.Base, ro.place.Base, ro.kind, call.Pos(), idx > 0)
+					}
+				}
+			} else {
+				b.emit(&StmtInit{Target: *firstTarget, Pos: call.Pos()})
+			}
 		}
 		return true
 
@@ -6668,6 +8970,18 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 						ownerPlace = ownerPlace.WithField(f)
 					}
 					b.addBorrow(tgt, ownerPlace, kind, call.Pos())
+					// P133: Propagate inner borrow origins stored inside `ownerPlace.Base`
+					// (e.g. `x := own.New(PairRef{R: y.Borrow()}); BorrowField(x.Borrow(), &p.R)`).
+					if b.localHoldsBorrow(ownerPlace.Base) {
+						b.emit(&StmtReborrow{
+							LoanID: -1,
+							Target: tgt,
+							Source: ownerPlace.Base,
+							Kind:   b.borrowKindOfLocal(ownerPlace.Base),
+							Merge:  true,
+							Pos:    call.Pos(),
+						})
+					}
 					return true
 				}
 				if refPlace, ok := b.directOwnReborrowArg(call.Args[0]); ok {
@@ -6686,6 +9000,16 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 						srcPlace = srcPlace.WithField(f)
 					}
 					b.addBorrow(tgt, srcPlace, kind, call.Pos())
+					if b.localHoldsBorrow(srcPlace.Base) {
+						b.emit(&StmtReborrow{
+							LoanID: -1,
+							Target: tgt,
+							Source: srcPlace.Base,
+							Kind:   b.borrowKindOfLocal(srcPlace.Base),
+							Merge:  true,
+							Pos:    call.Pos(),
+						})
+					}
 				} else if len(fields) > 0 {
 					baseFields := placeFieldPath(srcPlace)
 					if len(srcPlace.Projections) == 0 || len(baseFields) > 0 {
@@ -6712,7 +9036,9 @@ func (b *builder) lowerOwnFunc(call *ast.CallExpr, funcName string, targets []*P
 		tgt := b.targetOrTemp(firstTarget, b.info.TypeOf(call), KindRef, call.Pos())
 		if len(call.Args) >= 1 {
 			if srcPlace, ok := b.resolveOrMaterializePlace(call.Args[0]); ok {
-				b.addReborrow(tgt, srcPlace.Base, BorrowShared, call.Pos())
+				// P163: Preserve field path on projected Ref handles (`own.BorrowSlice(h.R, 0, 1)`)
+				// so sibling fields like `h.M` remain independently mutable.
+				b.addReborrowFields(tgt, srcPlace.Base, placeFieldPath(srcPlace), BorrowShared, call.Pos())
 				return true
 			}
 		}
@@ -6747,7 +9073,14 @@ func (b *builder) directOwnBorrowArg(expr ast.Expr) (Place, bool) {
 	if selExpr.Sel.Name != "Borrow" && selExpr.Sel.Name != "BorrowMut" {
 		return Place{}, false
 	}
-	return b.placeOf(selExpr.X)
+	if p, ok := b.placeOf(selExpr.X); ok {
+		// P136: Lower index subexpressions inside `xs[idx.Get()].BorrowMut()`.
+		if len(p.Projections) > 0 {
+			b.lowerIndexSubexprs(selExpr.X)
+		}
+		return p, true
+	}
+	return Place{}, false
 }
 
 // directOwnReborrowArg checks if expr is `m.ReborrowMut()`, `m.AsRef()`, or
@@ -6836,6 +9169,10 @@ func (b *builder) extractProjectedFields(expr ast.Expr) []string {
 			revFields = append(revFields, stepFields[i])
 		}
 		base := unwrapParens(sel.X)
+		// P163: Handle explicit dereference `&(*p).A` in BorrowField/BorrowFieldMut.
+		if star, isStar := base.(*ast.StarExpr); isStar {
+			base = unwrapParens(star.X)
+		}
 		if ident, isIdent := base.(*ast.Ident); isIdent && ident.Name == paramName {
 			break
 		}
@@ -7038,7 +9375,8 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 	// Bound method value lookup (e.g. `closeFile := f.Close; closeFile()`).
 	if !found {
 		if p, ok := b.placeOf(call.Fun); ok && len(p.Projections) == 0 {
-			if mv, hasMV := b.methodVals[p.Base]; hasMV {
+			if mvs, hasMV := b.methodVals[p.Base]; hasMV && len(mvs) == 1 {
+				mv := mvs[0]
 				if ms, ok := b.lookupMethodSpec(mv.recvType, mv.sel, mv.methodName); ok {
 					b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
 					spec = ms
@@ -7181,6 +9519,30 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 
 	// Phase 3: Apply argument modes and collect borrow-mode slots.
 	for i, arg := range callArgs {
+		// P129_c: Reject passing a scoped guard/pointer into a schema call
+		// (e.g. `maps.Copy(dst, map[int]own.Mut[int]{0: g})`) that has a mutable
+		// sibling parameter capable of retaining it into an outer/local container.
+		if b.scopedParam >= 0 && b.exprCarriesScopedRef(arg) {
+			guardT := b.fn.Locals[b.scopedParam].Type
+			for j, other := range callArgs {
+				if j == i {
+					continue
+				}
+				otherPS := paramSpecAt(spec.Params, j)
+				if otherPS.Mode == schema.ModeMut {
+					canRetain := canRetainScopedGuard(b.info.TypeOf(other), guardT) || canRetainScopedGuard(b.info.TypeOf(other), b.info.TypeOf(arg))
+					if b.isOuterWriteTarget(other) && canRetain {
+						b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: arg.Pos()})
+						break
+					} else if hasArgPlace[j] && canRetain {
+						if b.scopedAliases == nil {
+							b.scopedAliases = make(map[LocalID]bool)
+						}
+						b.scopedAliases[argPlaces[j].Base] = true
+					}
+				}
+			}
+		}
 		if !hasArgPlace[i] {
 			continue
 		}
@@ -7222,12 +9584,17 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 		case schema.ModeMove:
 			b.emit(&StmtMove{Place: p, Reason: calleeName, Pos: arg.Pos()})
 		case schema.ModeMut:
+			// P131_b: Reject passing a read-only place/alias (e.g. `box.S = *p;
+			// slices.Sort(box.S)`) to a schema `mut` parameter.
+			if b.isReadOnlyPlace(p) || (b.readOnlyAliases[p.Base] && p.Base != b.scopedParam) {
+				b.emitReadOnlyPlaceWrite(arg.Pos())
+			}
 			if !retBorrowsParam[i] {
 				b.emit(&StmtWrite{Place: p, Pos: arg.Pos()})
 			}
 			borrowSlots = append(borrowSlots, schemaBorrowSlot{place: p, typ: b.info.TypeOf(arg), kind: BorrowMut, pos: arg.Pos()})
 			hasMutSlot = true
-			if !retBorrowsParam[i] && (b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut) {
+			if !retBorrowsParam[i] && !b.inDeferCall && (b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut) {
 				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
 			}
 		case schema.ModeRef:
@@ -7235,7 +9602,7 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
 			}
 			borrowSlots = append(borrowSlots, schemaBorrowSlot{place: p, typ: b.info.TypeOf(arg), kind: BorrowShared, pos: arg.Pos()})
-			if !retBorrowsParam[i] && (b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut) {
+			if !retBorrowsParam[i] && !b.inDeferCall && (b.fn.Locals[p.Base].Kind == KindRef || b.fn.Locals[p.Base].Kind == KindMut) {
 				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
 			}
 		default:
@@ -7243,9 +9610,13 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 				tmp := b.newTemp(b.info.TypeOf(arg), KindMut, arg.Pos())
 				b.addBorrow(tmp, p, BorrowMut, arg.Pos())
 				deferredTempReads = append(deferredTempReads, deferredArgRead{place: LocalPlace(tmp), pos: arg.Pos()})
-				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				if !b.inDeferCall {
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				}
 			} else if b.fn.Locals[p.Base].Kind == KindRef {
-				deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				if !b.inDeferCall {
+					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: p, pos: arg.Pos()})
+				}
 			} else {
 				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
 			}
@@ -7256,7 +9627,11 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 	// mutable borrow), keep all slot loans simultaneously live through the call
 	// so aliasing arguments (e.g. Dual(buf, buf) with params=["mut","mut"] or
 	// ReadWrite(buf, buf) with ["ref","mut"]) fail with E003.
-	if hasMutSlot && len(borrowSlots) >= 2 {
+	// P141_b / P168: In a deferred schema call with a mutable borrow (even a
+	// single slot like `defer mutOne(m)`), materialize a defer-scoped borrow
+	// temp so `m` remains mutably borrowed until function exit without
+	// self-conflicting via deferredBaseReads.
+	if hasMutSlot && (len(borrowSlots) >= 2 || (b.inDeferCall && len(borrowSlots) >= 1)) {
 		for _, slot := range borrowSlots {
 			tmpKind := KindRef
 			if slot.kind == BorrowMut {
@@ -7292,11 +9667,36 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 			if retSpec.Mode == schema.ModeMut {
 				bkind = BorrowMut
 			}
+			bindBorrowToTarget := func(src Place, bk BorrowKind) {
+				if len(target.Projections) == 0 {
+					b.emitBorrowOrReborrow(target.Base, src, bk, call.Pos())
+					return
+				}
+				// P144: Assigning a schema-returned borrow into a projected field
+				// (e.g. `p.A = b1.Bytes(); p.B = b2.Bytes()`) must MERGE origins
+				// into `p` rather than overwriting `p`'s previous field origins.
+				tmpKind := KindRef
+				if bk == BorrowMut {
+					tmpKind = KindMut
+				}
+				tmp := b.newTemp(nil, tmpKind, call.Pos())
+				b.emitBorrowOrReborrow(tmp, src, bk, call.Pos())
+				b.emit(&StmtReborrow{
+					LoanID:       -1,
+					Target:       target.Base,
+					Source:       tmp,
+					Kind:         bk,
+					Merge:        true,
+					WriteThrough: true,
+					Pos:          call.Pos(),
+				})
+				b.emit(&StmtInit{Target: *target, Pos: call.Pos()})
+			}
 			if retSpec.BorrowsFrom == "receiver" && isMethod && hasRecv {
 				if retSpec.Mode == schema.ModeOwned && spec.Receiver == schema.ModeMut {
 					bkind = BorrowMut
 				}
-				b.emitBorrowOrReborrow(target.Base, recvPlace, bkind, call.Pos())
+				bindBorrowToTarget(recvPlace, bkind)
 				continue
 			}
 			if strings.HasPrefix(retSpec.BorrowsFrom, "param:") {
@@ -7304,7 +9704,7 @@ func (b *builder) tryLowerSchemaCall(call *ast.CallExpr, targets []*Place) bool 
 					if retSpec.Mode == schema.ModeOwned && paramSpecAt(spec.Params, idx).Mode == schema.ModeMut {
 						bkind = BorrowMut
 					}
-					b.emitBorrowOrReborrow(target.Base, argPlaces[idx], bkind, call.Pos())
+					bindBorrowToTarget(argPlaces[idx], bkind)
 					continue
 				}
 			}
@@ -7355,11 +9755,15 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 	}
 	if isPanic {
 		for _, arg := range call.Args {
+			b.emitGenericStaticForExpr(arg, "panic", arg.Pos())
 			if b.scopedParam >= 0 && b.exprCarriesScopedRef(arg) {
 				// P03: A panic payload escapes deferred Unlock / borrow scope via recover().
 				b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: arg.Pos()})
+			} else if b.checkGlobalClosureOrMethodEscape(arg, arg.Pos()) {
+				// P142_b: Reject panicking with a closure/method capturing a local borrow.
 			} else if p, _, hasBorrow := b.resolveBorrowArg(arg); hasBorrow {
-				// P55: Reject panicking with a local borrow (`panic(x.Borrow())`).
+				// P55 / P142: Reject panicking with a local borrow (`panic(x.Borrow())`
+				// or `panic(own.NewShared(x.Borrow()))`).
 				b.emit(&StmtSpawn{Captured: []Place{p}, EscapeCallee: "panic()", Pos: arg.Pos()})
 			}
 		}
@@ -7402,9 +9806,10 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			}
 		} else {
 			if se, ok := unwrapParens(call.Args[0]).(*ast.SliceExpr); ok {
-				if bp, ok := b.placeOf(se.X); ok {
+				if bp, ok := b.writeTargetPlaceOf(se.X); ok {
 					baseSliceLocal = bp.Base
-					// P50: `append(xs[:0], ...)` overwrites `xs`'s backing array.
+					// P50 / P131: `append(xs[:0], ...)` or `append(sh.Deref()[:0], ...)`
+					// overwrites the underlying slice backing array.
 					b.emit(&StmtWrite{Place: bp, Pos: call.Args[0].Pos()})
 				}
 			}
@@ -7437,7 +9842,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 				}
 				continue
 			}
-			argKind, _, _ := classifyType(b.info.TypeOf(arg), b.reg)
+			argKind, _, _ := b.classifyTypeForBuilder(b.info.TypeOf(arg))
 			if p, ok := b.placeOf(arg); ok {
 				lk := b.fn.Locals[p.Base].Kind
 				if len(p.Projections) > 0 {
@@ -7487,7 +9892,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 					}
 					if ab.move {
 						if b.fn.Locals[tgt.Base].Kind == KindCopy || b.fn.Locals[tgt.Base].Kind == KindRef {
-							b.fn.Locals[tgt.Base].Kind = KindMut
+							b.upgradeLocalKind(tgt.Base, KindMut)
 						}
 						b.emit(&StmtReborrow{
 							LoanID: -1,
@@ -7573,7 +9978,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 							})
 						}
 					}
-					elemKind, _, _ := classifyType(elemType, b.reg)
+					elemKind, _, _ := b.classifyTypeForBuilder(elemType)
 					if elemKind == KindOwned || elemKind == KindMut {
 						if srcPlace, ok := b.resolveOrMaterializePlace(call.Args[1]); ok {
 							b.emit(&StmtShallowCopy{
@@ -7590,7 +9995,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			b.lowerExpr(call.Args[i])
 		}
 		if p, ok := b.writeTargetPlaceOf(call.Args[0]); ok {
-			if b.isReadOnlyPlace(p) {
+			if b.isReadOnlyPlace(p) || (b.readOnlyAliases[p.Base] && p.Base != b.scopedParam) {
 				b.emitReadOnlyPlaceWrite(call.Pos())
 			}
 			b.emit(&StmtWrite{Place: p, Pos: call.Pos()})
@@ -7636,6 +10041,94 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		return
 	}
 
+	if builtinName == "new" && len(call.Args) == 1 {
+		// P112: Go 1.26+ `new(expr)` accepts a value expression (not just a type)
+		// and allocates a pointer initialized to its copy.
+		if tv, ok := b.info.Types[call.Args[0]]; ok && !tv.IsType() {
+			arg := call.Args[0]
+			var tgt *Place
+			if len(targets) > 0 && targets[0] != nil {
+				tgt = targets[0]
+			}
+			if b.scopedParam >= 0 && b.exprCarriesScopedRef(arg) {
+				if tgt != nil && len(tgt.Projections) == 0 && !b.capturedOuter[tgt.Base] {
+					if b.scopedAliases == nil {
+						b.scopedAliases = make(map[LocalID]bool)
+					}
+					b.scopedAliases[tgt.Base] = true
+				} else if tgt == nil || b.inReturn || b.capturedOuter[tgt.Base] {
+					b.emit(&StmtRawPtrEscape{Place: LocalPlace(b.scopedParam), Pos: call.Pos()})
+				}
+			}
+			if (len(b.readOnlyAliases) > 0 || len(b.readOnlyPlaces) > 0) && b.exprCarriesReadOnlyRef(arg) {
+				if tgt != nil && len(tgt.Projections) == 0 {
+					if b.readOnlyAliases == nil {
+						b.readOnlyAliases = make(map[LocalID]bool)
+					}
+					b.readOnlyAliases[tgt.Base] = true
+					b.fn.Locals[tgt.Base].Kind = KindRef
+					b.fn.Locals[tgt.Base].IsContainer = false
+				}
+			}
+			argType := b.info.TypeOf(arg)
+			argKind, _, _ := b.classifyTypeForBuilder(argType)
+			// P139: `p := new(EmbInner{A: own.New(1)})` heap-allocates an owned
+			// value, so copying `p` moves ownership.
+			if argKind == KindOwned && tgt != nil && len(tgt.Projections) == 0 && b.fn.Locals[tgt.Base].Kind == KindCopy {
+				b.fn.Locals[tgt.Base].Kind = KindOwned
+			}
+			if p, ok := b.placeOf(arg); ok {
+				if len(p.Projections) > 0 {
+					b.lowerIndexSubexprs(arg)
+				}
+				effKind := b.fn.Locals[p.Base].Kind
+				if len(p.Projections) > 0 {
+					effKind = argKind
+				}
+				if effKind == KindOwned || effKind == KindMut {
+					if tgt != nil && (effKind == KindMut || b.localHoldsBorrow(p.Base)) {
+						b.emit(&StmtReborrow{
+							LoanID: -1,
+							Target: tgt.Base,
+							Source: p.Base,
+							Kind:   b.borrowKindOfLocal(p.Base),
+							Pos:    call.Pos(),
+						})
+					} else if tgt != nil {
+						b.emit(&StmtInit{Target: *tgt, Pos: call.Pos()})
+					}
+					b.emit(&StmtMove{Place: p, Reason: "new()", Pos: arg.Pos()})
+					return
+				}
+				if effKind == KindRef || b.localHoldsBorrow(p.Base) {
+					b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+					if tgt != nil {
+						b.addReborrowMerge(tgt.Base, p.Base, b.borrowKindOfLocal(p.Base), call.Pos(), false)
+					}
+					return
+				}
+				if tgt != nil && len(p.Projections) == 0 && b.fn.Locals[p.Base].HasRef {
+					b.emit(&StmtAssign{Target: *tgt, Source: p, IsMove: false, Pos: call.Pos()})
+					return
+				}
+				b.emit(&StmtRead{Place: p, Pos: arg.Pos()})
+				if tgt != nil {
+					b.emit(&StmtInit{Target: *tgt, Pos: call.Pos()})
+				}
+				return
+			}
+			b.lowerValueArg(arg, "new()")
+			if tgt != nil {
+				b.emit(&StmtInit{Target: *tgt, Pos: call.Pos()})
+			}
+			return
+		}
+		if len(targets) > 0 && targets[0] != nil {
+			b.emit(&StmtInit{Target: *targets[0], Pos: call.Pos()})
+		}
+		return
+	}
+
 	// Check generic instantiation Copy / MustDrop bounds before lowering arguments.
 	if builtinName == "" {
 		b.checkGenericCallInstantiation(call)
@@ -7656,6 +10149,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 	argParamOffset := 0
 	var borrowCandidates []LocalID
 	var ownerCandidates []LocalID
+	var closureRetOrigins []returnedOrigin
 
 	if selExpr, ok := unwrapParens(call.Fun).(*ast.SelectorExpr); ok {
 		if sel, ok := b.info.Selections[selExpr]; ok && (sel.Kind() == types.MethodVal || sel.Kind() == types.MethodExpr) {
@@ -7665,7 +10159,30 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			var recvPlace Place
 			var hasRecv bool
 			if sel.Kind() == types.MethodVal {
-				recvPlace, hasRecv = b.resolveOrMaterializePlace(selExpr.X)
+				// P135 / P164: Calling a user method on `m.Ptr()` (e.g. `m.Ptr().Sum()`,
+				// `m.Ptr().Self()`, `m.Ptr().Leak(&saved)`): allow non-escaping scalar
+				// methods even inside `return`, while rejecting methods that return a
+				// reference-bearing type or take a guard-retaining argument.
+				if mp, okMP := b.mutPtrCallPlace(selExpr.X); okMP {
+					b.emit(&StmtWrite{Place: mp, Pos: call.Pos()})
+					escapesPtr := ContainsRefType(b.info.TypeOf(call))
+					if !escapesPtr {
+						ptrType := b.info.TypeOf(selExpr.X)
+						for _, arg := range call.Args {
+							if canRetainScopedGuard(b.info.TypeOf(arg), ptrType) {
+								escapesPtr = true
+								break
+							}
+						}
+					}
+					if escapesPtr {
+						b.emit(&StmtRawPtrEscape{Place: mp, Pos: call.Pos()})
+					}
+					recvPlace = mp
+					hasRecv = true
+				} else {
+					recvPlace, hasRecv = b.resolveOrMaterializePlace(selExpr.X)
+				}
 			} else if len(call.Args) >= 1 {
 				recvPlace, hasRecv = b.argPlaceUnwrappingAddr(call.Args[0])
 				if !hasRecv {
@@ -7721,12 +10238,18 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 							borrowCandidates = append(borrowCandidates, tmp)
 						}
 						b.emit(&StmtMove{Place: recvPlace, Reason: calleeName, Pos: call.Pos()})
-					} else if recvKind == KindRef && !recvLocal.IsContainer && !isInterfaceType(sel.Recv()) && ContainsRefType(sel.Recv()) {
+					} else if recvKind == KindRef && !recvLocal.IsContainer && ContainsRefType(sel.Recv()) &&
+						(!isInterfaceType(sel.Recv()) || b.readOnlyAliases[recvPlace.Base] || b.isReadOnlyPlace(recvPlace)) {
 						// Calling an unannotated value-receiver method on a concrete struct containing
-						// slice/map/pointer fields through a read-only Ref (e.g. inside own.With)
-						// can mutate shared backing storage. Interface receivers (P88) dispatch
-						// read-only methods like own.Ref.Deref() safely.
-						b.emit(&StmtWrite{Place: recvPlace, Pos: call.Pos()})
+						// slice/map/pointer fields through a read-only Ref (e.g. inside own.With), or
+						// an unannotated interface method on a read-only own.With receiver (P114),
+						// can mutate shared backing storage. Direct own.Ref interface receivers (P88)
+						// dispatch read-only methods like own.Ref.Deref() safely.
+						if b.readOnlyAliases[recvPlace.Base] && recvPlace.Base != b.scopedParam {
+							b.emitReadOnlyPlaceWrite(call.Pos())
+						} else {
+							b.emit(&StmtWrite{Place: recvPlace, Pos: call.Pos()})
+						}
 					} else {
 						b.emit(&StmtRead{Place: recvPlace, Pos: call.Pos()})
 					}
@@ -7737,6 +10260,20 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			if fp, ok := b.placeOf(call.Fun); ok {
 				if ce, hasCE := b.fieldClosureEffects[fp.Key()]; hasCE {
 					b.applyClosureSummary(ce, call.Pos(), false)
+					closureRetOrigins = append(closureRetOrigins, ce.returnedOrigins...)
+				}
+				// P125: Bound method value stored in struct field (`h.fn()`).
+				if mv, hasMV := b.fieldMethodVals[fp.Key()]; hasMV {
+					if mv.ownType != "" {
+						b.emit(&StmtRead{Place: fp, Pos: call.Fun.Pos()})
+						if b.lowerOwnMethodWithRecv(call, call.Args, mv.recvPlace, mv.ownType, mv.methodName, targets) {
+							return
+						}
+					} else if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+						b.emit(&StmtDrop{Place: mv.recvPlace, Explicit: true, Reason: mv.methodName + "()", Pos: call.Pos()})
+					} else {
+						b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
+					}
 				}
 			}
 			b.lowerExpr(call.Fun)
@@ -7751,65 +10288,148 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			}
 			b.emit(&StmtRead{Place: p, Pos: call.Fun.Pos()})
 			if len(p.Projections) == 0 {
-				// P44: Dispatch stored method expressions on `own.*` / schema methods
-				// (e.g. `dropFn := (*own.Own[int]).Drop; dropFn(&x)`).
-				if me, hasME := b.methodExprs[p.Base]; hasME && len(call.Args) >= 1 {
+				// P44 / P126: Dispatch stored method expressions on `own.*` / schema methods
+				// (including branch-merged slices like `if cond { fn = IntoInner } else { fn = Get }`).
+				if mes, hasME := b.methodExprs[p.Base]; hasME && len(mes) > 0 && len(call.Args) >= 1 {
 					recvPlace, hasRecv := b.argPlaceUnwrappingAddr(call.Args[0])
 					if !hasRecv {
 						recvPlace, hasRecv = b.resolveOrMaterializePlace(call.Args[0])
 					}
-					if me.isOwn && hasRecv {
-						if b.lowerOwnMethodWithRecv(call, call.Args[1:], recvPlace, me.typeName, me.methodName, targets) {
-							return
-						}
-					}
 					if hasRecv {
-						if b.isDropMethod(recvPlace.Base, me.recvType, me.sel, me.methodName) {
-							b.emit(&StmtDrop{Place: recvPlace, Explicit: true, Reason: me.methodName + "()", Pos: call.Pos()})
-							return
-						}
-					}
-				}
-				if ce, hasCE := b.closureEffects[p.Base]; hasCE {
-					b.applyClosureSummary(ce, call.Pos(), false)
-				}
-				if mv, hasMV := b.methodVals[p.Base]; hasMV {
-					recvKind := b.fn.Locals[mv.recvPlace.Base].Kind
-					isPtrRecv := false
-					if mv.sel != nil {
-						if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
-							if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
-								_, isPtrRecv = types.Unalias(msig.Recv().Type()).(*types.Pointer)
+						if len(mes) == 1 {
+							me := mes[0]
+							if me.isOwn {
+								if b.lowerOwnMethodWithRecv(call, call.Args[1:], recvPlace, me.typeName, me.methodName, targets) {
+									return
+								}
+							}
+							if b.isDropMethod(recvPlace.Base, me.recvType, me.sel, me.methodName) {
+								b.emit(&StmtDrop{Place: recvPlace, Explicit: true, Reason: me.methodName + "()", Pos: call.Pos()})
+								return
+							}
+						} else {
+							handledAny := false
+							for _, me := range mes {
+								meCopy := me
+								if me.isOwn && (me.methodName == "Drop" || me.methodName == "IntoInner") {
+									b.emitConditionalEffect(func() {
+										b.lowerOwnMethodWithRecv(call, call.Args[1:], recvPlace, meCopy.typeName, meCopy.methodName, nil)
+									})
+									handledAny = true
+								} else if b.isDropMethod(recvPlace.Base, me.recvType, me.sel, me.methodName) {
+									b.emitConditionalEffect(func() {
+										b.emit(&StmtDrop{Place: recvPlace, Explicit: true, Reason: meCopy.methodName + "()", Pos: call.Pos()})
+									})
+									handledAny = true
+								} else if me.isOwn {
+									b.lowerOwnMethodWithRecv(call, call.Args[1:], recvPlace, meCopy.typeName, meCopy.methodName, targets)
+									handledAny = true
+								}
+							}
+							if handledAny {
+								return
 							}
 						}
 					}
-					if isPtrRecv && recvKind != KindCopy && recvKind != KindShared && !isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
-						b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
-					} else {
-						b.emit(&StmtRead{Place: mv.recvPlace, Pos: call.Pos()})
+				}
+				if ce, hasCE := b.closureEffects[p.Base]; hasCE {
+					b.applyClosureSummary(ce, call.Pos(), false)
+					closureRetOrigins = append(closureRetOrigins, ce.returnedOrigins...)
+				} else if len(b.methodVals[p.Base]) == 0 {
+					// P126_b: Backward-goto fallback when `f()` is lowered before `setup: f = ...; goto run`.
+					if v := b.varOfLocal(p.Base); v != nil {
+						if fl, hasFL := b.preScannedClosures[v]; hasFL {
+							prevClosures := len(b.closures)
+							b.buildClosureFunc(fl)
+							if len(b.closures) > prevClosures {
+								summary := b.summarizeClosure(fl, b.closures[prevClosures])
+								b.applyClosureSummary(summary, call.Pos(), false)
+							}
+						} else if selExpr, hasSel := b.preScannedMethodVals[v]; hasSel {
+							if sel, okS := b.info.Selections[selExpr]; okS && sel.Kind() == types.MethodVal {
+								if rp, okR := b.placeOf(selExpr.X); okR {
+									if ownType, embFields, isOwn := resolveOwnMethodSelection(sel); isOwn {
+										for _, ef := range embFields {
+											rp = rp.WithField(ef)
+										}
+										if b.lowerOwnMethodWithRecv(call, call.Args, rp, ownType, selExpr.Sel.Name, targets) {
+											return
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if mvs, hasMV := b.methodVals[p.Base]; hasMV {
+					for _, mv := range mvs {
+						if mv.ownType == "Mut" {
+							continue
+						}
+						recvKind := b.fn.Locals[mv.recvPlace.Base].Kind
+						isPtrRecv := false
+						if mv.sel != nil {
+							if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
+								if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+									_, isPtrRecv = types.Unalias(msig.Recv().Type()).(*types.Pointer)
+								}
+							}
+						}
+						if isPtrRecv && recvKind != KindCopy && recvKind != KindShared && !isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
+							b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
+						} else {
+							b.emit(&StmtRead{Place: mv.recvPlace, Pos: call.Pos()})
+						}
 					}
 				}
 			} else {
-				// P58: Indexed indirect calls (e.g. `fs[0]()`) replay aggregated
-				// closure effects stored in the slice/map.
+				// P58 / P125: Indexed indirect calls (e.g. `fs[0]()`) replay aggregated
+				// closure effects or bound method values stored in the slice/map.
 				if ce, hasCE := b.closureEffects[p.Base]; hasCE {
 					b.applyClosureSummary(ce, call.Pos(), false)
+					closureRetOrigins = append(closureRetOrigins, ce.returnedOrigins...)
+				}
+				if mv, hasMV := b.elemMethodVals[p.Base]; hasMV {
+					if mv.ownType != "" {
+						if b.lowerOwnMethodWithRecv(call, call.Args, mv.recvPlace, mv.ownType, mv.methodName, targets) {
+							return
+						}
+					} else if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+						b.emit(&StmtDrop{Place: mv.recvPlace, Explicit: true, Reason: mv.methodName + "()", Pos: call.Pos()})
+					} else {
+						b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
+					}
 				}
 			}
 		} else if ta, ok := unwrapParens(call.Fun).(*ast.TypeAssertExpr); ok {
-			// P58: Type-asserted closure calls (e.g. `a.(func())()`).
+			// P58 / P125: Type-asserted closure or method-value calls (e.g. `a.(func())()`, `a.(func(int))(99)`).
 			b.lowerExpr(ta.X)
 			if ap, ok := b.placeOf(ta.X); ok && len(ap.Projections) == 0 {
 				if ce, hasCE := b.closureEffects[ap.Base]; hasCE {
 					b.applyClosureSummary(ce, call.Pos(), false)
+					closureRetOrigins = append(closureRetOrigins, ce.returnedOrigins...)
+				}
+				if mvs, hasMV := b.methodVals[ap.Base]; hasMV {
+					for _, mv := range mvs {
+						if mv.ownType != "" {
+							if b.lowerOwnMethodWithRecv(call, call.Args, mv.recvPlace, mv.ownType, mv.methodName, targets) {
+								return
+							}
+						} else if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+							b.emit(&StmtDrop{Place: mv.recvPlace, Explicit: true, Reason: mv.methodName + "()", Pos: call.Pos()})
+						} else {
+							b.emit(&StmtWrite{Place: mv.recvPlace, Pos: call.Pos()})
+						}
+					}
 				}
 			}
 		} else if fl, ok := unwrapParens(call.Fun).(*ast.FuncLit); ok {
 			prevClosures := len(b.closures)
-			b.buildClosureFunc(fl)
+			b.buildClosureFuncWithCallArgs(fl, call.Args)
 			if len(b.closures) > prevClosures {
 				summary := b.summarizeClosure(fl, b.closures[prevClosures])
 				b.applyClosureSummary(summary, call.Pos(), false)
+				closureRetOrigins = append(closureRetOrigins, summary.returnedOrigins...)
 			}
 		} else {
 			// P58: Non-place indirect calls (e.g. `makeCloser(x)()`): lower the
@@ -7878,16 +10498,22 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 				}
 				if fnObj == nil {
 					isTrackedGuardPass = false
-				} else if b.genericReqs != nil {
-					reqs := b.genericReqs[fnObj]
-					if reqs == nil {
-						reqs = b.genericReqs[fnObj.Origin()]
-					}
-					if reqs != nil {
-						for _, reqStatic := range reqs.RequiresStatic {
-							if reqStatic {
-								isTrackedGuardPass = false
-								break
+				} else if reqs := b.lookupGenericReqs(fnObj); reqs != nil {
+					// P151: Only reject passing a scoped guard to a generic helper if
+					// THIS parameter's uninstantiated type actually references a type
+					// parameter that RequiresStatic (e.g. `LogAndInc[A](tag A, g Mut[int])`
+					// escapes `tag`, not `g`).
+					if uninstSig != nil {
+						if tps := sigAllTypeParams(uninstSig); tps != nil && tps.Len() > 0 {
+							tpIdx := make(map[*types.TypeParam]int, tps.Len())
+							for k := 0; k < tps.Len(); k++ {
+								tpIdx[tps.At(k)] = k
+							}
+							for _, idx := range typeParamIndicesInType(uninstParamType, tpIdx) {
+								if idx < len(reqs.RequiresStatic) && reqs.RequiresStatic[idx] {
+									isTrackedGuardPass = false
+									break
+								}
 							}
 						}
 					}
@@ -7918,6 +10544,36 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			}
 		}
 
+		// P119: If the callee is a generic function whose corresponding type
+		// parameter RequiresStatic, reject passing a closure/method/local carrying a
+		// non-static borrow (e.g. `fn := func() int { return r.Deref() }; StoreDirect(fn)`).
+		if builtinName == "" && uninstSig != nil && uninstParamType != nil {
+			if fnObj, _ := b.calleeFunc(call.Fun); fnObj != nil {
+				if reqs := b.lookupGenericReqs(fnObj); reqs != nil {
+					if tps := sigAllTypeParams(uninstSig); tps != nil && tps.Len() > 0 {
+						tpIdx := make(map[*types.TypeParam]int, tps.Len())
+						for k := 0; k < tps.Len(); k++ {
+							tpIdx[tps.At(k)] = k
+						}
+						paramReqStatic := false
+						for _, idx := range typeParamIndicesInType(uninstParamType, tpIdx) {
+							if idx < len(reqs.RequiresStatic) && reqs.RequiresStatic[idx] {
+								paramReqStatic = true
+								break
+							}
+						}
+						if paramReqStatic {
+							if b.checkGlobalClosureOrMethodEscape(arg, arg.Pos()) {
+								// StmtSpawn already emitted if closure/method captures local borrow/owned.
+							} else if bp, _, hasBorrow := b.resolveBorrowArg(arg); hasBorrow {
+								b.emit(&StmtSpawn{Captured: []Place{bp}, EscapeCallee: fnObj.Name(), Pos: arg.Pos()})
+							}
+						}
+					}
+				}
+			}
+		}
+
 		// P26: Closure literal passed as a call argument (e.g. `call(func() { x.Set(2) })`
 		// or `call(func() { x.Drop() })`): apply its write/read effects and model its
 		// drop/move effects conditionally so mutations conflict with live borrows and
@@ -7940,26 +10596,45 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 				b.applyClosureArgSummary(ce, arg.Pos())
 				continue
 			}
-			if mv, hasMV := b.methodVals[ap.Base]; hasMV {
+			if mvs, hasMV := b.methodVals[ap.Base]; hasMV && len(mvs) > 0 {
 				b.emit(&StmtRead{Place: ap, Pos: arg.Pos()})
-				if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
-					b.emitConditionalEffect(func() {
-						b.emit(&StmtDrop{Place: mv.recvPlace, Explicit: true, Reason: mv.methodName + "() value", Pos: arg.Pos()})
-					})
-				} else {
-					recvKind := b.fn.Locals[mv.recvPlace.Base].Kind
-					isPtrRecv := false
-					if mv.sel != nil {
-						if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
-							if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
-								_, isPtrRecv = types.Unalias(msig.Recv().Type()).(*types.Pointer)
+				for _, mv := range mvs {
+					// P154: A stored `set := m.Set` on `own.Mut` already holds the
+					// exclusive reborrow loan on `m` via `ap`, so passing `set` twice
+					// (`callSet(set); callSet(set)`) uses `ap`'s loan without
+					// self-conflicting with `m`.
+					if mv.ownType == "Mut" {
+						if mv.methodName == "Ptr" {
+							b.emit(&StmtRawPtrEscape{Place: mv.recvPlace, Pos: arg.Pos()})
+						}
+						continue
+					}
+					if b.isDropMethod(mv.recvPlace.Base, mv.recvType, mv.sel, mv.methodName) {
+						mvCopy := mv
+						b.emitConditionalEffect(func() {
+							b.emit(&StmtDrop{Place: mvCopy.recvPlace, Explicit: true, Reason: mvCopy.methodName + "() value", Pos: arg.Pos()})
+						})
+					} else if mv.ownType == "Own" && mv.methodName == "IntoInner" {
+						// P125: Stored `into := x.IntoInner; callInt(into)` consumes `x`.
+						mvCopy := mv
+						b.emitConditionalEffect(func() {
+							b.emit(&StmtMove{Place: mvCopy.recvPlace, Reason: "IntoInner() value", Pos: arg.Pos()})
+						})
+					} else {
+						recvKind := b.fn.Locals[mv.recvPlace.Base].Kind
+						isPtrRecv := false
+						if mv.sel != nil {
+							if fnObj, ok := mv.sel.Obj().(*types.Func); ok {
+								if msig, ok := fnObj.Type().(*types.Signature); ok && msig.Recv() != nil {
+									_, isPtrRecv = types.Unalias(msig.Recv().Type()).(*types.Pointer)
+								}
 							}
 						}
-					}
-					if isPtrRecv && recvKind != KindCopy && recvKind != KindShared && !isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
-						b.emit(&StmtWrite{Place: mv.recvPlace, Pos: arg.Pos()})
-					} else {
-						b.emit(&StmtRead{Place: mv.recvPlace, Pos: arg.Pos()})
+						if isPtrRecv && recvKind != KindCopy && recvKind != KindShared && !isReadOnlyOwnMethod(mv.recvType, mv.methodName) {
+							b.emit(&StmtWrite{Place: mv.recvPlace, Pos: arg.Pos()})
+						} else {
+							b.emit(&StmtRead{Place: mv.recvPlace, Pos: arg.Pos()})
+						}
 					}
 				}
 				continue
@@ -8011,6 +10686,19 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 						})
 						continue
 					}
+					// P125: Passing `m.Set` or `m.Ptr` directly as a call argument
+					// (`callSet(m.Set)`, `callPtr(m.Ptr)`).
+					if ownType, _, isOwn := resolveOwnMethodSelection(sel); isOwn && ownType == "Mut" {
+						switch mName {
+						case "Set":
+							b.emit(&StmtWrite{Place: recvPlace, Pos: arg.Pos()})
+							continue
+						case "Ptr":
+							b.emit(&StmtWrite{Place: recvPlace, Pos: arg.Pos()})
+							b.emit(&StmtRawPtrEscape{Place: recvPlace, Pos: arg.Pos()})
+							continue
+						}
+					}
 					if ms, ok := b.lookupMethodSpec(sel.Recv(), sel, mName); ok {
 						switch ms.Receiver {
 						case schema.ModeMove:
@@ -8061,10 +10749,10 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			}
 		}
 
-		paramKind, _, _ := classifyType(paramType, b.reg)
+		paramKind, _, _ := b.classifyTypeForBuilder(paramType)
 		argType := b.info.TypeOf(arg)
 		b.checkGenericInterfaceConversion(paramType, argType, arg.Pos())
-		argKind, _, _ := classifyType(argType, b.reg)
+		argKind, _, _ := b.classifyTypeForBuilder(argType)
 		isInterfaceParam := paramType != nil && func() bool {
 			_, ok := types.Unalias(paramType).Underlying().(*types.Interface)
 			return ok
@@ -8138,8 +10826,15 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 						deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
 					}
 				} else if effKind == KindRef {
+					// P144: Passing a read-only `//borrow:params=ref` parameter (`[]T`/`map`/`*T`)
+					// to an unannotated function whose parameter is a mutable reference type
+					// can mutate the read-only storage.
+					if builtinName == "" && b.fn.Locals[argPlace.Base].IsParam && !b.fn.Locals[argPlace.Base].IsContainer &&
+						paramType != nil && isMutableRefType(paramType) && !isSyncOrReadOnlyStdType(paramType) {
+						b.emit(&StmtWrite{Place: argPlace, Pos: arg.Pos()})
+					}
 					deferredBaseReads = append(deferredBaseReads, deferredArgRead{place: argPlace, pos: arg.Pos()})
-					if isInterfaceParam || argHoldsBorrow {
+					if isInterfaceParam || argHoldsBorrow || (len(b.fn.DeclaredReturnOrigins) > 0 && ContainsRefType(argType)) {
 						borrowCandidates = append(borrowCandidates, argPlace.Base)
 						hasBoxedBorrow = true
 					}
@@ -8155,7 +10850,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 					b.emit(&StmtRead{Place: argPlace, Pos: arg.Pos()})
 				}
 			}
-		} else if paramKind == KindRef || paramKind == KindMut || argKind == KindRef || argKind == KindMut || typeContainsBorrow(paramType, b.reg) || typeContainsBorrow(argType, b.reg) {
+		} else if paramKind == KindRef || paramKind == KindMut || argKind == KindRef || argKind == KindMut || typeContainsBorrow(paramType, b.reg) || typeContainsBorrow(argType, b.reg) || (b.inDeferCall && ContainsRefType(argType)) {
 			if p, ok := b.resolveOrMaterializePlace(arg); ok {
 				deferredTempReads = append(deferredTempReads, deferredArgRead{place: p, pos: arg.Pos()})
 				if paramKind == KindRef || paramKind == KindMut || typeContainsBorrow(paramType, b.reg) || typeContainsBorrow(argType, b.reg) {
@@ -8191,14 +10886,30 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		}
 		var retKind OwnershipKind = KindCopy
 		var retIsBoxedInterface bool
+		var retIsFunc bool
 		var retContainsBorrow bool
+		var retIsDeclaredOriginRef bool
 		if sig != nil && i < sig.Results().Len() {
 			rt := sig.Results().At(i).Type()
 			retKind, _, _ = classifyType(rt, b.reg)
 			if !isErrorType(rt) {
 				_, retIsBoxedInterface = types.Unalias(rt).Underlying().(*types.Interface)
 			}
+			_, retIsFunc = types.Unalias(rt).Underlying().(*types.Signature)
 			retContainsBorrow = typeContainsBorrow(rt, b.reg)
+			retIsDeclaredOriginRef = len(b.fn.DeclaredReturnOrigins) > 0 && ContainsRefType(rt)
+		}
+		// P124 / P156: Propagate outer borrow/owner origins returned by closure
+		// or IIFE calls (`r2 := f()`, `r2 := func() own.Ref[int] { return r }()`).
+		if len(closureRetOrigins) > 0 && (retKind == KindRef || retKind == KindMut || retContainsBorrow || retIsBoxedInterface) {
+			for idx, ro := range closureRetOrigins {
+				if ro.isBorrow {
+					b.addBorrow(target.Base, ro.place, ro.kind, call.Pos())
+				} else {
+					b.addReborrowMerge(target.Base, ro.place.Base, ro.kind, call.Pos(), idx > 0)
+				}
+			}
+			continue
 		}
 		_ = hasBoxedBorrow
 		isExplicitBorrowRet := retKind == KindRef || retKind == KindMut || retContainsBorrow
@@ -8206,7 +10917,7 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 		if isExplicitBorrowRet && len(ownerCandidates) > 0 {
 			cands = append(append([]LocalID(nil), borrowCandidates...), ownerCandidates...)
 		}
-		if (isExplicitBorrowRet || retIsBoxedInterface) && len(cands) > 0 {
+		if (isExplicitBorrowRet || retIsBoxedInterface || retIsFunc || retIsDeclaredOriginRef) && len(cands) > 0 {
 			bkind := BorrowShared
 			if retKind == KindMut {
 				bkind = BorrowMut
@@ -8215,12 +10926,22 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 			// the returned borrow, boxed interface, or borrow-bearing wrapper
 			// (P66, P69) to compatible borrow parameters. For a mutable return,
 			// never emit BorrowMut from a read-only KindRef parameter (P80).
+			// P134: If target.Base itself appears among the candidates (e.g.
+			// `r = pickRef(r2, r)`), merge from the very first candidate so
+			// `r`'s existing loan origins are not overwritten before `r` is processed.
+			targetInCands := false
+			for _, cand := range cands {
+				if cand == target.Base {
+					targetInCands = true
+					break
+				}
+			}
 			reborrowed := 0
 			for _, cand := range cands {
 				if retKind == KindMut && b.fn.Locals[cand].Kind == KindRef {
 					continue
 				}
-				b.addReborrowMerge(target.Base, cand, bkind, call.Pos(), reborrowed > 0)
+				b.addReborrowMerge(target.Base, cand, bkind, call.Pos(), targetInCands || reborrowed > 0)
 				reborrowed++
 			}
 			if reborrowed == 0 {
@@ -8232,6 +10953,9 @@ func (b *builder) lowerUserCall(call *ast.CallExpr, targets []*Place) {
 	}
 
 	if isPanic {
+		// P140: Deferred functions execute during panic unwinding before exit,
+		// so deferred borrows/effects remain live up to the panic site.
+		b.emitEscapedBorrowReads(call.Pos())
 		b.terminate(&TermUnreachable{})
 	}
 }
@@ -8343,6 +11067,28 @@ func exprSamePlaceAST(a, b ast.Expr) bool {
 	return false
 }
 
+func (b *builder) lookupGenericReqs(fnObj *types.Func) *GenericFuncReqs {
+	if fnObj == nil {
+		return nil
+	}
+	if b.genericReqs != nil {
+		if reqs := b.genericReqs[fnObj]; reqs != nil {
+			return reqs
+		}
+		if reqs := b.genericReqs[fnObj.Origin()]; reqs != nil {
+			return reqs
+		}
+	}
+	if b.genericReqsByKey != nil {
+		if k := GenericFuncKey(fnObj); k != "" {
+			if reqs := b.genericReqsByKey[k]; reqs != nil {
+				return reqs
+			}
+		}
+	}
+	return nil
+}
+
 func (b *builder) checkGenericFuncReqs(fnObj *types.Func, typeArgs *types.TypeList, pos token.Pos) {
 	if fnObj == nil || typeArgs == nil || typeArgs.Len() == 0 {
 		return
@@ -8350,13 +11096,7 @@ func (b *builder) checkGenericFuncReqs(fnObj *types.Func, typeArgs *types.TypeLi
 	if fnObj.Pkg() != nil && isOwnPkgPath(fnObj.Pkg().Path()) {
 		return
 	}
-	var reqs *GenericFuncReqs
-	if b.genericReqs != nil {
-		reqs = b.genericReqs[fnObj]
-		if reqs == nil {
-			reqs = b.genericReqs[fnObj.Origin()]
-		}
-	}
+	reqs := b.lookupGenericReqs(fnObj)
 	if reqs == nil {
 		reqs = analyzeSignatureGenericReqs(fnObj)
 	}
@@ -8369,42 +11109,54 @@ func (b *builder) checkGenericFuncReqs(fnObj *types.Func, typeArgs *types.TypeLi
 		reqValCopy := i < len(reqs.RequiresValueCopy) && reqs.RequiresValueCopy[i]
 		reqStatic := i < len(reqs.RequiresStatic) && reqs.RequiresStatic[i]
 		if b.treatTypeParamsOwned {
-			if tp, isTP := types.Unalias(typeArg).(*types.TypeParam); isTP {
+			// P118: Propagate requirements transitively not only for bare type
+			// parameters `U`, but also for composite type arguments like `Wrap[U]`.
+			allTPs := allTypeParamsInType(typeArg)
+			if len(allTPs) > 0 {
+				ownedTPs := typeParamsOwnedByValue(typeArg)
 				if reqs.RequiresCopy[i] {
-					b.emit(&StmtGenericBoundError{
-						Kind:      GenericCopyRequired,
-						FuncName:  fnObj.Name(),
-						TypeParam: tpName,
-						TypeArg:   tp.Obj().Name(),
-						Pos:       pos,
-					})
+					for _, tp := range ownedTPs {
+						b.emit(&StmtGenericBoundError{
+							Kind:      GenericCopyRequired,
+							FuncName:  fnObj.Name(),
+							TypeParam: tpName,
+							TypeArg:   tp.Obj().Name(),
+							Pos:       pos,
+						})
+					}
 				}
 				if reqValCopy {
-					b.emit(&StmtGenericBoundError{
-						Kind:      GenericValueCopyRequired,
-						FuncName:  fnObj.Name(),
-						TypeParam: tpName,
-						TypeArg:   tp.Obj().Name(),
-						Pos:       pos,
-					})
+					for _, tp := range ownedTPs {
+						b.emit(&StmtGenericBoundError{
+							Kind:      GenericValueCopyRequired,
+							FuncName:  fnObj.Name(),
+							TypeParam: tpName,
+							TypeArg:   tp.Obj().Name(),
+							Pos:       pos,
+						})
+					}
 				}
 				if i < len(reqs.DiscardsParam) && reqs.DiscardsParam[i] {
-					b.emit(&StmtGenericBoundError{
-						Kind:      GenericMustDropLeak,
-						FuncName:  fnObj.Name(),
-						TypeParam: tpName,
-						TypeArg:   tp.Obj().Name(),
-						Pos:       pos,
-					})
+					for _, tp := range ownedTPs {
+						b.emit(&StmtGenericBoundError{
+							Kind:      GenericMustDropLeak,
+							FuncName:  fnObj.Name(),
+							TypeParam: tpName,
+							TypeArg:   tp.Obj().Name(),
+							Pos:       pos,
+						})
+					}
 				}
 				if reqStatic {
-					b.emit(&StmtGenericBoundError{
-						Kind:      GenericStaticRequired,
-						FuncName:  fnObj.Name(),
-						TypeParam: tpName,
-						TypeArg:   tp.Obj().Name(),
-						Pos:       pos,
-					})
+					for _, tp := range allTPs {
+						b.emit(&StmtGenericBoundError{
+							Kind:      GenericStaticRequired,
+							FuncName:  fnObj.Name(),
+							TypeParam: tpName,
+							TypeArg:   tp.Obj().Name(),
+							Pos:       pos,
+						})
+					}
 				}
 				continue
 			}
@@ -8479,6 +11231,8 @@ func typeContainsBorrow(t types.Type, reg *schema.Registry) bool {
 		case *types.Slice:
 			return walk(u.Elem())
 		case *types.Array:
+			return walk(u.Elem())
+		case *types.Chan:
 			return walk(u.Elem())
 		case *types.Map:
 			return walk(u.Key()) || walk(u.Elem())
