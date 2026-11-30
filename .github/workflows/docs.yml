@@ -7,11 +7,27 @@ on:
       - "docs/**"
       - "mkdocs.yml"
       - ".github/workflows/docs.yml"
+      # The playground embeds the checker and the Go toolchain.
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "schema/*.toml"
+      - "MODULE.bazel"
+      - ".bazelversion"
+      - "scripts/build-playground.sh"
   pull_request:
     paths:
       - "docs/**"
       - "mkdocs.yml"
       - ".github/workflows/docs.yml"
+      # The playground embeds the checker and the Go toolchain.
+      - "**.go"
+      - "go.mod"
+      - "go.sum"
+      - "schema/*.toml"
+      - "MODULE.bazel"
+      - ".bazelversion"
+      - "scripts/build-playground.sh"
   workflow_dispatch:
 
 permissions:
@@ -35,6 +51,15 @@ jobs:
 
       - name: Install dependencies
         run: pip install -r docs/requirements.txt
+
+      - uses: bazel-contrib/setup-bazel@0.15.0
+        with:
+          bazelisk-cache: true
+          disk-cache: ${{ github.workflow }}
+          repository-cache: true
+
+      - name: Build playground assets
+        run: scripts/build-playground.sh
 
       - name: Build site
         run: mkdocs build --strict

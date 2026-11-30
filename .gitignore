@@ -3,3 +3,12 @@
 /go-borrow
 *.out
 /site/
+
+# Playground build outputs (see scripts/build-playground.sh)
+/docs/playground/go-borrow.wasm
+/docs/playground/exports.zip
+/docs/playground/wasm_exec.js
+/docs/playground/compile.wasm.gz
+/docs/playground/link.wasm.gz
+/docs/playground/gopkg.bin.gz
+/docs/playground/toolchain.json

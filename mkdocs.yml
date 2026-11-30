@@ -35,6 +35,13 @@ theme:
 plugins:
   - search
 
+extra_css:
+  - playground/playground.css
+
+extra_javascript:
+  - path: playground/playground.js
+    type: module
+
 markdown_extensions:
   - admonition
   - attr_list
@@ -60,6 +67,7 @@ markdown_extensions:
 nav:
   - Home: index.md
   - Getting started: getting-started.md
+  - Playground: playground.md
   - Guides:
       - Ownership API: ownership-api.md
       - Schemas: schemas.md

@@ -1,0 +1,12 @@
+load("@rules_go//go:def.bzl", "go_binary")
+
+# The docs playground's checker. It uses syscall/js, so it only builds for
+# js/wasm; scripts/build-playground.sh builds the copy the docs site serves.
+go_binary(
+    name = "go-borrow-wasm",
+    srcs = ["main.go"],
+    goarch = "wasm",
+    goos = "js",
+    visibility = ["//visibility:public"],
+    deps = ["//playground"],
+)

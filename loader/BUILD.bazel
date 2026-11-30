@@ -5,6 +5,7 @@ go_library(
     srcs = [
         "loader.go",
         "manifest.go",
+        "memory.go",
     ],
     importpath = "github.com/uhvesta/go-borrow/loader",
     visibility = ["//visibility:public"],

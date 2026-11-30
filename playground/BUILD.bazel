@@ -1,0 +1,15 @@
+load("@rules_go//go:def.bzl", "go_library")
+
+# The checker behind the docs playground; cmd/go-borrow-wasm wraps it for the
+# browser and scripts/build-playground.sh builds the page's assets.
+go_library(
+    name = "playground",
+    srcs = ["playground.go"],
+    importpath = "github.com/uhvesta/go-borrow/playground",
+    visibility = ["//visibility:public"],
+    deps = [
+        "//analyzer",
+        "//borrowck",
+        "//loader",
+    ],
+)
