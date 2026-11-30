@@ -12,7 +12,7 @@ import { keymap } from "https://esm.sh/@codemirror/view@6.44.2?deps=@codemirror/
 import { indentWithTab } from "https://esm.sh/@codemirror/commands@6.11.2?deps=@codemirror/language@6.13.1,@codemirror/state@6.7.6,@codemirror/view@6.44.2,@lezer/common@1.5.7,@lezer/highlight@1.2.5,@lezer/lr@1.4.13,@codemirror/streamparser@6.0.0,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
 import { indentUnit } from "https://esm.sh/@codemirror/language@6.13.1?deps=@codemirror/state@6.7.6,@codemirror/view@6.44.2,@lezer/common@1.5.7,@lezer/highlight@1.2.5,@lezer/lr@1.4.13,@codemirror/streamparser@6.0.0,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
 import { go } from "https://esm.sh/@codemirror/lang-go@6.0.1?deps=@codemirror/autocomplete@6.20.4,@codemirror/language@6.13.1,@codemirror/state@6.7.6,@codemirror/view@6.44.2,@lezer/common@1.5.7,@lezer/highlight@1.2.5,@lezer/lr@1.4.13,@lezer/go@1.0.1,@codemirror/streamparser@6.0.0,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
-import { linter, lintGutter, forceLinting } from "https://esm.sh/@codemirror/lint@6.9.8?deps=@codemirror/state@6.7.6,@codemirror/view@6.44.2,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
+import { linter, lintGutter, setDiagnostics } from "https://esm.sh/@codemirror/lint@6.9.8?deps=@codemirror/state@6.7.6,@codemirror/view@6.44.2,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
 import { oneDark } from "https://esm.sh/@codemirror/theme-one-dark@6.1.3?deps=@codemirror/language@6.13.1,@codemirror/state@6.7.6,@codemirror/view@6.44.2,@lezer/common@1.5.7,@lezer/highlight@1.2.5,@lezer/lr@1.4.13,@codemirror/streamparser@6.0.0,style-mod@4.1.5,crelt@1.0.7,w3c-keyname@2.2.8,@marijn/find-cluster-break@1.0.4";
 
 const asset = (name) => new URL(name, import.meta.url).href;
@@ -57,11 +57,23 @@ function loadScript(src) {
   });
 }
 
+// Byte sizes of the downloads, written by scripts/build-playground.sh. The
+// Content-Length header can't be used for progress: GitHub Pages gzips .wasm
+// files in transit, so it gives the compressed size.
+let sizesPromise = null;
+function loadSizes() {
+  if (!sizesPromise) {
+    sizesPromise = fetch(asset("sizes.json"))
+      .then((r) => (r.ok ? r.json() : {}))
+      .catch(() => ({}));
+  }
+  return sizesPromise;
+}
+
 async function fetchBytes(url, onProgress) {
   const resp = await fetch(url);
   if (!resp.ok) throw new Error(`${url}: HTTP ${resp.status}`);
-  const total = Number(resp.headers.get("content-length")) || 0;
-  if (!resp.body || !total) return new Uint8Array(await resp.arrayBuffer());
+  if (!resp.body) return new Uint8Array(await resp.arrayBuffer());
   const reader = resp.body.getReader();
   const chunks = [];
   let got = 0;
@@ -70,7 +82,7 @@ async function fetchBytes(url, onProgress) {
     if (done) break;
     chunks.push(value);
     got += value.length;
-    onProgress(got, total);
+    onProgress(got);
   }
   const out = new Uint8Array(got);
   let off = 0;
@@ -85,17 +97,24 @@ function loadChecker(onStatus) {
   if (checkerPromise) return checkerPromise;
   checkerPromise = (async () => {
     if (!globalThis.Go) await loadScript(asset("wasm_exec.js"));
-    const progress = { wasm: [0, 0], exports: [0, 0] };
+    const sizes = await loadSizes();
+    const total = (sizes["go-borrow.wasm"] || 0) + (sizes["exports.zip"] || 0);
+    const got = { wasm: 0, exports: 0 };
     const report = () => {
-      const got = progress.wasm[0] + progress.exports[0];
-      const total = progress.wasm[1] + progress.exports[1];
-      if (total) onStatus(`Downloading checker… ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`);
+      const n = got.wasm + got.exports;
+      const mb = total
+        ? `${(n / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`
+        : `${(n / 1e6).toFixed(1)} MB`;
+      onStatus(`Downloading the borrow checker (WebAssembly) · ${mb}`, total ? Math.min(n / total, 1) : -1);
     };
+    report();
     const [wasm, bundle] = await Promise.all([
-      fetchBytes(asset("go-borrow.wasm"), (g, t) => { progress.wasm = [g, t]; report(); }),
-      fetchBytes(asset("exports.zip"), (g, t) => { progress.exports = [g, t]; report(); }),
+      fetchBytes(asset("go-borrow.wasm"), (n) => { got.wasm = n; report(); }),
+      fetchBytes(asset("exports.zip"), (n) => { got.exports = n; report(); }),
     ]);
-    onStatus("Starting checker…");
+    onStatus("Starting the borrow checker…", -1);
+    // Let the status paint before instantiating blocks the main thread.
+    await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
     const goRuntime = new globalThis.Go();
     const { instance } = await WebAssembly.instantiate(wasm, goRuntime.importObject);
     goRuntime.run(instance).then(() => {
@@ -195,17 +214,28 @@ function mount(root) {
     </div>
     <div class="gb-editor"></div>
     <div class="gb-status">Loading…</div>
+    <div class="gb-progress" hidden><div class="gb-progress-fill"></div></div>
     <pre class="gb-output"></pre>
     <div class="gb-run" hidden>
       <div class="gb-run-head"><span class="gb-run-title">Program output</span><span class="gb-run-status"></span></div>
+      <div class="gb-progress" hidden><div class="gb-progress-fill"></div></div>
       <pre class="gb-run-output"></pre>
     </div>
     <p class="gb-packages"></p>`;
 
   const $ = (sel) => root.querySelector(sel);
-  const status = (msg, kind = "") => {
+  // progress: a fraction 0..1 fills the bar, -1 animates it (no known end),
+  // anything else hides it.
+  const setProgress = (bar, progress) => {
+    const known = typeof progress === "number";
+    bar.hidden = !known;
+    bar.classList.toggle("gb-progress--busy", progress === -1);
+    if (known && progress >= 0) bar.firstElementChild.style.width = `${(progress * 100).toFixed(1)}%`;
+  };
+  const status = (msg, kind = "", progress) => {
     $(".gb-status").textContent = msg;
     $(".gb-status").dataset.kind = kind;
+    setProgress(root.querySelector(":scope > .gb-progress"), progress);
   };
   const output = $(".gb-output");
 
@@ -248,6 +278,13 @@ function mount(root) {
     });
   };
 
+  // Check now and show the result. (forceLinting can't do this: it only runs
+  // when an edit left a lint pending, so it does nothing right after the
+  // checker loads or when Check is clicked on unchanged code.)
+  const checkNow = (v) => {
+    v.dispatch(setDiagnostics(v.state, runCheck(v)));
+  };
+
   const themeSlot = new Compartment();
   const view = new EditorView({
     parent: $(".gb-editor"),
@@ -263,7 +300,7 @@ function mount(root) {
         linter(runCheck, { delay: 400 }),
         // Tab indents (Go uses hard tabs). Press Esc, then Tab, to move focus out of the editor.
         keymap.of([
-          { key: "Mod-Enter", run: (v) => { forceLinting(v); return true; } },
+          { key: "Mod-Enter", run: (v) => { checkNow(v); return true; } },
           { key: "Shift-Mod-Enter", run: () => { toggleRun(); return true; } },
           indentWithTab,
         ]),
@@ -279,9 +316,10 @@ function mount(root) {
   // Running.
   const runPanel = $(".gb-run");
   const runOut = $(".gb-run-output");
-  const runStatus = (msg, kind = "") => {
+  const runStatus = (msg, kind = "", progress) => {
     $(".gb-run-status").textContent = msg;
     $(".gb-run-status").dataset.kind = kind;
+    setProgress(runPanel.querySelector(".gb-progress"), progress);
   };
   let running = null; // {id, chars} while a program builds or runs
 
@@ -328,12 +366,12 @@ function mount(root) {
     }
     runPanel.hidden = false;
     runOut.textContent = "";
-    runStatus("Starting…");
+    runStatus("Starting…", "", -1);
     const id = runner.start(view.state.doc.toString(), (msg) => {
       if (!running || running.id !== id) return;
       switch (msg.type) {
         case "status":
-          runStatus(msg.text);
+          runStatus(msg.text, "", msg.progress);
           break;
         case "stdout":
         case "stderr":
@@ -386,8 +424,8 @@ function mount(root) {
     loadExample(EXAMPLES.findIndex((e) => e.src === BLANK));
     view.focus();
   });
-  $(".gb-strict").addEventListener("change", () => forceLinting(view));
-  $(".gb-checkbtn").addEventListener("click", () => forceLinting(view));
+  $(".gb-strict").addEventListener("change", () => checkNow(view));
+  $(".gb-checkbtn").addEventListener("click", () => checkNow(view));
   $(".gb-runbtn").addEventListener("click", () => toggleRun());
   $(".gb-share").addEventListener("click", async () => {
     const strict = $(".gb-strict").checked ? "&strict=1" : "";
@@ -411,13 +449,15 @@ function mount(root) {
     loadExample(0);
   }
 
-  loadChecker((msg) => status(msg))
+  loadChecker((msg, progress) => status(msg, "", progress))
     .then((c) => {
       checker = c;
+      status("Checking…", "", -1);
       $(".gb-checkbtn").disabled = false;
       $(".gb-packages").innerHTML =
         "Importable packages: " + c.packages.map((p) => `<code>${p}</code>`).join(", ");
-      forceLinting(view);
+      // Let "Checking…" paint; the first check can take a moment.
+      requestAnimationFrame(() => setTimeout(() => checkNow(view), 0));
     })
     .catch((err) => {
       status(`Couldn't load the checker: ${err.message}`, "error");

@@ -388,7 +388,7 @@ async function compileAndRun(src, emit) {
   memfs.cwd = WORK;
 
   let t0 = performance.now();
-  emit({ type: "status", text: "Compiling…" });
+  emit({ type: "status", text: "Compiling…", progress: -1 });
   let out = collector();
   let code = await runWasm(tc.compile, [
     "compile", "-o", `${WORK}/main.a`, "-p", "main", "-complete", "-c=1", "-nolocalimports",
@@ -398,7 +398,7 @@ async function compileAndRun(src, emit) {
     return emit({ type: "done", phase: "compile", exitCode: code, output: out.text(), ms: Math.round(performance.now() - t0) });
   }
 
-  emit({ type: "status", text: "Linking…" });
+  emit({ type: "status", text: "Linking…", progress: -1 });
   out = collector();
   code = await runWasm(tc.link, [
     "link", "-o", `${WORK}/main.wasm`, "-importcfg", `${PKG}/importcfg`, "-buildmode=exe", "-s", "-w", `${WORK}/main.a`,
@@ -448,15 +448,19 @@ function loadToolchain(emit) {
     ready = (async () => {
       const base = new URL(".", self.location.href);
       const files = ["compile.wasm.gz", "link.wasm.gz", "gopkg.bin.gz"];
-      const sizes = await (await fetch(new URL("toolchain.json", base))).json();
+      const sizes = await (await fetch(new URL("sizes.json", base))).json();
       const total = files.reduce((n, f) => n + (sizes[f] || 0), 0);
       let got = 0;
       const tick = (n) => {
         got += n;
-        emit({ type: "status", text: `Downloading the Go toolchain… ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB` });
+        emit({
+          type: "status",
+          text: `Downloading the Go compiler (first run only) · ${(got / 1e6).toFixed(1)} / ${(total / 1e6).toFixed(1)} MB`,
+          progress: total ? Math.min(got / total, 1) : -1,
+        });
       };
       const [c, l, p] = await Promise.all(files.map((f) => fetchGz(new URL(f, base), tick)));
-      emit({ type: "status", text: "Preparing the Go toolchain…" });
+      emit({ type: "status", text: "Preparing the Go compiler…", progress: -1 });
       return installToolchain(c, l, p);
     })();
     ready.catch(() => { ready = null; });

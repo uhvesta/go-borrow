@@ -9,7 +9,7 @@
 #   compile.wasm.gz     cmd/compile built for js/wasm   } the in-browser Go
 #   link.wasm.gz        cmd/link built for js/wasm      } toolchain behind Run
 #   gopkg.bin.gz        PACKAGES and their dependencies precompiled for js/wasm
-#   toolchain.json      download sizes, for the progress line
+#   sizes.json          byte size of each download, for the progress bars
 #
 # Go comes from Bazel's registered SDK (@rules_go//go), so the playground is
 # built by the same Go as everything else. Set GO to use another go binary.
@@ -78,10 +78,12 @@ done
 python3 - "${OUT}" <<'EOF'
 import json, os, sys
 out = sys.argv[1]
-files = ["compile.wasm.gz", "link.wasm.gz", "gopkg.bin.gz"]
-with open(os.path.join(out, "toolchain.json"), "w") as f:
+# Servers may compress files in transit (GitHub Pages gzips .wasm), so the
+# page can't rely on Content-Length for progress.
+files = ["go-borrow.wasm", "exports.zip", "compile.wasm.gz", "link.wasm.gz", "gopkg.bin.gz"]
+with open(os.path.join(out, "sizes.json"), "w") as f:
     json.dump({name: os.path.getsize(os.path.join(out, name)) for name in files}, f)
     f.write("\n")
 EOF
 
-ls -l "${OUT}"/{go-borrow.wasm,exports.zip,wasm_exec.js,compile.wasm.gz,link.wasm.gz,gopkg.bin.gz,toolchain.json} >&2
+ls -l "${OUT}"/{go-borrow.wasm,exports.zip,wasm_exec.js,compile.wasm.gz,link.wasm.gz,gopkg.bin.gz,sizes.json} >&2
