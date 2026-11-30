@@ -163,3 +163,7 @@ To run the checker on this repository:
 ## Acknowledgements
 
 Inspired by [borrIR](https://github.com/fzakaria/borrir).
+
+## License
+
+MIT. See [LICENSE](LICENSE).
