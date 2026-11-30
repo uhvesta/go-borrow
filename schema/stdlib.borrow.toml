@@ -136,8 +136,8 @@ returns = ["copy", "copy"]
 # LimitReader wraps the underlying reader without taking ownership of it.
 [packages.io.functions.LimitReader]
 params = ["mut", "copy"]
-returns = [{ mode = "ref", borrows_from = "param:0" }]
-doc = "Returns a Reader borrowing from the underlying reader."
+returns = [{ mode = "mut", borrows_from = "param:0" }]
+doc = "Returns a Reader mutably borrowing from the underlying reader."
 
 [packages.io.methods."(Reader).Read"]
 receiver = "mut"

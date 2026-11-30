@@ -122,9 +122,17 @@ func killLoansOfBase(st *loanState, fn *ir.Function, base ir.LocalID) {
 func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 	switch s := stmt.(type) {
 	case *ir.StmtBorrow:
-		st.origins[s.Target] = map[ir.LoanID]struct{}{s.LoanID: {}}
+		orig := map[ir.LoanID]struct{}{s.LoanID: {}}
+		// P46: Borrowing a whole wrapper local (e.g. `o := own.New(x.Borrow()); m := o.BorrowMut()`)
+		// also transitively carries any inner borrow origins held by `o`.
+		if len(s.Borrowed.Projections) == 0 {
+			for id := range st.origins[s.Borrowed.Base] {
+				orig[id] = struct{}{}
+			}
+		}
+		st.origins[s.Target] = orig
 		st.issuedLoans[s.LoanID] = struct{}{}
-		if srcPO := st.paramOrigins[s.Borrowed.Base]; len(srcPO) > 0 {
+		if srcPO := st.paramOrigins[s.Borrowed.Base]; len(srcPO) > 0 && len(s.Borrowed.Projections) == 0 {
 			st.paramOrigins[s.Target] = copyLocalSet(srcPO)
 		} else {
 			delete(st.paramOrigins, s.Target)
@@ -136,12 +144,29 @@ func applyLoanStmt(st *loanState, fn *ir.Function, stmt ir.Stmt) {
 		} else {
 			orig = make(map[ir.LoanID]struct{})
 		}
-		if s.Target != s.Source && s.LoanID >= 0 {
+		if !s.DerefInner && s.Target != s.Source && s.LoanID >= 0 {
 			orig[s.LoanID] = struct{}{}
 			st.issuedLoans[s.LoanID] = struct{}{}
 		}
 		for id := range st.origins[s.Source] {
+			if s.DerefInner && int(id) >= 0 && int(id) < len(fn.Loans) && fn.Loans[id].Target == s.Source {
+				// P93: Copying an immutable Ref[T] out of Ref[Ref[T]]/Mut[Ref[T]]
+				// unwraps the inner borrow origins without tying Target to the
+				// outer borrow of the local holder itself.
+				continue
+			}
 			orig[id] = struct{}{}
+		}
+		if !s.Merge {
+			// P85: Self-reassignment via reborrow call (`m = idMut(m.ReborrowMut())`)
+			// replaces `m` with a new borrow derived from `m`'s underlying owner;
+			// strip any intermediate loans that borrowed `s.Target` itself.
+			for id := range orig {
+				if int(id) >= 0 && int(id) < len(fn.Loans) && fn.Loans[id].Borrowed.Base == s.Target {
+					delete(orig, id)
+				}
+			}
+			killLoansOfBase(st, fn, s.Target)
 		}
 		st.origins[s.Target] = orig
 
@@ -392,9 +417,11 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 			switch s := stmt.(type) {
 			case *ir.StmtBorrow:
 				if s.Kind == ir.BorrowMut && int(s.Borrowed.Base) >= 0 && int(s.Borrowed.Base) < len(fn.Locals) {
-					baseKind := fn.Locals[s.Borrowed.Base].Kind
+					baseLocal := fn.Locals[s.Borrowed.Base]
+					baseKind := baseLocal.Kind
+					isReadOnlyRef := baseKind == ir.KindRef && !baseLocal.IsContainer
 					isSharedDeref := baseKind == ir.KindShared && len(s.Borrowed.Projections) > 0 && s.Borrowed.Projections[0].Kind == ir.ProjDeref
-					if baseKind == ir.KindRef || isSharedDeref {
+					if isReadOnlyRef || isSharedDeref {
 						emit(Diagnostic{
 							Code:     ErrMutateWhileBorrowed,
 							Severity: "error",
@@ -434,6 +461,9 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 			case *ir.StmtReborrow:
 				if int(s.Source) >= 0 && int(s.Source) < len(fn.Locals) {
 					srcPlace := ir.LocalPlace(s.Source)
+					for _, f := range s.Fields {
+						srcPlace = srcPlace.WithField(f)
+					}
 					if s.Kind == ir.BorrowMut && fn.Locals[s.Source].Kind == ir.KindRef {
 						emit(Diagnostic{
 							Code:     ErrMutateWhileBorrowed,
@@ -521,6 +551,26 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 				}
 
 			case *ir.StmtMove:
+				if int(s.Place.Base) >= 0 && int(s.Place.Base) < len(fn.Locals) {
+					baseLocal := fn.Locals[s.Place.Base]
+					if baseLocal.Kind == ir.KindRef && !baseLocal.IsContainer {
+						emit(Diagnostic{
+							Code:     ErrMutateWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot move through read-only shared reference %q", s.Place.Format(fn)),
+						})
+					} else if isBorrowedOwnPointer(fn, cur, s.Place) {
+						emit(Diagnostic{
+							Code:     ErrMoveWhileBorrowed,
+							Severity: "error",
+							Pos:      s.Pos,
+							FuncName: fn.Name,
+							Message:  fmt.Sprintf("cannot move %q behind borrowed pointer", s.Place.Format(fn)),
+						})
+					}
+				}
 				for _, al := range active {
 					if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
 						emit(Diagnostic{
@@ -537,6 +587,26 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 
 			case *ir.StmtDrop:
 				if !s.Deferred {
+					if int(s.Place.Base) >= 0 && int(s.Place.Base) < len(fn.Locals) {
+						baseLocal := fn.Locals[s.Place.Base]
+						if baseLocal.Kind == ir.KindRef && !baseLocal.IsContainer {
+							emit(Diagnostic{
+								Code:     ErrMutateWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot drop through read-only shared reference %q", s.Place.Format(fn)),
+							})
+						} else if isBorrowedOwnPointer(fn, cur, s.Place) {
+							emit(Diagnostic{
+								Code:     ErrMoveWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot drop %q behind borrowed pointer", s.Place.Format(fn)),
+							})
+						}
+					}
 					for _, al := range active {
 						if ir.PlacesConflict(al.loan.Borrowed, s.Place) {
 							emit(Diagnostic{
@@ -615,6 +685,26 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 
 			case *ir.StmtReturn:
 				for retIdx, v := range s.Values {
+					// P55: Moving an owned/mut local out via `return x` while a
+					// deferred borrow of `x` is still live conflicts with E006.
+					if int(v.Base) >= 0 && int(v.Base) < len(fn.Locals) {
+						vk := fn.Locals[v.Base].Kind
+						if vk == ir.KindOwned || vk == ir.KindMut {
+							for _, al := range active {
+								if ir.PlacesConflict(al.loan.Borrowed, v) {
+									emit(Diagnostic{
+										Code:     ErrMoveWhileBorrowed,
+										Severity: "error",
+										Pos:      s.Pos,
+										FuncName: fn.Name,
+										Message:  fmt.Sprintf("cannot return %q while it is borrowed", v.Format(fn)),
+										Notes:    loanNotes(al, pt),
+									})
+									break
+								}
+							}
+						}
+					}
 					orig := cur.origins[v.Base]
 					if len(orig) > 0 {
 						lids := make([]ir.LoanID, 0, len(orig))
@@ -708,6 +798,28 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 							}
 						}
 					}
+					// P70: Reject upgrading a read-only `ref` parameter/receiver into a
+					// declared `returns=mut` return value (`//borrow:params=ref returns=mut:param:0`).
+					if fn.DeclaredReturnMut[retIdx] && int(v.Base) >= 0 && int(v.Base) < len(fn.Locals) {
+						isReadOnlyUpgrade := fn.Locals[v.Base].Kind == ir.KindRef && !fn.Locals[v.Base].IsContainer
+						if !isReadOnlyUpgrade {
+							for pid := range cur.paramOrigins[v.Base] {
+								if int(pid) >= 0 && int(pid) < len(fn.Locals) && fn.Locals[pid].Kind == ir.KindRef && !fn.Locals[pid].IsContainer {
+									isReadOnlyUpgrade = true
+									break
+								}
+							}
+						}
+						if isReadOnlyUpgrade {
+							emit(Diagnostic{
+								Code:     ErrMutateWhileBorrowed,
+								Severity: "error",
+								Pos:      s.Pos,
+								FuncName: fn.Name,
+								Message:  fmt.Sprintf("cannot return read-only shared reference %q as mutable", v.Format(fn)),
+							})
+						}
+					}
 				}
 
 			case *ir.StmtSpawn:
@@ -716,8 +828,11 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 						continue
 					}
 					local := fn.Locals[capPlace.Base]
-					switch local.Kind {
-					case ir.KindRef, ir.KindMut:
+					// P47: Any local holding active borrow origins (including
+					// `own.Shared[own.Ref[T]]` or `own.Own[own.Ref[T]]`) cannot
+					// escape to a goroutine, channel, Mutex, or package global.
+					holdsBorrow := local.Kind == ir.KindRef || local.Kind == ir.KindMut || len(cur.origins[capPlace.Base]) > 0
+					if holdsBorrow {
 						code := ErrGoroutineBorrowEscape
 						msg := fmt.Sprintf("cannot capture borrowed reference %q in goroutine", capPlace.Format(fn))
 						if s.ViaChannel {
@@ -735,7 +850,8 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 							FuncName: fn.Name,
 							Message:  msg,
 						})
-					case ir.KindOwned:
+					}
+					if local.Kind == ir.KindOwned {
 						for _, al := range active {
 							if ir.PlacesConflict(al.loan.Borrowed, capPlace) {
 								emit(Diagnostic{
@@ -749,7 +865,7 @@ func checkLoans(fn *ir.Function, live *LivenessResult) []Diagnostic {
 								break
 							}
 						}
-						if live.IsLiveOut(pt, capPlace.Base) {
+						if len(capPlace.Projections) == 0 && live.IsLiveOut(pt, capPlace.Base) {
 							var notes []Note
 							if usePos := live.NextUsePos(fn, pt, capPlace.Base); usePos.IsValid() {
 								notes = append(notes, Note{
@@ -834,4 +950,38 @@ func isConsumedOwnedParam(l ir.Local) bool {
 		return false
 	}
 	return true
+}
+
+// isBorrowedOwnPointer reports whether place p is a raw pointer (e.g. `p := &x`
+// of type `*own.Own[T]`) borrowing an owned place of matching element type, so
+// moving or dropping through `p` would destroy `x` behind the borrow (P71).
+func isBorrowedOwnPointer(fn *ir.Function, st loanState, p ir.Place) bool {
+	if len(p.Projections) != 0 || int(p.Base) < 0 || int(p.Base) >= len(fn.Locals) {
+		return false
+	}
+	baseLocal := fn.Locals[p.Base]
+	if baseLocal.Type == nil {
+		return false
+	}
+	ptr, isPtr := types.Unalias(baseLocal.Type).(*types.Pointer)
+	if !isPtr {
+		return false
+	}
+	orig := st.origins[p.Base]
+	if len(orig) == 0 {
+		return false
+	}
+	elemType := types.Unalias(ptr.Elem())
+	for lid := range orig {
+		if int(lid) < 0 || int(lid) >= len(fn.Loans) {
+			continue
+		}
+		loan := fn.Loans[lid]
+		if borrowedType := ir.ResolvePlaceType(fn, loan.Borrowed); borrowedType != nil {
+			if types.Identical(elemType, types.Unalias(borrowedType)) {
+				return true
+			}
+		}
+	}
+	return false
 }

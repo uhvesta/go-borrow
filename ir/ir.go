@@ -265,13 +265,17 @@ func (s *StmtBorrow) Position() token.Pos { return s.Pos }
 
 // StmtReborrow derives a new borrow Target from an existing borrow Source (e.g. r.Reborrow(), m.AsRef()).
 // When Merge is true, the derived loans are unioned into Target's existing origins rather than replacing them.
+// When DerefInner is true (e.g. Ref[Ref[T]].Deref(), Own[Ref[T]].Get()), only inner borrow origins
+// are propagated without tying Target to a loan on Source's immediate container.
 type StmtReborrow struct {
-	LoanID LoanID
-	Target LocalID
-	Source LocalID
-	Kind   BorrowKind
-	Merge  bool
-	Pos    token.Pos
+	LoanID     LoanID
+	Target     LocalID
+	Source     LocalID
+	Fields     []string // optional projected field path on Source (e.g. BorrowFieldMut(m.ReborrowMut(), &p.In.A))
+	Kind       BorrowKind
+	Merge      bool
+	DerefInner bool
+	Pos        token.Pos
 }
 
 func (*StmtReborrow) stmtNode()           {}
@@ -321,11 +325,12 @@ func (s *StmtMove) Position() token.Pos { return s.Pos }
 // StmtSpawn represents a `go` statement, channel send (ViaChannel), or call to
 // a schema parameter with escapes=true (EscapeCallee) that escapes places.
 type StmtSpawn struct {
-	Captured     []Place
-	Mutated      []Place // unowned raw pointers/slices/maps mutated inside the spawned goroutine
-	ViaChannel   bool
-	EscapeCallee string
-	Pos          token.Pos
+	Captured      []Place
+	ByRefCaptured []Place // owned locals captured by reference in `go func() { ... }()` (cannot be reassigned after spawn)
+	Mutated       []Place // unowned raw pointers/slices/maps mutated inside the spawned goroutine
+	ViaChannel    bool
+	EscapeCallee  string
+	Pos           token.Pos
 }
 
 func (*StmtSpawn) stmtNode()           {}
@@ -376,6 +381,7 @@ const (
 	GenericCopyRequired      GenericBoundKind = iota // Generic body duplicates/copies type parameter
 	GenericMustDropLeak                              // Generic body drops/ignores must-drop type parameter
 	GenericValueCopyRequired                         // Generic body shallow-copies type parameter out of Own/Ref/Mut/Shared via Deref/Get
+	GenericStaticRequired                            // Generic body escapes type parameter to a package global, channel, or goroutine
 )
 
 // StmtGenericBoundError records a generic instantiation whose concrete type argument
@@ -453,6 +459,7 @@ type Function struct {
 	Loans                 []Loan
 	Entry                 BlockID
 	DeclaredReturnOrigins map[int]LocalID // return index -> declared borrows_from receiver/param LocalID
+	DeclaredReturnMut     map[int]bool    // return index -> declared returns=mut (cannot upgrade ref param/receiver)
 }
 
 // NewFunction initializes a Function with an entry basic block.
@@ -537,6 +544,13 @@ func containsRefTypeVisited(t types.Type, visited map[types.Type]bool) bool {
 		return u.Kind() == types.UnsafePointer
 	case *types.Array:
 		return containsRefTypeVisited(u.Elem(), visited)
+	case *types.Tuple:
+		for i := 0; i < u.Len(); i++ {
+			if containsRefTypeVisited(u.At(i).Type(), visited) {
+				return true
+			}
+		}
+		return false
 	case *types.Struct:
 		for i := 0; i < u.NumFields(); i++ {
 			if containsRefTypeVisited(u.Field(i).Type(), visited) {

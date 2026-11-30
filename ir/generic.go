@@ -9,17 +9,33 @@ import (
 )
 
 // GenericFuncReqs summarizes the ownership requirements inferred for each type
-// parameter of a generic Go function by analyzing its CFG IR body.
+// parameter of a generic Go function or method on a generic receiver type by
+// analyzing its CFG IR body (and any nested closures).
 type GenericFuncReqs struct {
 	TypeParamNames    []string
 	RequiresCopy      []bool // true if the body duplicates/copies values of type param i
 	RequiresValueCopy []bool // true if the body shallow-copies type param i via Own.Get / Ref.Deref / Mut.Deref / Shared.Deref
 	DiscardsParam     []bool // true if a direct parameter of type param i is dropped without returning/moving
+	RequiresStatic    []bool // true if the body escapes values of type param i to a global, channel, or goroutine
 }
 
-// analyzePackageGenericReqs inspects every generic function declaration in files
-// and infers per-type-parameter Copy and MustDrop requirements, including
-// transitive requirements across generic-to-generic calls in the same package.
+func sigAllTypeParams(sig *types.Signature) *types.TypeParamList {
+	if sig == nil {
+		return nil
+	}
+	if sig.TypeParams() != nil && sig.TypeParams().Len() > 0 {
+		return sig.TypeParams()
+	}
+	if sig.RecvTypeParams() != nil && sig.RecvTypeParams().Len() > 0 {
+		return sig.RecvTypeParams()
+	}
+	return nil
+}
+
+// analyzePackageGenericReqs inspects every generic function and generic-receiver
+// method declaration in files and infers per-type-parameter Copy, ValueCopy, and
+// MustDrop requirements, including transitive requirements across generic calls
+// and nested closures in the same package.
 func analyzePackageGenericReqs(fset *token.FileSet, files []*ast.File, info *types.Info, reg *schema.Registry) map[*types.Func]*GenericFuncReqs {
 	if info == nil {
 		return nil
@@ -27,7 +43,7 @@ func analyzePackageGenericReqs(fset *token.FileSet, files []*ast.File, info *typ
 	type genericDecl struct {
 		fnObj *types.Func
 		fd    *ast.FuncDecl
-		sig   *types.Signature
+		tps   *types.TypeParamList
 	}
 	var decls []genericDecl
 	for _, file := range files {
@@ -44,10 +60,14 @@ func analyzePackageGenericReqs(fset *token.FileSet, files []*ast.File, info *typ
 				continue
 			}
 			sig, ok := fnObj.Type().(*types.Signature)
-			if !ok || sig.TypeParams() == nil || sig.TypeParams().Len() == 0 {
+			if !ok {
 				continue
 			}
-			decls = append(decls, genericDecl{fnObj: fnObj, fd: fd, sig: sig})
+			tps := sigAllTypeParams(sig)
+			if tps == nil || tps.Len() == 0 {
+				continue
+			}
+			decls = append(decls, genericDecl{fnObj: fnObj, fd: fd, tps: tps})
 		}
 	}
 	if len(decls) == 0 {
@@ -56,36 +76,36 @@ func analyzePackageGenericReqs(fset *token.FileSet, files []*ast.File, info *typ
 
 	reqsMap := make(map[*types.Func]*GenericFuncReqs, len(decls))
 	for _, gd := range decls {
-		n := gd.sig.TypeParams().Len()
+		n := gd.tps.Len()
 		names := make([]string, n)
 		for i := 0; i < n; i++ {
-			names[i] = gd.sig.TypeParams().At(i).Obj().Name()
+			names[i] = gd.tps.At(i).Obj().Name()
 		}
 		reqsMap[gd.fnObj] = &GenericFuncReqs{
 			TypeParamNames:    names,
 			RequiresCopy:      make([]bool, n),
 			RequiresValueCopy: make([]bool, n),
 			DiscardsParam:     make([]bool, n),
+			RequiresStatic:    make([]bool, n),
 		}
 	}
 
 	// Fixed-point passes propagate transitive requirements across generic helpers
-	// (e.g. `func wrap[U any](u U) (U, U) { return dup(u) }`).
+	// (e.g. `func wrap[U any](u U) (U, U) { return dup(u) }`) and nested closures
+	// inside generic functions (P33).
 	for pass := 0; pass < len(decls)+1; pass++ {
 		changed := false
 		for _, gd := range decls {
-			tpIdx := make(map[*types.TypeParam]int, gd.sig.TypeParams().Len())
-			for i := 0; i < gd.sig.TypeParams().Len(); i++ {
-				tpIdx[gd.sig.TypeParams().At(i)] = i
+			tpIdx := make(map[*types.TypeParam]int, gd.tps.Len())
+			for i := 0; i < gd.tps.Len(); i++ {
+				tpIdx[gd.tps.At(i)] = i
 			}
 			fns := buildFuncWithClosuresOpts(fset, gd.fd, info, reg, reqsMap, true)
-			if len(fns) == 0 {
-				continue
-			}
-			gfn := fns[0]
 			req := reqsMap[gd.fnObj]
-			if analyzeGenericFuncIR(gfn, tpIdx, req) {
-				changed = true
+			for fi, gfn := range fns {
+				if analyzeGenericFuncIR(gfn, tpIdx, req, fi == 0) {
+					changed = true
+				}
 			}
 		}
 		if !changed {
@@ -103,18 +123,23 @@ func analyzeSignatureGenericReqs(fnObj *types.Func) *GenericFuncReqs {
 		return nil
 	}
 	sig, ok := fnObj.Type().(*types.Signature)
-	if !ok || sig.TypeParams() == nil || sig.TypeParams().Len() == 0 {
+	if !ok {
 		return nil
 	}
-	n := sig.TypeParams().Len()
+	tps := sigAllTypeParams(sig)
+	if tps == nil || tps.Len() == 0 {
+		return nil
+	}
+	n := tps.Len()
 	req := &GenericFuncReqs{
 		TypeParamNames:    make([]string, n),
 		RequiresCopy:      make([]bool, n),
 		RequiresValueCopy: make([]bool, n),
 		DiscardsParam:     make([]bool, n),
+		RequiresStatic:    make([]bool, n),
 	}
 	for i := 0; i < n; i++ {
-		tp := sig.TypeParams().At(i)
+		tp := tps.At(i)
 		req.TypeParamNames[i] = tp.Obj().Name()
 		paramCount := 0
 		if sig.Params() != nil {
@@ -152,42 +177,121 @@ func directTypeParamIndex(t types.Type, tpIdx map[*types.TypeParam]int) int {
 	return -1
 }
 
-func typeParamIndexInType(t types.Type, tpIdx map[*types.TypeParam]int, visited map[types.Type]bool) int {
-	if t == nil {
-		return -1
-	}
-	t = types.Unalias(t)
-	if tp, ok := t.(*types.TypeParam); ok {
-		if idx, exists := tpIdx[tp]; exists {
-			return idx
+func typeParamIndicesInType(t types.Type, tpIdx map[*types.TypeParam]int) []int {
+	var out []int
+	seenIdx := make(map[int]bool)
+	visited := make(map[types.Type]bool)
+	var walk func(cur types.Type)
+	walk = func(cur types.Type) {
+		if cur == nil {
+			return
 		}
-		return -1
-	}
-	if visited[t] {
-		return -1
-	}
-	visited[t] = true
-	switch u := t.Underlying().(type) {
-	case *types.Array:
-		return typeParamIndexInType(u.Elem(), tpIdx, visited)
-	case *types.Struct:
-		for i := 0; i < u.NumFields(); i++ {
-			if idx := typeParamIndexInType(u.Field(i).Type(), tpIdx, visited); idx >= 0 {
-				return idx
+		cur = types.Unalias(cur)
+		if tp, ok := cur.(*types.TypeParam); ok {
+			if idx, exists := tpIdx[tp]; exists && !seenIdx[idx] {
+				seenIdx[idx] = true
+				out = append(out, idx)
+			}
+			return
+		}
+		if visited[cur] {
+			return
+		}
+		visited[cur] = true
+		if named, ok := cur.(*types.Named); ok && named.TypeArgs() != nil {
+			for i := 0; i < named.TypeArgs().Len(); i++ {
+				walk(named.TypeArgs().At(i))
+			}
+		}
+		switch u := cur.Underlying().(type) {
+		case *types.Slice:
+			walk(u.Elem())
+		case *types.Array:
+			walk(u.Elem())
+		case *types.Pointer:
+			walk(u.Elem())
+		case *types.Chan:
+			walk(u.Elem())
+		case *types.Map:
+			walk(u.Key())
+			walk(u.Elem())
+		case *types.Struct:
+			for i := 0; i < u.NumFields(); i++ {
+				walk(u.Field(i).Type())
 			}
 		}
 	}
-	return -1
+	walk(t)
+	return out
+}
+
+// ResolvePlaceType resolves the concrete/parameterized Go type of a projected Place
+// (e.g., `w.V` on `Wrap[T]` -> `T`, or `p.B` on `Pair[T, U]` -> `U`).
+func ResolvePlaceType(fn *Function, p Place) types.Type {
+	if int(p.Base) < 0 || int(p.Base) >= len(fn.Locals) {
+		return nil
+	}
+	cur := fn.Locals[p.Base].Type
+	for _, proj := range p.Projections {
+		if cur == nil {
+			return nil
+		}
+		cur = types.Unalias(cur)
+		switch proj.Kind {
+		case ProjDeref:
+			if ptr, ok := cur.Underlying().(*types.Pointer); ok {
+				cur = ptr.Elem()
+			} else {
+				return nil
+			}
+		case ProjIndex:
+			switch u := cur.Underlying().(type) {
+			case *types.Slice:
+				cur = u.Elem()
+			case *types.Array:
+				cur = u.Elem()
+			case *types.Map:
+				cur = u.Elem()
+			default:
+				return nil
+			}
+		case ProjField:
+			if ptr, ok := cur.Underlying().(*types.Pointer); ok {
+				cur = types.Unalias(ptr.Elem())
+			}
+			st, ok := cur.Underlying().(*types.Struct)
+			if !ok {
+				return nil
+			}
+			var found types.Type
+			for i := 0; i < st.NumFields(); i++ {
+				if st.Field(i).Name() == proj.Field {
+					found = st.Field(i).Type()
+					break
+				}
+			}
+			cur = found
+		}
+	}
+	return cur
+}
+
+func placeTypeParamIndices(fn *Function, p Place, tpIdx map[*types.TypeParam]int) []int {
+	t := ResolvePlaceType(fn, p)
+	if t == nil {
+		return nil
+	}
+	return typeParamIndicesInType(t, tpIdx)
 }
 
 type genericMoveState struct {
-	moved map[LocalID]bool
+	moved map[string]Place
 	live  map[LocalID]bool
 }
 
 func cloneGenericMoveState(s genericMoveState) genericMoveState {
 	out := genericMoveState{
-		moved: make(map[LocalID]bool, len(s.moved)),
+		moved: make(map[string]Place, len(s.moved)),
 		live:  make(map[LocalID]bool, len(s.live)),
 	}
 	for k, v := range s.moved {
@@ -202,8 +306,8 @@ func cloneGenericMoveState(s genericMoveState) genericMoveState {
 func joinGenericMoveState(dst *genericMoveState, src genericMoveState) bool {
 	changed := false
 	for k, v := range src.moved {
-		if v && !dst.moved[k] {
-			dst.moved[k] = true
+		if _, ok := dst.moved[k]; !ok {
+			dst.moved[k] = v
 			changed = true
 		}
 	}
@@ -216,16 +320,37 @@ func joinGenericMoveState(dst *genericMoveState, src genericMoveState) bool {
 	return changed
 }
 
-func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *GenericFuncReqs) bool {
+func hasGenericMovedConflict(moved map[string]Place, p Place) bool {
+	for _, mp := range moved {
+		if PlacesConflict(mp, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func clearGenericMoved(moved map[string]Place, target Place) {
+	if len(target.Projections) == 0 {
+		for k, mp := range moved {
+			if mp.Base == target.Base {
+				delete(moved, k)
+			}
+		}
+		return
+	}
+	delete(moved, target.Key())
+}
+
+func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *GenericFuncReqs, checkParamDiscard bool) bool {
 	if fn == nil || len(fn.Blocks) == 0 {
 		return false
 	}
 	changed := false
-	localTP := make([]int, len(fn.Locals))
+	localTPs := make([][]int, len(fn.Locals))
 	directParamTP := make([]int, len(fn.Locals))
 	for i, l := range fn.Locals {
-		localTP[i] = typeParamIndexInType(l.Type, tpIdx, make(map[types.Type]bool))
-		if l.IsParam {
+		localTPs[i] = typeParamIndicesInType(l.Type, tpIdx)
+		if checkParamDiscard && l.IsParam {
 			directParamTP[i] = directTypeParamIndex(l.Type, tpIdx)
 		} else {
 			directParamTP[i] = -1
@@ -241,12 +366,12 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 	visited := make([]bool, len(fn.Blocks))
 	for i := range blockIn {
 		blockIn[i] = genericMoveState{
-			moved: make(map[LocalID]bool),
+			moved: make(map[string]Place),
 			live:  make(map[LocalID]bool),
 		}
 	}
 	for _, l := range fn.Locals {
-		if l.IsParam && localTP[l.ID] >= 0 {
+		if l.IsParam && len(localTPs[l.ID]) > 0 {
 			blockIn[fn.Entry].live[l.ID] = true
 		}
 	}
@@ -270,6 +395,12 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 			changed = true
 		}
 	}
+	markStatic := func(idx int) {
+		if idx >= 0 && idx < len(req.RequiresStatic) && !req.RequiresStatic[idx] {
+			req.RequiresStatic[idx] = true
+			changed = true
+		}
+	}
 
 	worklist := []BlockID{fn.Entry}
 	for len(worklist) > 0 {
@@ -281,73 +412,99 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 		for _, stmt := range bb.Stmts {
 			switch s := stmt.(type) {
 			case *StmtInit:
-				if len(s.Target.Projections) == 0 && int(s.Target.Base) < len(localTP) {
-					delete(st.moved, s.Target.Base)
-					if localTP[s.Target.Base] >= 0 {
-						st.live[s.Target.Base] = true
-					}
+				clearGenericMoved(st.moved, s.Target)
+				if len(s.Target.Projections) == 0 && int(s.Target.Base) < len(localTPs) && len(localTPs[s.Target.Base]) > 0 {
+					st.live[s.Target.Base] = true
 				}
 			case *StmtAssign:
 				if !s.InitOnly {
-					if int(s.Source.Base) < len(localTP) && localTP[s.Source.Base] >= 0 {
-						if st.moved[s.Source.Base] {
-							markCopy(localTP[s.Source.Base])
+					if tpIs := placeTypeParamIndices(fn, s.Source, tpIdx); len(tpIs) > 0 {
+						if hasGenericMovedConflict(st.moved, s.Source) {
+							for _, tpI := range tpIs {
+								markCopy(tpI)
+							}
 						}
 						if s.IsMove {
-							st.moved[s.Source.Base] = true
-							delete(st.live, s.Source.Base)
+							st.moved[s.Source.Key()] = s.Source
+							if len(s.Source.Projections) == 0 {
+								delete(st.live, s.Source.Base)
+							}
 						}
 					}
 				}
-				if len(s.Target.Projections) == 0 && int(s.Target.Base) < len(localTP) {
-					delete(st.moved, s.Target.Base)
-					if localTP[s.Target.Base] >= 0 {
-						st.live[s.Target.Base] = true
-					}
+				clearGenericMoved(st.moved, s.Target)
+				if len(s.Target.Projections) == 0 && int(s.Target.Base) < len(localTPs) && len(localTPs[s.Target.Base]) > 0 {
+					st.live[s.Target.Base] = true
 				}
 			case *StmtMove:
-				if int(s.Place.Base) < len(localTP) && localTP[s.Place.Base] >= 0 {
-					if st.moved[s.Place.Base] {
-						markCopy(localTP[s.Place.Base])
+				if tpIs := placeTypeParamIndices(fn, s.Place, tpIdx); len(tpIs) > 0 {
+					if hasGenericMovedConflict(st.moved, s.Place) {
+						for _, tpI := range tpIs {
+							markCopy(tpI)
+						}
 					}
-					st.moved[s.Place.Base] = true
-					delete(st.live, s.Place.Base)
+					st.moved[s.Place.Key()] = s.Place
+					if len(s.Place.Projections) == 0 {
+						delete(st.live, s.Place.Base)
+					}
 				}
 			case *StmtDrop:
-				if !s.Deferred && int(s.Place.Base) < len(localTP) && localTP[s.Place.Base] >= 0 {
-					if st.moved[s.Place.Base] {
-						markCopy(localTP[s.Place.Base])
+				if !s.Deferred {
+					if tpIs := placeTypeParamIndices(fn, s.Place, tpIdx); len(tpIs) > 0 {
+						if hasGenericMovedConflict(st.moved, s.Place) {
+							for _, tpI := range tpIs {
+								markCopy(tpI)
+							}
+						}
+						st.moved[s.Place.Key()] = s.Place
+						if len(s.Place.Projections) == 0 {
+							delete(st.live, s.Place.Base)
+						}
 					}
-					st.moved[s.Place.Base] = true
-					delete(st.live, s.Place.Base)
 				}
 			case *StmtRead:
-				if int(s.Place.Base) < len(localTP) && localTP[s.Place.Base] >= 0 && st.moved[s.Place.Base] {
-					markCopy(localTP[s.Place.Base])
+				if tpIs := placeTypeParamIndices(fn, s.Place, tpIdx); len(tpIs) > 0 && hasGenericMovedConflict(st.moved, s.Place) {
+					for _, tpI := range tpIs {
+						markCopy(tpI)
+					}
 				}
 			case *StmtWrite:
-				if int(s.Place.Base) < len(localTP) && localTP[s.Place.Base] >= 0 && st.moved[s.Place.Base] {
-					markCopy(localTP[s.Place.Base])
+				if tpIs := placeTypeParamIndices(fn, s.Place, tpIdx); len(tpIs) > 0 && hasGenericMovedConflict(st.moved, s.Place) {
+					for _, tpI := range tpIs {
+						markCopy(tpI)
+					}
 				}
 			case *StmtBorrow:
-				if int(s.Borrowed.Base) < len(localTP) && localTP[s.Borrowed.Base] >= 0 && st.moved[s.Borrowed.Base] {
-					markCopy(localTP[s.Borrowed.Base])
+				if tpIs := placeTypeParamIndices(fn, s.Borrowed, tpIdx); len(tpIs) > 0 && hasGenericMovedConflict(st.moved, s.Borrowed) {
+					for _, tpI := range tpIs {
+						markCopy(tpI)
+					}
 				}
 			case *StmtReturn:
-				retMoved := make(map[LocalID]bool, len(st.moved))
+				retMoved := make(map[string]Place, len(st.moved))
 				for k, v := range st.moved {
 					retMoved[k] = v
 				}
 				for _, v := range s.Values {
-					if int(v.Base) < len(localTP) && localTP[v.Base] >= 0 {
-						if retMoved[v.Base] {
-							markCopy(localTP[v.Base])
+					if tpIs := placeTypeParamIndices(fn, v, tpIdx); len(tpIs) > 0 {
+						if hasGenericMovedConflict(retMoved, v) {
+							for _, tpI := range tpIs {
+								markCopy(tpI)
+							}
 						}
-						retMoved[v.Base] = true
-						delete(st.live, v.Base)
+						retMoved[v.Key()] = v
+						if len(v.Projections) == 0 {
+							delete(st.live, v.Base)
+						}
 					}
 				}
 				st.moved = retMoved
+			case *StmtSpawn:
+				for _, capPlace := range s.Captured {
+					for _, tpI := range placeTypeParamIndices(fn, capPlace, tpIdx) {
+						markStatic(tpI)
+					}
+				}
 			case *StmtGenericBoundError:
 				if idx, ok := tpByName[s.TypeArg]; ok {
 					switch s.Kind {
@@ -357,15 +514,19 @@ func analyzeGenericFuncIR(fn *Function, tpIdx map[*types.TypeParam]int, req *Gen
 						markValueCopy(idx)
 					case GenericMustDropLeak:
 						markDiscard(idx)
+					case GenericStaticRequired:
+						markStatic(idx)
 					}
 				}
 			}
 		}
 
-		if _, isRet := bb.Term.(*TermReturn); isRet {
-			for id, tpI := range directParamTP {
-				if tpI >= 0 && st.live[LocalID(id)] {
-					markDiscard(tpI)
+		if checkParamDiscard {
+			if _, isRet := bb.Term.(*TermReturn); isRet {
+				for id, tpI := range directParamTP {
+					if tpI >= 0 && st.live[LocalID(id)] {
+						markDiscard(tpI)
+					}
 				}
 			}
 		}

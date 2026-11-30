@@ -212,12 +212,12 @@ func TestStdlibSpecs(t *testing.T) {
 		t.Errorf("unexpected (*Buffer).Bytes returns: %+v", bufBytes.Returns)
 	}
 
-	// io.LimitReader borrows from param:0
+	// io.LimitReader mutably borrows from param:0 (P72)
 	limitReader, ok := reg.LookupFunc("io", "LimitReader")
 	if !ok {
 		t.Fatal("expected io.LimitReader func spec")
 	}
-	if len(limitReader.Returns) != 1 || limitReader.Returns[0].Mode != ModeRef || limitReader.Returns[0].BorrowsFrom != "param:0" {
+	if len(limitReader.Returns) != 1 || limitReader.Returns[0].Mode != ModeMut || limitReader.Returns[0].BorrowsFrom != "param:0" {
 		t.Errorf("unexpected io.LimitReader returns: %+v", limitReader.Returns)
 	}
 
